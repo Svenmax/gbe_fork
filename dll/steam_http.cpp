@@ -16,8 +16,7 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/steam_http.h"
-
-#include <cstdio>
+#include "diag/gbe_diag_log.h"
 
 #include "steam/isteamnetworkingsocketsserialized.h"
 
@@ -45,19 +44,13 @@ bool GBE_IsSDRConfigURL(const std::string &url)
 
 void GBE_LogHTTPTrace(const char *scope, HTTPRequestHandle handle, const std::string &url, size_t response_size)
 {
-    FILE *file = std::fopen("C:\\Users\\Public\\gbe_gc_debug.log", "a");
-    if (!file)
-        return;
-
-    std::fprintf(
-        file,
-        "[%s] handle=%u response_size=%zu url=%s\n",
+    GBE_DIAG_DEBUG(
         scope ? scope : "HTTP_TRACE",
+        "handle=%u response_size=%zu url=%s",
         handle,
         response_size,
         url.c_str()
     );
-    std::fclose(file);
 }
 
 void GBE_PostNetworkingSocketsConfigUpdated(SteamCallBacks *callbacks, const Steam_Http_Request &request)

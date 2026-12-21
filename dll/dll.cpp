@@ -20,6 +20,8 @@
 #include "dll/settings_parser.h"
 #include "dll/client_known_interfaces.h"
 #include "dll/capicmcallback.h"
+#include "diag/gbe_diag_log.h"
+#include "patches/binary_patch_engine.h"
 #include <cstdarg>
 #include <cstdio>
 
@@ -34,25 +36,18 @@ struct ContextInitData {
     CSteamAPIContext ctx{};
 };
 
-static constexpr const char *GBE_kGcDebugLogPath = "C:\\Users\\Public\\gbe_gc_debug.log";
-
 extern bool GBE_GetSteamClientLocalIPBinding(uint32 *ip, uint16 *port);
 
 static void GBE_GC_DebugLog(const char *scope, const char *fmt, ...)
 {
-    FILE *file = std::fopen(GBE_kGcDebugLogPath, "a");
-    if (!file)
+    const char *log_scope = scope ? scope : "GC";
+    if (!::gbe::diag::IsEnabled(::gbe::diag::Level::Debug, log_scope))
         return;
-
-    std::fprintf(file, "[%s] ", scope ? scope : "GC");
 
     va_list args;
     va_start(args, fmt);
-    std::vfprintf(file, fmt, args);
+    ::gbe::diag::LogV(::gbe::diag::Level::Debug, nullptr, nullptr, log_scope, fmt, args);
     va_end(args);
-
-    std::fprintf(file, "\n");
-    std::fclose(file);
 }
 
 static bool GBE_IsAnyOrLoopbackIPv4(uint32 ip)
@@ -286,6 +281,10 @@ Steam_Client *get_steam_client()
         if (!steamclient_instance) {
             load_old_steam_interfaces();
             steamclient_instance = new Steam_Client();
+            const uint32_t active_app_id = steamclient_instance->settings_client
+                ? steamclient_instance->settings_client->get_local_game_id().AppID()
+                : 0u;
+            gbe::patches::ScheduleRuntimePatches(active_app_id);
 
             int friends_ver = get_old_interface_ver(old_friends);
             if (friends_ver != 0 && friends_ver <= 4) {
@@ -299,6 +298,7 @@ Steam_Client *get_steam_client()
 
 void destroy_client()
 {
+    gbe::patches::ShutdownRuntimePatches(false);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (steamclient_instance) {
         delete steamclient_instance;
@@ -489,12 +489,7 @@ static HSteamPipe user_steam_pipe = 0;
 STEAMAPI_API steam_bool S_CALLTYPE SteamAPI_Init()
 {
     PRINT_DEBUG_ENTRY();
-    FILE *bootstrap_log = std::fopen(GBE_kGcDebugLogPath, "a");
-    if (bootstrap_log) {
-        std::fprintf(bootstrap_log, "DLL LOADED SUCCESSFULLY\n");
-        std::fclose(bootstrap_log);
-    }
-    GBE_GC_DebugLog("STEAMAPI_INIT", "entered SteamAPI_Init");
+    GBE_DIAG_INFO("STEAMAPI_INIT", "entered SteamAPI_Init");
     if (user_steam_pipe) return true;
     
     // call this first since it loads old interfaces

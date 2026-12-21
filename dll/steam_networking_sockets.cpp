@@ -16,8 +16,8 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/steam_networking_sockets.h"
+#include "diag/gbe_diag_log.h"
 
-#include <cstdio>
 #include <cstring>
 
 namespace {
@@ -34,23 +34,17 @@ void GBE_SetNetworkingErrMsg(SteamNetworkingErrMsg &errMsg, const char *message)
 
 static void GBE_LogNetSockTrace(const char *scope, const void *self, uint64 local_id, uint64 remote_id, int virtual_port, int real_port, int status, int server_like)
 {
-    FILE *file = std::fopen("C:\\Users\\Public\\gbe_gc_debug.log", "a");
-    if (!file)
-        return;
-
-    std::fprintf(
-        file,
-        "[%s] self=%p local_id=%llu remote_id=%llu virtual_port=%d real_port=%d status=%d server_like=%d\n",
+    GBE_DIAG_DEBUG(
         scope ? scope : "NETSOCK_TRACE",
+        "self=%p local_id=%llu remote_id=%llu virtual_port=%d real_port=%d status=%d server_like=%d",
         self,
-        (unsigned long long)local_id,
-        (unsigned long long)remote_id,
+        static_cast<unsigned long long>(local_id),
+        static_cast<unsigned long long>(remote_id),
         virtual_port,
         real_port,
         status,
         server_like
     );
-    std::fclose(file);
 }
 
 

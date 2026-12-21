@@ -20,6 +20,7 @@
 
 #include "base.h"
 #include "econ_item.h"
+#include "gc_common/gc_wire_envelope.h"
 
 class Steam_User_Items;
 class Steam_GameServer_Items;
@@ -74,6 +75,7 @@ public ISteamGameCoordinator
         GC_PROFILE_INVALID = 0,
         GC_PROFILE_TF2,
         GC_PROFILE_DOTA2,
+        GC_PROFILE_CSGO,
         //GC_PROFILE_PORTAL2,
     };
 
@@ -280,6 +282,11 @@ public ISteamGameCoordinator
     bool GBE_HandleDotaPracticeLobbyCloseBroadcastChannelRequest(const std::string &request_body, bool wrapped, const std::string *outer_session_field_raw);
     bool GBE_HandleDotaDestroyLobbyRequest(uint64 request_job_id, bool has_request_job, bool wrapped, const std::string *outer_session_field_raw);
     bool GBE_HandleDotaAddSocketRequest(const uint8 *body, size_t body_size, bool has_request_job, uint64 request_job_id);
+    bool GBE_SendDotaGcPacket(const gbe::gc::GcDeliveryContext &delivery, uint32 inner_emsg, const std::string &inner_payload);
+    bool GBE_HandleDotaFindTopSourceTVGamesRequest(const gbe::gc::GcDeliveryContext &delivery, bool has_request_job, uint64 request_job_id);
+    bool GBE_HandleDotaSpectateFriendGameRequest(const std::string &request_body, const gbe::gc::GcDeliveryContext &delivery, bool has_request_job, uint64 request_job_id);
+    bool GBE_HandleDotaWatchGameRequest(const std::string &request_body, const gbe::gc::GcDeliveryContext &delivery, bool has_request_job, uint64 request_job_id);
+    bool GBE_DispatchUnifiedDotaGcRoute(const gbe::gc::GcDecodedPacket &packet);
     bool GBE_HandleDotaDirectPostLoginRequest(uint32 unMsgType, const void *pubData, uint32 cubData);
     bool GBE_HandleDotaWrappedPostLoginRequest(const void *pubData, uint32 cubData);
     bool handle_dota_client_message(uint32 unMsgType, const void *pubData, uint32 cubData);

@@ -16,8 +16,8 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/steam_networking_utils.h"
+#include "diag/gbe_diag_log.h"
 
-#include <cstdio>
 #include <cstring>
 
 namespace {
@@ -28,12 +28,7 @@ int32 g_gbe_unencrypted = 2;
 
 void GBE_LogNetworkingConfigTrace(const char *scope, ESteamNetworkingConfigValue value, ESteamNetworkingConfigScope scope_type, int32 data)
 {
-    FILE *file = std::fopen("C:\\Users\\Public\\gbe_gc_debug.log", "a");
-    if (!file)
-        return;
-
-    std::fprintf(file, "[%s] value=%d scope=%d data=%d\n", scope ? scope : "NETUTILS_CONFIG", (int)value, (int)scope_type, (int)data);
-    std::fclose(file);
+    GBE_DIAG_DEBUG(scope ? scope : "NETUTILS_CONFIG", "value=%d scope=%d data=%d", static_cast<int>(value), static_cast<int>(scope_type), static_cast<int>(data));
 }
 
 bool GBE_IsOfflineLanConfigValue(ESteamNetworkingConfigValue value)

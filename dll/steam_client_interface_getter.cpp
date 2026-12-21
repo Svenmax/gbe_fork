@@ -16,26 +16,19 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/steam_client.h"
-
-#include <cstdio>
+#include "diag/gbe_diag_log.h"
 
 static void GBE_LogGenericInterfaceRequest(const char *scope, const char *version, int hSteamUser, int hSteamPipe, const void *instance, bool server)
 {
-    FILE *file = std::fopen("C:\\Users\\Public\\gbe_gc_debug.log", "a");
-    if (!file)
-        return;
-
-    std::fprintf(
-        file,
-        "[%s] version=%s hSteamUser=%d hSteamPipe=%d server=%d ptr=%p\n",
+    GBE_DIAG_DEBUG(
         scope ? scope : "GENERIC_INTERFACE",
+        "version=%s hSteamUser=%d hSteamPipe=%d server=%d ptr=%p",
         version ? version : "<null>",
         hSteamUser,
         hSteamPipe,
         server ? 1 : 0,
         instance
     );
-    std::fclose(file);
 }
 
 

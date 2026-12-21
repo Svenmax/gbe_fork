@@ -2,9 +2,8 @@
 #define __INCLUDED_GBE_DOTA_RECONNECT_SHARED_H__
 
 #include <cstdint>
-#include <cstdio>
-#include <cstdarg>
 #include <atomic>
+#include "diag/gbe_diag_log.h"
 
 // Shared state for Dota 2 LAN reconnect interception.
 // Written by steam_game_coordinator.cpp, read by steam_networking_socketsserialized.cpp.
@@ -24,18 +23,13 @@ bool GBE_GetDotaReconnectContext(GBE_DotaReconnectContext *out);
 // and is eligible for reconnect interception.
 extern std::atomic<bool> GBE_dota_reconnect_eligible;
 
-// Lightweight debug log for reconnect subsystem (writes to gbe_gc_debug.log)
+// Lightweight debug log for reconnect subsystem
 inline void GBE_ReconnectLog(const char *scope, const char *fmt, ...)
 {
-    FILE *f = std::fopen("C:\\Users\\Public\\gbe_gc_debug.log", "a");
-    if (!f) return;
-    std::fprintf(f, "[%s] ", scope);
     va_list args;
     va_start(args, fmt);
-    std::vfprintf(f, fmt, args);
+    ::gbe::diag::LogV(::gbe::diag::Level::Debug, nullptr, nullptr, scope ? scope : "GBE_RECONNECT", fmt, args);
     va_end(args);
-    std::fprintf(f, "\n");
-    std::fclose(f);
 }
 
 #endif // __INCLUDED_GBE_DOTA_RECONNECT_SHARED_H__

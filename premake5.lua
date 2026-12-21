@@ -1282,6 +1282,42 @@ project "lib_game_overlay_renderer"
 -- End lib_game_overlay_renderer
 
 
+-- Project test_gc_refactor
+---------
+project "test_gc_refactor"
+    kind "ConsoleApp"
+    location "%{wks.location}/%{prj.name}"
+    targetdir(path.join(build_dir, os_iden, _ACTION, "%{cfg.buildcfg}/tests/gc_refactor"))
+    targetname "test_gc_refactor_%{cfg.platform}"
+
+    filter {} -- reset the filter and remove all active keywords
+    includedirs {
+        "dll",
+    }
+    files {
+        "dll/diag/gbe_diag_log.cpp",
+        "dll/diag/gbe_diag_log.h",
+        "dll/gc_common/gc_wire_envelope.cpp",
+        "dll/gc_common/gc_wire_envelope.h",
+        "dll/gc_common/gc_message_router.h",
+        "dll/gc_common/vpk_vdf_reader.cpp",
+        "dll/gc_common/vpk_vdf_reader.h",
+        "dll/dota2/econ_unlock_items.cpp",
+        "dll/dota2/econ_unlock_items.h",
+        "dll/patches/binary_patch_engine.cpp",
+        "dll/patches/binary_patch_engine.h",
+        "dll/game_profiles/app_profile_policy.cpp",
+        "dll/game_profiles/app_profile_policy.h",
+        "tests/gc_refactor/test_gc_refactor.cpp",
+    }
+    filter { "system:windows" }
+        links { "Psapi" }
+    filter { "system:linux" }
+        links { "pthread", "dl" }
+    filter {}
+-- End test_gc_refactor
+
+
 
 -- WINDOWS ONLY TARGETS START
 if os.target() == "windows" then

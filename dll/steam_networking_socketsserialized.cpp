@@ -17,8 +17,9 @@
 
 #include "dll/steam_networking_socketsserialized.h"
 #include "dll/gbe_dota_reconnect_shared.h"
+#include "diag/gbe_diag_log.h"
+#include "game_profiles/app_profile_policy.h"
 
-#include <cstdio>
 #include <cstring>
 
 namespace {
@@ -27,20 +28,14 @@ constexpr int GBE_kSerializedRendezvousPort = -5434;
 
 void GBE_LogSerializedNetSockTrace(const char *scope, uint64 local_id, uint64 remote_id, uint32 connection_id, uint32 size_or_reason)
 {
-    FILE *file = std::fopen("C:\\Users\\Public\\gbe_gc_debug.log", "a");
-    if (!file)
-        return;
-
-    std::fprintf(
-        file,
-        "[%s] local_id=%llu remote_id=%llu connection_id=%u size_or_reason=%u\n",
+    GBE_DIAG_DEBUG(
         scope ? scope : "NETSOCK_SERIALIZED_TRACE",
-        (unsigned long long)local_id,
-        (unsigned long long)remote_id,
+        "local_id=%llu remote_id=%llu connection_id=%u size_or_reason=%u",
+        static_cast<unsigned long long>(local_id),
+        static_cast<unsigned long long>(remote_id),
         connection_id,
         size_or_reason
     );
-    std::fclose(file);
 }
 
 }
@@ -104,7 +99,7 @@ void Steam_Networking_Sockets_Serialized::SendP2PRendezvous( CSteamID steamIDRem
     //   2. game_state >= 2 (game started)
     //   3. connect endpoint available (LAN IP)
     //   4. One-shot per connection_id to avoid firing repeatedly
-    {
+    if (gbe::profiles::GetAppRuntimePolicy(settings->get_local_game_id().AppID()).intercept_p2p_rendezvous_for_lan) {
         GBE_DotaReconnectContext ctx{};
         if (GBE_GetDotaReconnectContext(&ctx) &&
             steamIDRemote.ConvertToUint64() == ctx.server_id &&

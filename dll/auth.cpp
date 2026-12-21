@@ -16,6 +16,7 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/auth.h"
+#include "game_profiles/app_profile_policy.h"
 
 // this should be at least as long as SteamGameServer logon time
 #define STEAM_TICKET_PROCESS_TIME 0.15
@@ -893,8 +894,8 @@ void Auth_Manager::cancelTicket(uint32 number)
         return;
 
     const AppId_t app_id = settings->get_local_game_id().AppID();
-    if (app_id == 570) {
-        PRINT_DEBUG("suppressing network auth ticket cancel for Dota 2 ticket %u", number);
+    if (gbe::profiles::GetAppRuntimePolicy(app_id).suppress_auth_ticket_cancel_broadcast) {
+        PRINT_DEBUG("suppressing network auth ticket cancel for app %u ticket %u", app_id, number);
         outbound.erase(ticket);
         return;
     }

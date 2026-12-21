@@ -21,17 +21,12 @@
 #include "dll/base64.h"
 #include "dll/gbe_dota_reconnect_shared.h"
 #include "dll/dll.h"
-
-#include <cstdio>
+#include "diag/gbe_diag_log.h"
+#include "game_profiles/app_profile_policy.h"
 
 static void GBE_LogSteamUserState(const char *scope, const char *message)
 {
-    FILE *file = std::fopen("C:\\Users\\Public\\gbe_gc_debug.log", "a");
-    if (!file)
-        return;
-
-    std::fprintf(file, "[%s] %s\n", scope ? scope : "STEAM_USER", message ? message : "");
-    std::fclose(file);
+    GBE_DIAG_TRACE(scope ? scope : "STEAM_USER", "%s", message ? message : "");
 }
 
 Steam_User::Steam_User(Settings *settings, Local_Storage *local_storage, class Networking *network, class SteamCallResults *callback_results, class SteamCallBacks *callbacks, bool is_server)
@@ -100,8 +95,11 @@ bool Steam_User::BLoggedOn()
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
-    GBE_LogSteamUserState("STEAM_USER_BLOGGEDON", "forcing BLoggedOn=true");
-    return true;
+    if (gbe::profiles::GetAppRuntimePolicy(settings->get_local_game_id().AppID()).force_client_logged_on) {
+        GBE_LogSteamUserState("STEAM_USER_BLOGGEDON", "forcing BLoggedOn=true via app profile");
+        return true;
+    }
+    return !settings->is_offline();
 }
 
 ELogonState Steam_User::GetLogonState()
@@ -109,7 +107,15 @@ ELogonState Steam_User::GetLogonState()
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
-    GBE_LogSteamUserState("STEAM_USER_LOGONSTATE", "forcing GetLogonState=LoggedOn");
+    if (gbe::profiles::GetAppRuntimePolicy(settings->get_local_game_id().AppID()).force_client_logged_on) {
+        GBE_LogSteamUserState("STEAM_USER_LOGONSTATE", "forcing GetLogonState=LoggedOn via app profile");
+        return k_ELogonStateLoggedOn;
+    }
+    if (settings->is_offline()) {
+        if (call_logged_on) return k_ELogonStateLoggingOn;
+        if (call_logged_off) return k_ELogonStateLoggingOff;
+        return k_ELogonStateNotLoggedOn;
+    }
     return k_ELogonStateLoggedOn;
 }
 
@@ -118,8 +124,11 @@ bool Steam_User::BConnected()
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
-    GBE_LogSteamUserState("STEAM_USER_BCONNECTED", "forcing BConnected=true");
-    return true;
+    if (gbe::profiles::GetAppRuntimePolicy(settings->get_local_game_id().AppID()).force_client_logged_on) {
+        GBE_LogSteamUserState("STEAM_USER_BCONNECTED", "forcing BConnected=true via app profile");
+        return true;
+    }
+    return !settings->is_offline();
 }
 
 // returns the CSteamID of the account currently logged into the Steam client

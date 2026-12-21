@@ -47,6 +47,26 @@ jobs:
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     uses: "./.github/workflows/emu-build-all-win.yml"
     with:
-      matrix_prj: '["api_experimental"]'
+      matrix_prj: '["api_experimental", "test_gc_refactor"]'
       matrix_arch: '["x64"]'
       matrix_cfg: '["release"]'
+
+  emu-linux-pr:
+    name: "linux-tests"
+    runs-on: "ubuntu-24.04"
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    steps:
+      - name: "Checkout branch"
+        uses: actions/checkout@v6
+      - name: "Clone third-party build helpers (common/linux)"
+        uses: actions/checkout@v6
+        with:
+          ref: "third-party/common/linux"
+          path: "third-party/common/linux"
+      - name: "Build and run headless GC refactor tests"
+        shell: "bash"
+        run: |
+          chmod +x ./third-party/common/linux/premake/premake5
+          ./third-party/common/linux/premake/premake5 --file=premake5.lua --os=linux gmake
+          make -C build/project/gmake/linux -j4 config=release_x64 test_gc_refactor
+          ./build/linux/gmake/release/tests/gc_refactor/test_gc_refactor_x64
