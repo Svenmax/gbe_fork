@@ -4,6 +4,8 @@
 #include "gc_common/gc_message_router.h"
 #include "gc_common/vpk_vdf_reader.h"
 #include "dota2/econ_unlock_items.h"
+#include "dota2/dota_session_hub.h"
+#include "dll/gbe_dota_reconnect_shared.h"
 #include "patches/binary_patch_engine.h"
 #include "game_profiles/app_profile_policy.h"
 
@@ -367,6 +369,63 @@ void TestBinaryPatchSpansAndProfiles() {
     CHECK_TRUE(!spacewar_pol.intercept_p2p_rendezvous_for_lan);
 }
 
+void TestDotaSessionHubFsmAndReconnect() {
+    auto &hub = gbe::dota::GetDotaSessionHub();
+    hub.ResetAllForTests();
+
+    GBE_DotaReconnectContext rctx{};
+    CHECK_TRUE(!GBE_GetDotaReconnectContext(&rctx));
+
+    // 1. Server GC publishes active in-game lobby (state=2, game_state=2)
+    GBE_SharedDotaLobbyState srv{};
+    srv.active = true;
+    srv.lobby_id = 29822498642855090ULL;
+    srv.state = 2u;
+    srv.game_state = 2u;
+    srv.server_id = 0x0140C18FCA587C01ULL;
+    srv.connect = "192.168.1.10:27015";
+    srv.owner_steam_id = 76561198000000001ULL;
+    hub.PublishSharedLobby(srv, "test_server_ingame", /*is_server=*/true, nullptr);
+
+    // Reconnect context must now be valid!
+    CHECK_TRUE(GBE_GetDotaReconnectContext(&rctx));
+    CHECK_EQ(rctx.server_id, 0x0140C18FCA587C01ULL);
+    CHECK_EQ(rctx.game_state, 2u);
+    CHECK_EQ(std::string(rctx.connect), std::string("192.168.1.10:27015"));
+
+    // 2. Client GC publishing stale state=0/game_state=0 for SAME lobby_id must NOT regress Server GC state!
+    GBE_SharedDotaLobbyState cli = srv;
+    cli.state = 0u;
+    cli.game_state = 0u;
+    cli.server_id = 0ULL;
+    hub.PublishSharedLobby(cli, "test_client_stale", /*is_server=*/false, nullptr);
+    CHECK_EQ(hub.shared_lobby().state, 2u);
+    CHECK_EQ(hub.shared_lobby().game_state, 2u);
+    CHECK_EQ(hub.shared_lobby().server_id, 0x0140C18FCA587C01ULL);
+
+    // 3. Brand-new lobby_id from Client GC starts fresh at state=0/game_state=0 (no stale bleed-over!)
+    GBE_SharedDotaLobbyState new_lob{};
+    new_lob.active = true;
+    new_lob.lobby_id = 29999999999999999ULL;
+    new_lob.state = 0u;
+    new_lob.game_state = 0u;
+    hub.PublishSharedLobby(new_lob, "test_new_lobby", /*is_server=*/false, nullptr);
+    CHECK_EQ(hub.shared_lobby().lobby_id, 29999999999999999ULL);
+    CHECK_EQ(hub.shared_lobby().state, 0u);
+    CHECK_EQ(hub.shared_lobby().game_state, 0u);
+    CHECK_TRUE(!GBE_GetDotaReconnectContext(&rctx));
+
+    // 4. Normal signout deferred finalization lifecycle
+    hub.ArmNormalSignoutAfter25(29999999999999999ULL, "7004_signout", true, nullptr);
+    CHECK_TRUE(hub.IsNormalSignoutPendingAfter25());
+    uint64 consumed_id = 0;
+    CHECK_TRUE(hub.ConsumeNormalSignoutAfter25(&consumed_id, "25_retrieved", true, nullptr));
+    CHECK_EQ(consumed_id, 29999999999999999ULL);
+    CHECK_TRUE(!hub.IsNormalSignoutPendingAfter25());
+
+    hub.ResetAllForTests();
+}
+
 } // namespace
 
 int main() {
@@ -375,6 +434,7 @@ int main() {
     TestGcMessageRouterGuards();
     TestVpkAndVdfItemExtraction();
     TestBinaryPatchSpansAndProfiles();
+    TestDotaSessionHubFsmAndReconnect();
 
     if (g_failures == 0) {
         std::printf("[PASS] All test_gc_refactor suites passed (0 failures).\n");

@@ -21,6 +21,7 @@
 #include "base.h"
 #include "econ_item.h"
 #include "gc_common/gc_wire_envelope.h"
+#include "dota2/dota_session_state.h"
 
 class Steam_User_Items;
 class Steam_GameServer_Items;
@@ -28,17 +29,6 @@ struct GCMsgHdr_t;
 struct GCMsgHdrEx_t;
 struct ProtoBufMsgHeader_t;
 class CMsgProtoBufHeader;
-
-struct GBE_DotaLobbyMemberState
-{
-    uint64 steam_id{};
-    uint32 account_id{};
-    uint32 team{};
-    uint32 slot{};
-    uint32 hero_id{};
-    bool connected{};
-    uint32 leaver_status{};  // 0=NONE, 1=DISCONNECTED, 5=ABANDONED, etc.
-};
 
 class Steam_Game_Coordinator :
 public ISteamGameCoordinator

@@ -1300,6 +1300,7 @@ project "test_gc_refactor"
     }
     includedirs {
         "dll",
+        "sdk",
     }
     files {
         "dll/diag/gbe_diag_log.cpp",
@@ -1313,6 +1314,9 @@ project "test_gc_refactor"
         "dll/gc_common/vpk_vdf_reader.h",
         "dll/dota2/econ_unlock_items.cpp",
         "dll/dota2/econ_unlock_items.h",
+        "dll/dota2/dota_session_state.h",
+        "dll/dota2/dota_session_hub.cpp",
+        "dll/dota2/dota_session_hub.h",
         "dll/patches/binary_patch_engine.cpp",
         "dll/patches/binary_patch_engine.h",
         "dll/game_profiles/app_profile_policy.cpp",
