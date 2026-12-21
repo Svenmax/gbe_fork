@@ -4,6 +4,10 @@
 #include "dota2/dota_session_state.h"
 #include "dota2/econ_unlock_items.h"
 
+#include <mutex>
+
+struct GBE_DotaReconnectContext;
+
 namespace gbe {
 namespace dota {
 
@@ -20,6 +24,7 @@ struct VpkItemSchemaCache {
 class DotaSessionHub {
 public:
     const GBE_SharedDotaLobbyState &shared_lobby() const noexcept { return shared_lobby_; }
+    bool FillReconnectContext(GBE_DotaReconnectContext *out) const noexcept;
 
     // Publishes a new shared lobby snapshot. When `is_server == false` and `lobby_id` matches
     // the active shared lobby, monotonic `state`/`game_state`/`server_id` guards prevent the
@@ -50,7 +55,7 @@ public:
         const char *reason,
         bool is_server = false,
         const void *gc_inst = nullptr);
-    bool IsNormalSignoutPendingAfter25() const noexcept { return pending_normal_signout_after_25_; }
+    bool IsNormalSignoutPendingAfter25() const noexcept;
     bool ConsumeNormalSignoutAfter25(
         uint64 *out_lobby_id,
         const char *reason,
@@ -59,17 +64,12 @@ public:
     void ClearNormalSignoutAfter25() noexcept;
 
     // Cached ServerHello context for priming ServerWelcome
-    void RecordServerHello(const GBE_DotaServerHelloContext &ctx) noexcept { last_server_hello_ = ctx; }
+    void RecordServerHello(const GBE_DotaServerHelloContext &ctx) noexcept;
     const GBE_DotaServerHelloContext &last_server_hello() const noexcept { return last_server_hello_; }
 
     // Monotonic SO cache version & once-per-match equipped broadcast tracker
     uint64 NextEquipCacheVersion() noexcept;
-    bool TryMarkMatchEquippedBroadcastSent(uint64 match_id) noexcept {
-        if (match_id == 0 || last_broadcast_match_id_ == match_id)
-            return false;
-        last_broadcast_match_id_ = match_id;
-        return true;
-    }
+    bool TryMarkMatchEquippedBroadcastSent(uint64 match_id) noexcept;
 
     // VPK schema & loot list caches
     GBE_DotaLootListData &vpk_loot_data() noexcept { return vpk_loot_data_; }
@@ -79,6 +79,7 @@ public:
     void ResetAllForTests() noexcept;
 
 private:
+    mutable std::recursive_mutex mutex_;
     GBE_SharedDotaLobbyState shared_lobby_{};
     bool pending_normal_signout_after_25_{false};
     uint64 pending_normal_signout_lobby_id_{0};

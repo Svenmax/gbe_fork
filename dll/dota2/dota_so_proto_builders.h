@@ -134,6 +134,7 @@ bool GBE_PatchDotaWelcomeAccountObjects(std::string &inner_body, uint32 account_
 bool GBE_ExtractProtoFieldUint64(const uint8 *data, size_t size, const GBE_ProtoFieldView &view, uint64 &value);
 bool GBE_ExtractProtoFieldUint32(const uint8 *data, size_t size, const GBE_ProtoFieldView &view, uint32 &value);
 std::string GBE_FormatIPv4(uint32 value);
+bool GBE_IsPoisonDotaConnectIPv4(uint32 host_order_ip) noexcept;
 bool GBE_ExtractProtoFieldBytes(const uint8 *data, size_t size, const GBE_ProtoFieldView &view, std::string &value);
 bool GBE_ExtractProtoPackedUint32Field(const uint8 *data, size_t size, const GBE_ProtoFieldView &view, std::vector<uint32> &values);
 std::string GBE_FormatDota7034LeaverStateSummary(const std::string &input);

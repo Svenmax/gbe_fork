@@ -1401,6 +1401,13 @@ std::string GBE_FormatIPv4(uint32 value)
     return stream.str();
 }
 
+#include "dll/lan_ip_filter.h"
+
+bool GBE_IsPoisonDotaConnectIPv4(uint32 host_order_ip) noexcept
+{
+    return ::gbe::net::IsPoisonConnectIPv4(host_order_ip);
+}
+
 bool GBE_ExtractProtoFieldBytes(const uint8 *data, size_t size, const GBE_ProtoFieldView &view, std::string &value)
 {
     if (!view.found || view.wire_type != 2)

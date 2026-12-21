@@ -1009,8 +1009,14 @@ const std::vector<Econ_Item> &Steam_Game_Coordinator::load_items_from_file()
     items_loaded = true;
 
     nlohmann::json items_json;
-    if (!local_storage->load_json_file("", items_user_file, items_json))
+    if (!local_storage->load_json_file("", items_user_file, items_json) || !items_json.is_object())
         return items;
+
+    const char *env_unlock_disable = std::getenv("GBE_DOTA_UNLOCK_ITEMS");
+    const bool dota_vpk_unlock_enabled =
+        (gc_profile == GC_PROFILE_DOTA2) &&
+        !(env_unlock_disable && std::strcmp(env_unlock_disable, "0") == 0);
+    size_t skipped_untouched_vpk_items = 0;
 
     for (auto it = items_json.begin(); it != items_json.end(); it++) {
         Econ_Item new_item{};
@@ -1091,6 +1097,7 @@ const std::vector<Econ_Item> &Steam_Game_Coordinator::load_items_from_file()
             continue;
         }
 
+        const uint64 raw_local_id = new_item.id;
         new_item.id = item_id_local_to_network(new_item.id);
         new_item.original_id = item_id_local_to_network(new_item.original_id);
 
@@ -1103,7 +1110,23 @@ const std::vector<Econ_Item> &Steam_Game_Coordinator::load_items_from_file()
             new_item.custom_desc.clear();
         }
 
+        if (gc_profile == GC_PROFILE_DOTA2 && is_dota_vpk_auto_local_item_id(raw_local_id)) {
+            new_item.vpk_auto_injected = true;
+            if (dota_vpk_unlock_enabled && !has_user_item_customizations(new_item)) {
+                ++skipped_untouched_vpk_items;
+                continue;
+            }
+        }
+
         items.push_back(new_item);
+    }
+
+    if (skipped_untouched_vpk_items > 0) {
+        GBE_GC_DebugLog(
+            "GC_DOTA_ITEMS",
+            "pruned %zu untouched legacy VPK items while loading items.json (kept %zu user/customized items)",
+            skipped_untouched_vpk_items,
+            items.size());
     }
 
     return items;
@@ -1111,9 +1134,12 @@ const std::vector<Econ_Item> &Steam_Game_Coordinator::load_items_from_file()
 
 void Steam_Game_Coordinator::save_items_to_file()
 {
-    nlohmann::json items_json;
+    nlohmann::json items_json = nlohmann::json::object();
 
     for (const Econ_Item &item : items) {
+        if (!should_persist_econ_item(item))
+            continue;
+
         uint64 item_id = item_id_network_to_local(item.id);
 
         nlohmann::json json_item;
@@ -1722,7 +1748,11 @@ void Steam_Game_Coordinator::network_callback_inventory_request(Common_Message *
     auto response_msg = new GameServer_Items_Messages::InventoryResponse();
     response_msg->set_steam_api_call(request_msg.steam_api_call());
 
+    size_t sent_count = 0;
     for (const Econ_Item &item : items) {
+        if (gc_profile == GC_PROFILE_DOTA2 && item.vpk_auto_injected && item.equip_states.empty())
+            continue;
+        ++sent_count;
         auto new_item = response_msg->add_items();
         new_item->set_id(item.id);
         new_item->set_def(item.def);
@@ -1763,7 +1793,7 @@ void Steam_Game_Coordinator::network_callback_inventory_request(Common_Message *
     new_msg.set_dest_id(server_steamid);
     network->sendTo(&new_msg, true);
 
-    PRINT_DEBUG("server requested inventory, sent %u items", static_cast<uint32>(items.size()));
+    PRINT_DEBUG("server requested inventory, sent %u / %u items", static_cast<uint32>(sent_count), static_cast<uint32>(items.size()));
 }
 
 // user sent their inventory

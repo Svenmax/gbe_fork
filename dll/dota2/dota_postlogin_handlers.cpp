@@ -1274,7 +1274,12 @@ bool Steam_Game_Coordinator::GBE_HandleDotaDirectPostLoginRequest(uint32 unMsgTy
             }
         }
 
-        const uint32 connect_ip = public_ip != 0 ? public_ip : private_ip;
+        uint32 connect_ip = 0;
+        if (!GBE_IsPoisonDotaConnectIPv4(public_ip)) {
+            connect_ip = public_ip;
+        } else if (!GBE_IsPoisonDotaConnectIPv4(private_ip)) {
+            connect_ip = private_ip;
+        }
         const std::string runtime_connect = GBE_FormatDotaPracticeLobbyConnectFromIp(connect_ip);
         // 4508 reports the engine's actual listen address — always prefer it over
         // the peer-announce-derived getOwnIP() that was used at launch time.

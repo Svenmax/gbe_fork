@@ -8,25 +8,7 @@
 std::atomic<bool> GBE_dota_reconnect_eligible{true};
 
 bool GBE_GetDotaReconnectContext(GBE_DotaReconnectContext *out) {
-    if (!out)
-        return false;
-
-    const GBE_SharedDotaLobbyState &shared = gbe::dota::GetDotaSessionHub().shared_lobby();
-    if (!shared.valid || !shared.active)
-        return false;
-    if (shared.game_state < 2u)
-        return false;
-    if (shared.connect.empty())
-        return false;
-    if (shared.server_id == 0)
-        return false;
-
-    out->server_id = shared.server_id;
-    out->game_state = shared.game_state;
-    std::strncpy(out->connect, shared.connect.c_str(), sizeof(out->connect) - 1);
-    out->connect[sizeof(out->connect) - 1] = '\0';
-    out->owner_steam_id = shared.owner_steam_id;
-    return true;
+    return gbe::dota::GetDotaSessionHub().FillReconnectContext(out);
 }
 
 namespace gbe {
@@ -45,11 +27,34 @@ DotaSessionHub &GetDotaSessionHub() noexcept {
     return s_hub;
 }
 
+bool DotaSessionHub::FillReconnectContext(GBE_DotaReconnectContext *out) const noexcept {
+    if (!out)
+        return false;
+
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!shared_lobby_.valid || !shared_lobby_.active)
+        return false;
+    if (shared_lobby_.game_state < 2u)
+        return false;
+    if (shared_lobby_.connect.empty())
+        return false;
+    if (shared_lobby_.server_id == 0)
+        return false;
+
+    out->server_id = shared_lobby_.server_id;
+    out->game_state = shared_lobby_.game_state;
+    std::strncpy(out->connect, shared_lobby_.connect.c_str(), sizeof(out->connect) - 1);
+    out->connect[sizeof(out->connect) - 1] = '\0';
+    out->owner_steam_id = shared_lobby_.owner_steam_id;
+    return true;
+}
+
 void DotaSessionHub::PublishSharedLobby(
     const GBE_SharedDotaLobbyState &candidate,
     const char *reason,
     bool is_server,
     const void *gc_inst) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     const GBE_SharedDotaLobbyState prev = shared_lobby_;
     GBE_SharedDotaLobbyState next = candidate;
     next.valid = true;
@@ -62,6 +67,12 @@ void DotaSessionHub::PublishSharedLobby(
             next.game_state = prev.game_state;
         if (next.server_id == 0 && prev.server_id != 0)
             next.server_id = prev.server_id;
+    }
+
+    if (prev.lobby_id != next.lobby_id ||
+        (next.server_id != 0 && prev.server_id != next.server_id) ||
+        next.game_state < 2u) {
+        GBE_dota_reconnect_eligible.store(true);
     }
 
     const bool fsm_changed =
@@ -107,16 +118,19 @@ void DotaSessionHub::UpdateSharedLobbyEndpoint(
     const char *reason,
     bool is_server,
     const void *gc_inst) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!shared_lobby_.valid || shared_lobby_.lobby_id != lobby_id)
         return;
 
     bool changed = false;
     if (new_connect && shared_lobby_.connect != *new_connect) {
         shared_lobby_.connect = *new_connect;
+        GBE_dota_reconnect_eligible.store(true);
         changed = true;
     }
     if (new_server_id && shared_lobby_.server_id != *new_server_id) {
         shared_lobby_.server_id = *new_server_id;
+        GBE_dota_reconnect_eligible.store(true);
         changed = true;
     }
 
@@ -138,6 +152,7 @@ void DotaSessionHub::ResetSharedLobby(
     const char *reason,
     bool is_server,
     const void *gc_inst) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (shared_lobby_.valid || shared_lobby_.lobby_id != 0) {
         GBE_DIAG_INST(
             ::gbe::diag::Level::Info,
@@ -151,6 +166,7 @@ void DotaSessionHub::ResetSharedLobby(
             reason ? reason : "unknown");
     }
     shared_lobby_ = GBE_SharedDotaLobbyState{};
+    GBE_dota_reconnect_eligible.store(true);
 }
 
 void DotaSessionHub::ArmNormalSignoutAfter25(
@@ -158,6 +174,7 @@ void DotaSessionHub::ArmNormalSignoutAfter25(
     const char *reason,
     bool is_server,
     const void *gc_inst) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     pending_normal_signout_after_25_ = true;
     pending_normal_signout_lobby_id_ = lobby_id;
     GBE_DIAG_INST(
@@ -170,11 +187,17 @@ void DotaSessionHub::ArmNormalSignoutAfter25(
         reason ? reason : "unknown");
 }
 
+bool DotaSessionHub::IsNormalSignoutPendingAfter25() const noexcept {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return pending_normal_signout_after_25_;
+}
+
 bool DotaSessionHub::ConsumeNormalSignoutAfter25(
     uint64 *out_lobby_id,
     const char *reason,
     bool is_server,
     const void *gc_inst) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!pending_normal_signout_after_25_)
         return false;
     const uint64 lid = pending_normal_signout_lobby_id_;
@@ -194,11 +217,18 @@ bool DotaSessionHub::ConsumeNormalSignoutAfter25(
 }
 
 void DotaSessionHub::ClearNormalSignoutAfter25() noexcept {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     pending_normal_signout_after_25_ = false;
     pending_normal_signout_lobby_id_ = 0;
 }
 
+void DotaSessionHub::RecordServerHello(const GBE_DotaServerHelloContext &ctx) noexcept {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    last_server_hello_ = ctx;
+}
+
 uint64 DotaSessionHub::NextEquipCacheVersion() noexcept {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (equip_cache_version_ == 0) {
         equip_cache_version_ = static_cast<uint64>(
             std::chrono::duration_cast<std::chrono::microseconds>(
@@ -208,7 +238,16 @@ uint64 DotaSessionHub::NextEquipCacheVersion() noexcept {
     return ++equip_cache_version_;
 }
 
+bool DotaSessionHub::TryMarkMatchEquippedBroadcastSent(uint64 match_id) noexcept {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (match_id == 0 || last_broadcast_match_id_ == match_id)
+        return false;
+    last_broadcast_match_id_ = match_id;
+    return true;
+}
+
 void DotaSessionHub::ResetAllForTests() noexcept {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     shared_lobby_ = GBE_SharedDotaLobbyState{};
     pending_normal_signout_after_25_ = false;
     pending_normal_signout_lobby_id_ = 0;

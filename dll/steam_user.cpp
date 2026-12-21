@@ -726,6 +726,7 @@ void Steam_User::EndAuthSession( CSteamID steamID )
 void Steam_User::CancelAuthTicket( HAuthTicket hAuthTicket )
 {
     PRINT_DEBUG_ENTRY();
+    std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
     // Mark as eligible for Dota LAN reconnect interception.
     // When the player disconnects from a game server, Dota calls CancelAuthTicket.
@@ -739,8 +740,6 @@ void Steam_User::CancelAuthTicket( HAuthTicket hAuthTicket )
                 (unsigned long long)ctx.server_id, ctx.connect);
         }
     }
-
-    std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
     auth_manager->cancelTicket(hAuthTicket);
 }

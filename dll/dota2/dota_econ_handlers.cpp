@@ -119,10 +119,15 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
                 try { max_items = std::stoul(env_max); } catch (...) {}
             }
 
-            // Collect existing def_indices from user items to avoid duplicates
-            std::unordered_set<uint32_t> existing_defs;
+            // Collect existing (def_index, quality) pairs and item_ids from user items to avoid duplicates or ID collisions
+            auto make_def_qual_key = [](uint32_t def_idx, uint32_t qual) -> uint64_t {
+                return (static_cast<uint64_t>(def_idx) << 16ull) | static_cast<uint64_t>(qual & 0xFFFFu);
+            };
+            std::unordered_set<uint64_t> existing_def_qual;
+            std::unordered_set<uint64_t> used_item_ids;
             for (const Econ_Item &item : local_items) {
-                existing_defs.insert(item.def);
+                existing_def_qual.insert(make_def_qual_key(item.def, static_cast<uint32_t>(item.quality)));
+                used_item_ids.insert(item.id);
             }
 
             // Find the type_id=1 object (or create one)
@@ -138,93 +143,107 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
                 item_object->set_type_id(1u);
             }
 
-            // Item ID: use a simple sequential scheme.
-            // Start from a base that won't collide with user items.json
-            // (which go through item_id_local_to_network and use high bits for account_id).
-            // We use IDs in [0x40000001 .. 0x40000001+N] with account_id in high 32 bits.
+            // Deterministic VPK Item IDs derived from def_index + quality tier so equipped/customized
+            // items persisted in items.json keep stable IDs across restarts and client patches:
+            //   base Unique (4): 0x40000000 + def_index
+            //   Glitter    (22): 0x44000000 + def_index
+            //   Holo       (23): 0x48000000 + def_index
+            //   Gold       (24): 0x4C000000 + def_index
+            // Falls back to [0x50000001..] if a legacy items.json entry already occupies the slot.
             const uint32_t account_id = steam_id.GetAccountID();
-            uint32_t item_seq = 1; // sequential counter within our block
+            uint32_t item_seq = 1;
+            uint32_t fallback_seq = 1;
+            auto alloc_vpk_item_id = [&](uint32_t preferred_local_id) -> uint64_t {
+                uint64_t candidate = (static_cast<uint64_t>(preferred_local_id) << 32ull) | static_cast<uint64_t>(account_id);
+                while (used_item_ids.count(candidate) != 0) {
+                    candidate = (static_cast<uint64_t>(0x50000000u + fallback_seq++) << 32ull) | static_cast<uint64_t>(account_id);
+                }
+                used_item_ids.insert(candidate);
+                return candidate;
+            };
             size_t injected_count = 0;
+            size_t skipped_existing_count = 0;
 
             for (const auto &def : vpk_item_defs) {
-                if (existing_defs.count(def.def_index)) continue;
                 if (injected_count >= max_items) break;
 
-                CSOEconItem proto_item;
-                // ID format: high 32 bits = base marker (0x40), low 32 bits = account_id XOR seq
-                // This avoids collision with item_id_local_to_network which puts seq in high bits
-                uint64_t item_id = (static_cast<uint64_t>(0x40000000u + item_seq) << 32ull) | static_cast<uint64_t>(account_id);
-                proto_item.set_id(item_id);
-                proto_item.set_account_id(account_id);
-                proto_item.set_def_index(def.def_index);
-                // Inventory position: use backpack region.
-                // Dota uses bit 31 clear, bits 0-15 for position.
-                // Position 0 means "not in backpack", valid positions start at 1.
-                proto_item.set_inventory(item_seq); // simple 1-based position
-                proto_item.set_quantity(1);
-                proto_item.set_level(1);
-                proto_item.set_quality(4); // Unique
-                proto_item.set_flags(0);
-                proto_item.set_origin(0);
-                proto_item.set_in_use(false);
-                proto_item.set_style(0);
-                proto_item.set_original_id(item_id);
-                proto_item.set_contains_equipped_state(false);
-                proto_item.set_contains_equipped_state_v2(false);
+                if (existing_def_qual.count(make_def_qual_key(def.def_index, 4u)) == 0) {
+                    const uint32_t pref_base = (def.def_index > 0u && def.def_index < 0x03FFFFFFu)
+                        ? (0x40000000u + def.def_index)
+                        : (0x50000000u + fallback_seq++);
+                    uint64_t item_id = alloc_vpk_item_id(pref_base);
 
-                // Add attr=400 (unlocked styles bitmask) to ALL items unconditionally.
-                // Setting 0xFFFFFFFF ensures all styles are unlocked from the start,
-                // so the client never shows "locked" UI for any style variant.
-                // For single-style items this is harmless (style 0 is always available).
-                {
-                    auto *attr = proto_item.add_attribute();
-                    attr->set_def_index(400u);
-                    uint32_t all_unlocked = 0xFFFFFFFFu;
-                    std::string val_bytes(reinterpret_cast<const char *>(&all_unlocked), 4);
-                    attr->set_value_bytes(val_bytes);
+                    CSOEconItem proto_item;
+                    proto_item.set_id(item_id);
+                    proto_item.set_account_id(account_id);
+                    proto_item.set_def_index(def.def_index);
+                    proto_item.set_inventory(item_seq);
+                    proto_item.set_quantity(1);
+                    proto_item.set_level(1);
+                    proto_item.set_quality(4); // Unique
+                    proto_item.set_flags(0);
+                    proto_item.set_origin(0);
+                    proto_item.set_in_use(false);
+                    proto_item.set_style(0);
+                    proto_item.set_original_id(item_id);
+                    proto_item.set_contains_equipped_state(false);
+                    proto_item.set_contains_equipped_state_v2(false);
+
+                    {
+                        auto *attr = proto_item.add_attribute();
+                        attr->set_def_index(400u);
+                        uint32_t all_unlocked = 0xFFFFFFFFu;
+                        std::string val_bytes(reinterpret_cast<const char *>(&all_unlocked), 4);
+                        attr->set_value_bytes(val_bytes);
+                    }
+
+                    item_object->add_object_data(proto_item.SerializeAsString());
+
+                    Econ_Item mem_item;
+                    mem_item.id = item_id;
+                    mem_item.def = def.def_index;
+                    mem_item.level = 1;
+                    mem_item.quality = static_cast<EItemQuality>(4); // Unique
+                    mem_item.inv_pos = item_seq;
+                    mem_item.quantity = 1;
+                    mem_item.flags = 0;
+                    mem_item.origin = 0;
+                    mem_item.in_use = false;
+                    mem_item.original_id = item_id;
+                    mem_item.style = 0;
+                    mem_item.vpk_auto_injected = true;
+
+                    {
+                        Econ_Item_Attribute unlock_attr;
+                        unlock_attr.def = 400u;
+                        uint32_t all_unlocked = 0xFFFFFFFFu;
+                        unlock_attr.value_bytes.assign(reinterpret_cast<const char *>(&all_unlocked), 4);
+                        unlock_attr.type = Econ_Item_Attribute::ATTR_TYPE_INT;
+                        mem_item.attributes.push_back(unlock_attr);
+                    }
+
+                    items.push_back(mem_item);
+                    item_seq++;
+                    injected_count++;
+                } else {
+                    skipped_existing_count++;
                 }
-
-                item_object->add_object_data(proto_item.SerializeAsString());
-
-                // Also add to in-memory items vector so equip handler (2569) can find them
-                Econ_Item mem_item;
-                mem_item.id = item_id;
-                mem_item.def = def.def_index;
-                mem_item.level = 1;
-                mem_item.quality = static_cast<EItemQuality>(4); // Unique
-                mem_item.inv_pos = item_seq;
-                mem_item.quantity = 1;
-                mem_item.flags = 0;
-                mem_item.origin = 0;
-                mem_item.in_use = false;
-                mem_item.original_id = item_id;
-                mem_item.style = 0;
-
-                // Add style unlock attr to in-memory item (all items get attr 400)
-                {
-                    Econ_Item_Attribute unlock_attr;
-                    unlock_attr.def = 400u;
-                    uint32_t all_unlocked = 0xFFFFFFFFu;
-                    unlock_attr.value_bytes.assign(reinterpret_cast<const char *>(&all_unlocked), 4);
-                    unlock_attr.type = Econ_Item_Attribute::ATTR_TYPE_INT;
-                    mem_item.attributes.push_back(unlock_attr);
-                }
-
-                items.push_back(mem_item);
-
-                item_seq++;
-                injected_count++;
 
                 // Inject sticker quality variants (quality field = 22, 23, 24)
-                // Each sticker has Glitter/Holo/Gold variants that the client
-                // treats as separate collectible items. The variant is determined
-                // by CSOEconItem.quality field, not by attributes.
-                // These do NOT count against max_items to avoid displacing other base items.
                 if (def.is_sticker) {
                     static const uint32_t sticker_variant_qualities[] = { 22, 23, 24 };
                     for (uint32_t sq : sticker_variant_qualities) {
+                        if (existing_def_qual.count(make_def_qual_key(def.def_index, sq)) != 0) {
+                            skipped_existing_count++;
+                            continue;
+                        }
+                        const uint32_t tier_prefix = (sq == 22u) ? 0x44000000u : ((sq == 23u) ? 0x48000000u : 0x4C000000u);
+                        const uint32_t pref_var = (def.def_index > 0u && def.def_index < 0x03FFFFFFu)
+                            ? (tier_prefix + def.def_index)
+                            : (0x50000000u + fallback_seq++);
+                        uint64_t var_id = alloc_vpk_item_id(pref_var);
+
                         CSOEconItem variant_item;
-                        uint64_t var_id = (static_cast<uint64_t>(0x40000000u + item_seq) << 32ull) | static_cast<uint64_t>(account_id);
                         variant_item.set_id(var_id);
                         variant_item.set_account_id(account_id);
                         variant_item.set_def_index(def.def_index);
@@ -242,7 +261,6 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
 
                         item_object->add_object_data(variant_item.SerializeAsString());
 
-                        // In-memory copy
                         Econ_Item var_mem;
                         var_mem.id = var_id;
                         var_mem.def = def.def_index;
@@ -255,6 +273,7 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
                         var_mem.in_use = false;
                         var_mem.original_id = var_id;
                         var_mem.style = 0;
+                        var_mem.vpk_auto_injected = true;
 
                         items.push_back(var_mem);
                         item_seq++;
@@ -263,7 +282,7 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
             }
 
             GBE_GC_DebugLog("GC_DOTA_ITEMS", "injected %zu CSOEconItem entries from %zu unique defs (skipped %zu existing)",
-                injected_count, vpk_item_defs.size(), existing_defs.size());
+                injected_count, vpk_item_defs.size(), skipped_existing_count);
 
             // Ensure ALL existing items have attr=400 with all bits set.
             // Items loaded from items.json may or may not already have attr=400.

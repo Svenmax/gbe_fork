@@ -30,6 +30,13 @@ static uint32_t upper_range_ips[MAX_BROADCASTS];
 
 #define MAX_UDP_SIZE 16384
 
+#include "dll/lan_ip_filter.h"
+
+static inline bool is_poison_lan_announce_ipv4(uint32 host_order_ip) noexcept
+{
+    return ::gbe::net::IsPoisonLanAnnounceIPv4(host_order_ip);
+}
+
 #if defined(STEAM_WIN32)
 
 static void get_broadcast_info(uint16 port)
@@ -62,6 +69,9 @@ static void get_broadcast_info(uint16 port)
                 pAdapter->FirstUnicastAddress->OnLinkPrefixLength <= 32) {
                 sockaddr_in *addr_ptr = (sockaddr_in *)(pAdapter->FirstUnicastAddress->Address.lpSockaddr);
                 uint32 iface_ip = ntohl(addr_ptr->sin_addr.s_addr);
+                if (is_poison_lan_announce_ipv4(iface_ip)) {
+                    continue;
+                }
 
                 ULONG prefix = pAdapter->FirstUnicastAddress->OnLinkPrefixLength;
                 uint32 subnet_mask = (prefix == 0) ? 0 : (0xFFFFFFFFu << (32 - prefix));
@@ -119,6 +129,14 @@ static void get_broadcast_info(uint16 port)
     int i, count = ifconf.ifc_len / sizeof(struct ifreq);
 
     for (i = 0; i < count; i++) {
+        struct ifreq addr_req = i_faces[i];
+        if (ioctl(sock, SIOCGIFADDR, &addr_req) == 0 && addr_req.ifr_addr.sa_family == AF_INET) {
+            const auto *unicast4 = reinterpret_cast<const struct sockaddr_in *>(&addr_req.ifr_addr);
+            if (is_poison_lan_announce_ipv4(ntohl(unicast4->sin_addr.s_addr))) {
+                continue;
+            }
+        }
+
         /* there are interfaces with are incapable of broadcast */
         if (ioctl(sock, SIOCGIFBRDADDR, &i_faces[i]) < 0)
             continue;
@@ -672,7 +690,10 @@ bool Networking::handle_announce(Common_Message *msg, IP_PORT ip_port)
         CSteamID search_id((uint64)msg->announce().peers(i).id());
         auto id_temp = std::find(ids.begin(), ids.end(), search_id);
         if (id_temp != ids.end()) {
-            own_ip = ntohl(msg->announce().peers(i).ip());
+            const uint32 candidate_ip = ntohl(msg->announce().peers(i).ip());
+            if (!is_poison_lan_announce_ipv4(candidate_ip)) {
+                own_ip = candidate_ip;
+            }
         }
 
         Connection *conn = find_connection((uint64)msg->announce().peers(i).id(), msg->announce().peers(i).appid());

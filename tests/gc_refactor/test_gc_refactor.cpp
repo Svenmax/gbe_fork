@@ -5,15 +5,20 @@
 #include "gc_common/vpk_vdf_reader.h"
 #include "dota2/econ_unlock_items.h"
 #include "dota2/dota_session_hub.h"
+#include "dota2/econ_item_persistence_policy.h"
 #include "dll/gbe_dota_reconnect_shared.h"
+#include "dll/lan_ip_filter.h"
 #include "patches/binary_patch_engine.h"
 #include "game_profiles/app_profile_policy.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32) && !defined(__WINDOWS__)
@@ -430,6 +435,145 @@ void TestDotaSessionHubFsmAndReconnect() {
     hub.ResetAllForTests();
 }
 
+constexpr uint32_t MakeIPv4(uint8_t a, uint8_t b, uint8_t c, uint8_t d) noexcept {
+    return (static_cast<uint32_t>(a) << 24u) |
+           (static_cast<uint32_t>(b) << 16u) |
+           (static_cast<uint32_t>(c) << 8u) |
+           static_cast<uint32_t>(d);
+}
+
+void TestLanIpFilterPreservesVirtualLan() {
+    // Poison ranges must be rejected:
+    CHECK_TRUE(gbe::net::IsPoisonConnectIPv4(MakeIPv4(0, 0, 0, 0)));
+    CHECK_TRUE(gbe::net::IsPoisonConnectIPv4(MakeIPv4(255, 255, 255, 255)));
+    CHECK_TRUE(gbe::net::IsPoisonConnectIPv4(MakeIPv4(169, 254, 68, 6)));     // APIPA / Valve SDR FakeIP
+    CHECK_TRUE(gbe::net::IsPoisonConnectIPv4(MakeIPv4(198, 18, 0, 1)));       // Clash TUN Fake-IP
+    CHECK_TRUE(gbe::net::IsPoisonConnectIPv4(MakeIPv4(198, 19, 255, 254)));   // Clash TUN Fake-IP upper half
+    CHECK_TRUE(gbe::net::IsPoisonConnectIPv4(MakeIPv4(224, 0, 0, 1)));        // Multicast
+
+    // Loopback is allowed for single-player 4508 connect fallback, but rejected for LAN announce own_ip:
+    CHECK_TRUE(!gbe::net::IsPoisonConnectIPv4(MakeIPv4(127, 0, 0, 1)));
+    CHECK_TRUE(gbe::net::IsPoisonLanAnnounceIPv4(MakeIPv4(127, 0, 0, 1)));
+
+    // Physical LAN & ALL virtual-LAN / SD-WAN ranges must be preserved:
+    CHECK_TRUE(!gbe::net::IsPoisonLanAnnounceIPv4(MakeIPv4(192, 168, 1, 25)));    // Router LAN / ZeroTier
+    CHECK_TRUE(!gbe::net::IsPoisonLanAnnounceIPv4(MakeIPv4(10, 144, 144, 1)));    // EasyTier / ZeroTier / WireGuard
+    CHECK_TRUE(!gbe::net::IsPoisonLanAnnounceIPv4(MakeIPv4(172, 16, 10, 5)));     // Oray / WireGuard / LAN
+    CHECK_TRUE(!gbe::net::IsPoisonLanAnnounceIPv4(MakeIPv4(26, 45, 120, 8)));     // Radmin VPN
+    CHECK_TRUE(!gbe::net::IsPoisonLanAnnounceIPv4(MakeIPv4(25, 12, 34, 56)));     // Hamachi
+    CHECK_TRUE(!gbe::net::IsPoisonLanAnnounceIPv4(MakeIPv4(100, 64, 88, 12)));    // Tailscale / Headscale / CGNAT
+    CHECK_TRUE(!gbe::net::IsPoisonLanAnnounceIPv4(MakeIPv4(198, 20, 1, 1)));      // Outside 198.18.0.0/15
+}
+
+void TestDotaReconnectRearmAndThreadSafety() {
+    auto &hub = gbe::dota::GetDotaSessionHub();
+    hub.ResetAllForTests();
+
+    GBE_SharedDotaLobbyState srv{};
+    srv.active = true;
+    srv.lobby_id = 30000000000000001ULL;
+    srv.state = 2u;
+    srv.game_state = 2u;
+    srv.server_id = 0x01400001C0A8010AULL;
+    srv.connect = "26.10.20.30:27015";
+    srv.owner_steam_id = 76561198045163843ULL;
+    hub.PublishSharedLobby(srv, "test_init", true, nullptr);
+    CHECK_TRUE(GBE_dota_reconnect_eligible.load());
+
+    // Simulate consumed P2P interception where connection attempt timed out (no auth ticket issued)
+    GBE_dota_reconnect_eligible.store(false);
+    const std::string updated_ep = "26.10.20.31:27015";
+    hub.UpdateSharedLobbyEndpoint(srv.lobby_id, &updated_ep, nullptr, "4508_update", true, nullptr);
+    CHECK_TRUE(GBE_dota_reconnect_eligible.load());
+
+    // Consumed again -> ResetSharedLobby must re-arm
+    GBE_dota_reconnect_eligible.store(false);
+    hub.ResetSharedLobby("leave_lobby", false, nullptr);
+    CHECK_TRUE(GBE_dota_reconnect_eligible.load());
+
+    // Multi-threaded stress test: writer mutates std::string connect with varying lengths (> SSO buffer)
+    // while reader concurrently snapshots GBE_GetDotaReconnectContext without holding global_mutex.
+    hub.PublishSharedLobby(srv, "stress_init", true, nullptr);
+    std::atomic<bool> stop{false};
+    std::atomic<int> bad_reads{0};
+
+    std::thread writer([&]() {
+        for (int i = 0; i < 1500; ++i) {
+            const std::string ep = (i % 2 == 0)
+                ? "192.168.100.200:27015"
+                : "100.101.102.103:27015";
+            const uint64 sid = 0x0140000100000000ULL + static_cast<uint64>(i + 1);
+            hub.UpdateSharedLobbyEndpoint(srv.lobby_id, &ep, &sid, "stress_ep", true, nullptr);
+        }
+        stop.store(true);
+    });
+
+    std::thread reader([&]() {
+        while (!stop.load()) {
+            GBE_DotaReconnectContext ctx{};
+            if (GBE_GetDotaReconnectContext(&ctx)) {
+                const std::string s(ctx.connect);
+                if (s != "26.10.20.30:27015" &&
+                    s != "192.168.100.200:27015" &&
+                    s != "100.101.102.103:27015") {
+                    bad_reads.fetch_add(1);
+                }
+            }
+        }
+    });
+
+    writer.join();
+    reader.join();
+    CHECK_EQ(bad_reads.load(), 0);
+
+    hub.ResetAllForTests();
+}
+
+void TestEconItemVpkPersistenceFilter() {
+    struct MockAttr { uint32_t def{}; };
+    struct MockItem {
+        uint64_t id{};
+        uint32_t def{};
+        uint8_t style{};
+        bool vpk_auto_injected{};
+        std::string custom_name;
+        std::string custom_desc;
+        std::map<uint16_t, uint16_t> equip_states;
+        std::vector<MockAttr> attributes;
+    };
+
+    // 1. Untouched VPK auto-injected item (only attr 400 unlocked-styles bitmask) -> do NOT persist to items.json
+    MockItem vpk_item{};
+    vpk_item.id = (0x40003BD3ULL << 32ull) | 84898115ULL;
+    vpk_item.def = 15315u;
+    vpk_item.vpk_auto_injected = true;
+    vpk_item.attributes.push_back(MockAttr{400u});
+
+    CHECK_TRUE(gbe::econ::IsDotaVpkAutoLocalItemId(0x40003BD3ULL));
+    CHECK_TRUE(!gbe::econ::ShouldPersistEconItem(vpk_item));
+
+    // 2. Equipping it marks it persistent; unequipping it returns to non-persistent
+    vpk_item.equip_states[2] = 0;
+    CHECK_TRUE(gbe::econ::ShouldPersistEconItem(vpk_item));
+    vpk_item.equip_states.clear();
+    CHECK_TRUE(!gbe::econ::ShouldPersistEconItem(vpk_item));
+
+    // 3. Changing style or socketing a gem marks it persistent
+    vpk_item.style = 2;
+    CHECK_TRUE(gbe::econ::ShouldPersistEconItem(vpk_item));
+    vpk_item.style = 0;
+
+    vpk_item.attributes.push_back(MockAttr{380u});
+    CHECK_TRUE(gbe::econ::ShouldPersistEconItem(vpk_item));
+
+    // 4. User-owned / store-purchased / TF2 items (vpk_auto_injected == false) ALWAYS persist
+    MockItem user_item{};
+    user_item.id = (1ULL << 32ull) | 84898115ULL;
+    user_item.def = 500u;
+    user_item.vpk_auto_injected = false;
+    CHECK_TRUE(gbe::econ::ShouldPersistEconItem(user_item));
+}
+
 } // namespace
 
 int main() {
@@ -439,6 +583,9 @@ int main() {
     TestVpkAndVdfItemExtraction();
     TestBinaryPatchSpansAndProfiles();
     TestDotaSessionHubFsmAndReconnect();
+    TestLanIpFilterPreservesVirtualLan();
+    TestDotaReconnectRearmAndThreadSafety();
+    TestEconItemVpkPersistenceFilter();
 
     if (g_failures == 0) {
         std::printf("[PASS] All test_gc_refactor suites passed (0 failures).\n");

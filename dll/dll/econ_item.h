@@ -19,6 +19,7 @@
 #define __INCLUDED_ECON_ITEM_H__
 
 #include "base.h"
+#include "dota2/econ_item_persistence_policy.h"
 
 //===============================================================================================================
 // POSITION HANDLING
@@ -79,9 +80,25 @@ struct Econ_Item
     bool in_use{};
     uint64 original_id{};
     uint8 style{};
+    bool vpk_auto_injected{};
     std::map<uint16, uint16> equip_states;
     std::vector<Econ_Item_Attribute> attributes;
 };
+
+inline constexpr bool is_dota_vpk_auto_local_item_id(uint64 local_id) noexcept
+{
+    return ::gbe::econ::IsDotaVpkAutoLocalItemId(local_id);
+}
+
+inline bool has_user_item_customizations(const Econ_Item &item) noexcept
+{
+    return ::gbe::econ::HasUserItemCustomizations(item);
+}
+
+inline bool should_persist_econ_item(const Econ_Item &item) noexcept
+{
+    return ::gbe::econ::ShouldPersistEconItem(item);
+}
 
 inline bool check_econ_item_name(const std::string &name)
 {

@@ -20,11 +20,15 @@
 #include "diag/gbe_diag_log.h"
 #include "game_profiles/app_profile_policy.h"
 
+#include <chrono>
 #include <cstring>
 
 namespace {
 
 constexpr int GBE_kSerializedRendezvousPort = -5434;
+uint64 GBE_last_rendezvous_server_id = 0;
+uint32 GBE_last_rendezvous_conn_id = 0;
+std::chrono::steady_clock::time_point GBE_last_rendezvous_time{};
 
 void GBE_LogSerializedNetSockTrace(const char *scope, uint64 local_id, uint64 remote_id, uint32 connection_id, uint32 size_or_reason)
 {
@@ -106,15 +110,28 @@ void Steam_Networking_Sockets_Serialized::SendP2PRendezvous( CSteamID steamIDRem
             ctx.game_state >= 2 &&
             ctx.connect[0] != '\0')
         {
-            // One-shot: use eligible flag to avoid firing more than once per P2P attempt.
-            // The flag is set to true by default (always eligible) and cleared after firing.
-            // GetAuthSessionTicket resets it to true (new connection established).
-            // CancelAuthTicket also sets it to true (disconnect, ready for reconnect).
+            // One-shot per P2P attempt: suppress packet bursts on the same connection_id,
+            // while automatically re-arming if Dota opens a fresh connection_id after a
+            // timeout (e.g. user clicked Reconnect when no auth ticket was ever issued).
+            const auto now = std::chrono::steady_clock::now();
+            const bool new_attempt_after_cooldown =
+                (unConnectionIDSrc != 0 && unConnectionIDSrc != GBE_last_rendezvous_conn_id &&
+                 (GBE_last_rendezvous_time.time_since_epoch().count() == 0 ||
+                  std::chrono::duration_cast<std::chrono::milliseconds>(now - GBE_last_rendezvous_time).count() >= 3000)) ||
+                (ctx.server_id != GBE_last_rendezvous_server_id);
+            if (new_attempt_after_cooldown) {
+                GBE_dota_reconnect_eligible.store(true);
+            }
+
             bool expected = true;
             if (GBE_dota_reconnect_eligible.compare_exchange_strong(expected, false)) {
+                GBE_last_rendezvous_server_id = ctx.server_id;
+                GBE_last_rendezvous_conn_id = unConnectionIDSrc;
+                GBE_last_rendezvous_time = now;
                 GBE_ReconnectLog("GBE_RECONNECT",
-                    "Intercepted SendP2PRendezvous: remote_id=%llu matches server_id=%llu, firing GameServerChangeRequested_t endpoint=%s",
+                    "Intercepted SendP2PRendezvous: remote_id=%llu conn_id=%u matches server_id=%llu, firing GameServerChangeRequested_t endpoint=%s",
                     (unsigned long long)steamIDRemote.ConvertToUint64(),
+                    unConnectionIDSrc,
                     (unsigned long long)ctx.server_id,
                     ctx.connect);
 
@@ -158,6 +175,13 @@ void Steam_Networking_Sockets_Serialized::SendP2PConnectionFailure( CSteamID ste
 
     if (!steamIDRemote.IsValid())
         return;
+
+    if (gbe::profiles::GetAppRuntimePolicy(settings->get_local_game_id().AppID()).intercept_p2p_rendezvous_for_lan) {
+        GBE_DotaReconnectContext ctx{};
+        if (GBE_GetDotaReconnectContext(&ctx) && steamIDRemote.ConvertToUint64() == ctx.server_id) {
+            GBE_dota_reconnect_eligible.store(true);
+        }
+    }
 
     SteamNetworkingSocketsRecvP2PFailure_t failure = {};
     failure.steamIDRemote = settings->get_local_steam_id().ConvertToUint64();
