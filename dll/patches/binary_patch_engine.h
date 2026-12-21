@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace gbe {
@@ -24,7 +25,8 @@ bool QueryLoadedModuleSpans(
     const char *const *candidate_names,
     std::vector<MemorySpan> &exec_spans_out,
     std::vector<MemorySpan> &readable_spans_out,
-    const char **matched_name_out = nullptr) noexcept;
+    const char **matched_name_out = nullptr,
+    std::string *matched_path_out = nullptr) noexcept;
 
 // Safe cross-platform code patching (VirtualProtect / mprotect + instruction cache flush).
 bool PatchBytesSafe(uint8_t *address, const uint8_t *expected_old, const uint8_t *replacement, size_t count) noexcept;

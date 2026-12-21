@@ -4,6 +4,7 @@
 
 #include "patches/binary_patch_engine.h"
 #include "diag/gbe_diag_log.h"
+#include "steam/isteamnetworkingutils.h"
 
 #include <atomic>
 #include <chrono>
@@ -153,11 +154,14 @@ bool QueryLoadedModuleSpans(
     const char *const *candidate_names,
     std::vector<MemorySpan> &exec_spans_out,
     std::vector<MemorySpan> &readable_spans_out,
-    const char **matched_name_out) noexcept {
+    const char **matched_name_out,
+    std::string *matched_path_out) noexcept {
     exec_spans_out.clear();
     readable_spans_out.clear();
     if (matched_name_out)
         *matched_name_out = nullptr;
+    if (matched_path_out)
+        matched_path_out->clear();
     if (!candidate_names)
         return false;
 
@@ -209,6 +213,8 @@ bool QueryLoadedModuleSpans(
         }
         if (matched_name_out)
             *matched_name_out = candidate_names[idx];
+        if (matched_path_out)
+            *matched_path_out = candidate_names[idx];
         return true;
     }
     return false;
@@ -241,6 +247,8 @@ bool QueryLoadedModuleSpans(
             if (!exec_spans_out.empty()) {
                 if (matched_name_out)
                     *matched_name_out = wanted;
+                if (matched_path_out)
+                    *matched_path_out = img_name;
                 return true;
             }
         }
@@ -252,7 +260,8 @@ bool QueryLoadedModuleSpans(
         std::vector<MemorySpan> *exec_spans;
         std::vector<MemorySpan> *readable_spans;
         const char *matched;
-    } ctx{candidate_names, &exec_spans_out, &readable_spans_out, nullptr};
+        std::string matched_full_path;
+    } ctx{candidate_names, &exec_spans_out, &readable_spans_out, nullptr, {}};
 
     const int rc = dl_iterate_phdr(
         [](struct dl_phdr_info *info, size_t, void *user_data) -> int {
@@ -291,6 +300,7 @@ bool QueryLoadedModuleSpans(
 
             if (!c->exec_spans->empty()) {
                 c->matched = hit;
+                c->matched_full_path = info->dlpi_name;
                 return 1;
             }
             c->readable_spans->clear();
@@ -301,6 +311,8 @@ bool QueryLoadedModuleSpans(
     if (rc != 0 && ctx.matched) {
         if (matched_name_out)
             *matched_name_out = ctx.matched;
+        if (matched_path_out)
+            *matched_path_out = ctx.matched_full_path;
         return true;
     }
     return false;
@@ -422,8 +434,86 @@ bool ApplyNetworkingSocketsPatch(const std::vector<MemorySpan> &exec_spans, cons
         }
     }
 
-    GBE_DIAG_WARN("PATCH_NETSOCK", "No matching pattern found for IP_AllowWithoutAuth");
+    GBE_DIAG_DEBUG("PATCH_NETSOCK", "No binary pattern match for console net_option visibility (API config handles LAN auth)");
     return false;
+}
+
+ISteamNetworkingUtils *ResolveValveSteamNetworkingUtils(const char *module_name, const std::string &module_path) noexcept {
+    using FnSteamNetworkingUtilsLibV4 = ISteamNetworkingUtils *(*)();
+    FnSteamNetworkingUtilsLibV4 fn = nullptr;
+
+#ifdef __WINDOWS__
+    (void)module_path;
+    if (module_name) {
+        if (HMODULE mod = GetModuleHandleA(module_name)) {
+            fn = reinterpret_cast<FnSteamNetworkingUtilsLibV4>(GetProcAddress(mod, "SteamNetworkingUtils_LibV4"));
+        }
+    }
+#else
+    (void)module_name;
+    void *handle = nullptr;
+    if (!module_path.empty()) {
+        handle = dlopen(module_path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+    }
+    if (handle) {
+        fn = reinterpret_cast<FnSteamNetworkingUtilsLibV4>(dlsym(handle, "SteamNetworkingUtils_LibV4"));
+        dlclose(handle);
+    }
+    if (!fn) {
+        fn = reinterpret_cast<FnSteamNetworkingUtilsLibV4>(dlsym(RTLD_DEFAULT, "SteamNetworkingUtils_LibV4"));
+    }
+#endif
+
+    return fn ? fn() : nullptr;
+}
+
+int32 ReadValveNetworkingConfigInt32(ISteamNetworkingUtils *utils, ESteamNetworkingConfigValue cfg) noexcept {
+    if (!utils)
+        return -1;
+    int32 val = -1;
+    size_t sz = sizeof(val);
+    ESteamNetworkingConfigDataType dt{};
+    const auto rc = utils->GetConfigValue(cfg, k_ESteamNetworkingConfig_Global, 0, &dt, &val, &sz);
+    return (rc == k_ESteamNetworkingGetConfigValue_BadValue || rc == k_ESteamNetworkingGetConfigValue_BufferTooSmall) ? -1 : val;
+}
+
+bool ApplyValveStandaloneNetworkingConfig(
+    const char *module_name,
+    const std::string &module_path,
+    ISteamNetworkingUtils **out_utils) noexcept {
+    if (out_utils)
+        *out_utils = nullptr;
+
+    ISteamNetworkingUtils *utils = ResolveValveSteamNetworkingUtils(module_name, module_path);
+    if (!utils) {
+        GBE_DIAG_WARN("PATCH_NETSOCK", "SteamNetworkingUtils_LibV4 export not found in %s", module_name ? module_name : "module");
+        return false;
+    }
+
+    const int32 prev_ip = ReadValveNetworkingConfigInt32(utils, k_ESteamNetworkingConfig_IP_AllowWithoutAuth);
+    const int32 prev_lo = ReadValveNetworkingConfigInt32(utils, k_ESteamNetworkingConfig_IPLocalHost_AllowWithoutAuth);
+
+    int32 allow_val = 1;
+    const bool ok_ip = utils->SetConfigValue(
+        k_ESteamNetworkingConfig_IP_AllowWithoutAuth,
+        k_ESteamNetworkingConfig_Global, 0,
+        k_ESteamNetworkingConfig_Int32, &allow_val);
+    const bool ok_lo = utils->SetConfigValue(
+        k_ESteamNetworkingConfig_IPLocalHost_AllowWithoutAuth,
+        k_ESteamNetworkingConfig_Global, 0,
+        k_ESteamNetworkingConfig_Int32, &allow_val);
+
+    const int32 after_ip = ReadValveNetworkingConfigInt32(utils, k_ESteamNetworkingConfig_IP_AllowWithoutAuth);
+    const int32 after_lo = ReadValveNetworkingConfigInt32(utils, k_ESteamNetworkingConfig_IPLocalHost_AllowWithoutAuth);
+
+    GBE_DIAG_INFO(
+        "PATCH_NETSOCK",
+        "SteamNetworkingUtils_LibV4(%p) SetConfigValue: IP_AllowWithoutAuth %d->%d (ok=%d), IPLocalHost_AllowWithoutAuth %d->%d (ok=%d)",
+        static_cast<void *>(utils), prev_ip, after_ip, ok_ip ? 1 : 0, prev_lo, after_lo, ok_lo ? 1 : 0);
+
+    if (out_utils)
+        *out_utils = utils;
+    return ok_ip && after_ip == 1;
 }
 
 bool ApplyDotaVacSecureFlagPatch(const std::vector<MemorySpan> &exec_spans) noexcept {
@@ -587,19 +677,47 @@ private:
 
         std::vector<MemorySpan> exec_spans;
         std::vector<MemorySpan> readable_spans;
+        ISteamNetworkingUtils *valve_net_utils = nullptr;
+        bool netsock_post_init_verified = false;
 
         // Poll up to 1200 * 100ms = 120s (netsock gives up after 300 * 100ms = 30s).
         for (int tick = 0; tick < 1200; ++tick) {
             if (!netsock_done && tick < 300) {
                 const char *matched = nullptr;
-                if (QueryLoadedModuleSpans(kNetSockNames, exec_spans, readable_spans, &matched)) {
+                std::string matched_path;
+                if (QueryLoadedModuleSpans(kNetSockNames, exec_spans, readable_spans, &matched, &matched_path)) {
                     GBE_DIAG_INFO("PATCH_NETSOCK", "Found %s (exec_spans=%zu, readable_spans=%zu)",
                                   matched, exec_spans.size(), readable_spans.size());
+                    ApplyValveStandaloneNetworkingConfig(matched, matched_path, &valve_net_utils);
                     ApplyNetworkingSocketsPatch(exec_spans, readable_spans);
                     netsock_done = true;
                 } else if (tick == 299) {
                     GBE_DIAG_INFO("PATCH_NETSOCK", "steamnetworkingsockets not loaded within 30s; skipping");
                     netsock_done = true;
+                    netsock_post_init_verified = true;
+                }
+            } else if (netsock_done && !netsock_post_init_verified) {
+                if (!valve_net_utils) {
+                    netsock_post_init_verified = true;
+                } else {
+                    const int32 cur_ip = ReadValveNetworkingConfigInt32(valve_net_utils, k_ESteamNetworkingConfig_IP_AllowWithoutAuth);
+                    if (cur_ip != 1) {
+                        int32 allow_val = 1;
+                        const bool re_ok = valve_net_utils->SetConfigValue(
+                            k_ESteamNetworkingConfig_IP_AllowWithoutAuth,
+                            k_ESteamNetworkingConfig_Global, 0,
+                            k_ESteamNetworkingConfig_Int32, &allow_val);
+                        const int32 after_re = ReadValveNetworkingConfigInt32(valve_net_utils, k_ESteamNetworkingConfig_IP_AllowWithoutAuth);
+                        GBE_DIAG_INFO("PATCH_NETSOCK", "Re-enforced IP_AllowWithoutAuth at tick=%d: %d->%d (ok=%d)",
+                                      tick, cur_ip, after_re, re_ok ? 1 : 0);
+                    }
+                    if (tick >= 200) {
+                        const int32 final_ip = ReadValveNetworkingConfigInt32(valve_net_utils, k_ESteamNetworkingConfig_IP_AllowWithoutAuth);
+                        const int32 final_lo = ReadValveNetworkingConfigInt32(valve_net_utils, k_ESteamNetworkingConfig_IPLocalHost_AllowWithoutAuth);
+                        GBE_DIAG_INFO("PATCH_NETSOCK", "Post-engine-init verify (+20s): IP_AllowWithoutAuth=%d, IPLocalHost_AllowWithoutAuth=%d",
+                                      final_ip, final_lo);
+                        netsock_post_init_verified = true;
+                    }
                 }
             }
 
@@ -621,7 +739,7 @@ private:
                 }
             }
 
-            if (netsock_done && vac_done && hltv_done) {
+            if (netsock_done && netsock_post_init_verified && vac_done && hltv_done) {
                 GBE_DIAG_INFO("PATCH", "All scheduled runtime patches finished at tick=%d", tick);
                 return;
             }
