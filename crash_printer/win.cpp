@@ -10,7 +10,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-#include <DbgHelp.h>
+#include <dbghelp.h>
 
 static LPTOP_LEVEL_EXCEPTION_FILTER originalExceptionFilter = nullptr;
 

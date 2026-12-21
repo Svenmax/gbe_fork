@@ -9,7 +9,7 @@
 #include <intrin.h>
 
 #define WIN32_LEAN_AND_MEAN
-#include <Windows.h>
+#include <windows.h>
 
 // MinGW doesn't implement _AddressOfReturnAddress(), throws linker error
 // https://gcc.gnu.org/onlinedocs/gcc/Return-Address.html

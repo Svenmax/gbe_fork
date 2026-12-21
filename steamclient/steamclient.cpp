@@ -1,6 +1,6 @@
 
 #define WIN32_LEAN_AND_MEAN
-#include "Windows.h"
+#include <windows.h>
 
 #ifdef _WIN64
     #define DLL_NAME "steam_api64.dll"

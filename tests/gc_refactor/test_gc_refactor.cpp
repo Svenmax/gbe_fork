@@ -16,6 +16,10 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32) && !defined(__WINDOWS__)
+#define __WINDOWS__ 1
+#endif
+
 // Stub required by dota2/econ_unlock_items.cpp when linked standalone outside libsteam_api.
 std::string get_full_program_path() {
     return "./";

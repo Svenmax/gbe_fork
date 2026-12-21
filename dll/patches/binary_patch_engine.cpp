@@ -1,3 +1,7 @@
+#if defined(_WIN32) && !defined(__WINDOWS__)
+#define __WINDOWS__ 1
+#endif
+
 #include "patches/binary_patch_engine.h"
 #include "diag/gbe_diag_log.h"
 
