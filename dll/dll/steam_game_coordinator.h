@@ -272,6 +272,7 @@ public ISteamGameCoordinator
     bool GBE_HandleDotaPracticeLobbyCloseBroadcastChannelRequest(const std::string &request_body, bool wrapped, const std::string *outer_session_field_raw);
     bool GBE_HandleDotaDestroyLobbyRequest(uint64 request_job_id, bool has_request_job, bool wrapped, const std::string *outer_session_field_raw);
     bool GBE_HandleDotaAddSocketRequest(const uint8 *body, size_t body_size, bool has_request_job, uint64 request_job_id);
+    bool GBE_HandleDotaDirectEconRequest(uint32 request_emsg, const uint8 *body, size_t body_size, bool has_source_job, uint64 source_job);
     bool GBE_SendDotaGcPacket(const gbe::gc::GcDeliveryContext &delivery, uint32 inner_emsg, const std::string &inner_payload);
     bool GBE_HandleDotaFindTopSourceTVGamesRequest(const gbe::gc::GcDeliveryContext &delivery, bool has_request_job, uint64 request_job_id);
     bool GBE_HandleDotaSpectateFriendGameRequest(const std::string &request_body, const gbe::gc::GcDeliveryContext &delivery, bool has_request_job, uint64 request_job_id);
