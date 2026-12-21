@@ -1,0 +1,102 @@
+# GBE Fork 模块化架构与排障扩展指南
+
+本文档说明重构后的 Game Coordinator（GC）与多游戏扩展架构、运行期排障方法，以及新增 Dota 2（`570`）或 CS:GO/CS2（`730`）协议功能的标准流程。
+
+---
+
+## 1. 目录与模块分层
+
+重构将原有的 20,160 行巨型单体 `dll/steam_game_coordinator.cpp` 解耦为 **跨游戏通用底座** 与 **按游戏隔离的业务插件**：
+
+| 目录 / 文件 | 职责说明 |
+| :--- | :--- |
+| `dll/diag/gbe_diag_log.{h,cpp}` | 跨平台线程安全诊断日志器（常驻句柄、毫秒时间戳、线程 ID、`[CLIENT_GC]`/`[SERVER_GC]` 实例标识、作用域过滤） |
+| `dll/diag/gc_packet_recorder.{h,cpp}` | GC 报文飞行记录仪（`GBE_TRACE_PACKETS=1`），自动将已知 EMsg 反序列化为可读 Protobuf 文本 |
+| `dll/patches/binary_patch_engine.{h,cpp}` | 跨平台安全内存补丁引擎（精确扫描 PE `.text` / ELF `PT_LOAD(PF_X)` / Mach-O `__TEXT` 可执行段，杜绝越界段错误与 `DllMain` Loader Lock 死锁） |
+| `dll/gc_common/gc_wire_envelope.{h,cpp}` | Valve GC 通用信封编解码（统一解包/回包 Direct `0x80000000` 与 Wrapped `5452 ClientToGC` / `5453 ClientFromGC`） |
+| `dll/gc_common/gc_message_router.h` | O(1) GC 路由表（内置重复 EMsg 覆盖拦截、Direct/Wrapped 通道许可校验、未注册消息安全拒绝） |
+| `dll/gc_common/vpk_vdf_reader.{h,cpp}` | Source 1/2 通用 VPK v1/v2 解包器与 Valve KeyValues (VDF) 文本解析器 |
+| `dll/game_profiles/app_profile_policy.{h,cpp}` | 按 AppID 隔离的运行期策略表（登录态覆盖、票据取消广播抑制、LAN P2P 重连拦截等），消除散落硬编码 `570` |
+| `dll/steam_game_coordinator.cpp` | 精简版通用 GC 协调器核心（约 2,200 行：消息队列、TF2/通用物品序列化、`SendMessage_`/`RetrieveMessage` 主循环） |
+| `dll/dota2/dota_session_hub.{h,cpp}` | Dota 2 进程内唯一权威会话中心（协调同进程 `CLIENT_GC` 与 `SERVER_GC` 状态、防回退保护、`[LOBBY_FSM]` 状态流转审计、断线重连上下文） |
+| `dll/dota2/dota_lobby_lan_sync.cpp` | Dota 2 房间状态机与底层 `Steam_Matchmaking` 局域网 KV 同步引擎 |
+| `dll/dota2/dota_lobby_match_handlers.cpp` | Dota 2 房间创建/列表/加入/邀请、开局、放弃比赛（Abandon）、正常结算（SignOut）及 SourceTV 观战处理器 |
+| `dll/dota2/dota_chat_presence.cpp` | Dota 2 聊天频道（7009/7010/7272/7273）、解说席广播频道及 Rich Presence 状态栏同步 |
+| `dll/dota2/dota_econ_handlers.cpp` | Dota 2 登录饰品注入、VPK 全饰品解锁、商店购买（2510）、宝箱/捆绑包、款式解锁与宝石打孔（1087） |
+| `dll/dota2/dota_postlogin_handlers.cpp` | Dota 2 Client/Server Hello 握手、登录同步流与统一/Direct 路由分发入口 |
+| `dll/dota2/dota_so_proto_builders.{h,cpp}` | Dota 2 SO Cache（2004/2011/2014/2015/2016/24/25/26）及底层报文构造函数库 |
+| `dll/dota2/dota_capture_templates.{h,cpp}` | 官方抓包二进制/Hex 模板常量库（集中单次定义，消除跨编译单元膨胀） |
+| `dll/gc_dota/dota_gcmessages.proto` | Dota 2 官方协议布局强类型 Protobuf 定义 |
+| `dll/gc_csgo/csgo_gcmessages.proto` & `csgo_gc_coordinator.{h,cpp}` | CS:GO / CS2（`AppID 730`）GC 协议定义与模块化路由入口（已内置 `4006->4004` 与 `9109->9110` 握手） |
+
+> 历史早期开发阶段文档已归档至 `docs/dota2/archive/`，仅供背景查阅。
+
+---
+
+## 2. 快速排查问题（Troubleshooting 实战指南）
+
+### 2.1 环境变量开关
+
+在启动游戏（Linux 或 Windows）前设置以下环境变量即可获取结构化日志，无需重新编译：
+
+```bash
+# 开启详细诊断日志（支持 off / error / warn / info / debug / trace）
+export GBE_LOG=debug
+
+# 指定日志输出路径（不设则默认输出至系统临时目录下的 gbe_gc_debug.log）
+export GBE_LOG_PATH=/tmp/gbe_dota2.log
+
+# 开启 GC 报文飞行记录仪：自动打印收发方向、符号化 EMsg 名称与解码后的 Protobuf 字段内容！
+export GBE_TRACE_PACKETS=1
+
+# 可选：按作用域精确过滤日志（以 '-' 开头排除噪声作用域，或正向白名单过滤）
+export GBE_LOG_FILTER="LOBBY_FSM,GC_PKT_TAP,GC_DOTA_LOBBY"
+```
+
+### 2.2 三步定位常见故障
+
+1. **看 `[GC_PKT_TAP]`（协议收发层）**：
+   检查客户端发出的 `TX->GC` 报文是 `mode=direct` 还是 `mode=wrapped`，`job=0x...` 是否与我方回包 `RX<-GC` 的 `job` 一致，以及解码出的 `proto={...}` 字段是否缺失。
+2. **看 `[CLIENT_GC:0x...]` vs `[SERVER_GC:0x...]`（双端实例层）**：
+   Dota 2 局域网房主进程内同时运行客户端 GC 与服务端 GC。日志前缀直接标明当前操作来自哪个实例，一眼区分是房主本地客户端还是内置 Dedicated Server 触发了逻辑。
+3. **看 `[LOBBY_FSM]`（状态流转层）**：
+   每次跨实例房间状态变更、端口更新或重置都会输出单行状态跳变：
+   ```text
+   [SERVER_GC:0x7f...] [LOBBY_FSM] transition lobby=29822... active:1->1 state:1->2 game_state:0->2 phase:serversetup_synced->run_queued server:0x0->0x140... connect='192.168.1.10:27015' reason=7041_launch
+   ```
+   若出现无法重连、卡加载或结算未清理，直接检索 `LOBBY_FSM` 即可定位哪一次 `reason` 改写了状态。
+
+---
+
+## 3. 如何新增功能
+
+### 3.1 新增一条 Dota 2 GC 消息处理器
+
+1. **定义 `.proto` 结构**：在 `dll/gc_dota/dota_gcmessages.proto`（`package gamecoordinator.dota;`）中按官方抓包字段号和 Wire 类型（注意区分 `uint64` varint 与 `fixed64`！）添加请求与响应 message，并在 `dll/diag/gc_packet_recorder.cpp` 中登记 EMsg 名称以支持自动解码录制。
+2. **重新生成 Proto 代码**：
+   ```bash
+   ./third-party/common/linux/premake/premake5 --file=premake5.lua --genproto --os=linux gmake
+   ```
+3. **编写业务处理函数**：根据领域归属放入 `dll/dota2/dota_lobby_match_handlers.cpp`、`dota_chat_presence.cpp` 或 `dota_econ_handlers.cpp`，使用 `GBE_SendDotaGcPacket(packet.delivery, resp_emsg, inner_payload)` 或 `gbe::gc::BuildOutboundGcReply` 回包。
+4. **单点注册路由**：在 `dll/dota2/dota_postlogin_handlers.cpp` 的 `GBE_DispatchUnifiedDotaGcRoute` 中调用 `r.Register(kEMsg, "HandlerName", ...)`。**无需分别维护 Direct 与 Wrapped 两套分支**，`gc_wire_envelope` 会自动兼容两种封装模式；若误注册重复的 EMsg，路由表会在启动时自动拦截并记录错误日志。
+
+### 3.2 扩展 CS:GO / CS2（`AppID 730`）功能
+
+1. **运行期策略**：查看 `dll/game_profiles/app_profile_policy.cpp` 中 `case kAppIdCsgo (730)` 的配置（如局域网 P2P 重连或票据策略）。
+2. **协议定义**：在 `dll/gc_csgo/csgo_gcmessages.proto` 中补充所需的 `CMsgGCCStrike15_v2_*` 消息并运行 `--genproto`。
+3. **注册路由**：在 `dll/gc_csgo/csgo_gc_coordinator.cpp` 的 `GcMessageRouter<CsgoRouteCtx>` 中添加对应 EMsg 的处理函数即可，天然同时支持 Direct GC 与 `5452/5453` Wrapped GC。
+
+---
+
+## 4. 本地编译与回归单测
+
+```bash
+# 1. 生成 Protobuf 源码与工程文件
+./third-party/common/linux/premake/premake5 --file=premake5.lua --genproto --os=linux gmake
+
+# 2. 编译核心动态库与无头回归单元测试
+make -C build/project/gmake/linux -j$(nproc) config=release_x64 api_regular steamclient_experimental test_gc_refactor
+
+# 3. 运行单元测试（验证日志器、Direct/Wrapped 信封编解码、防覆盖路由表、VPK/VDF 解析、内存补丁段扫描及 DotaSessionHub 状态机）
+./build/linux/gmake/release/tests/gc_refactor/test_gc_refactor_x64
+```
