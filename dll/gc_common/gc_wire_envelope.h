@@ -47,6 +47,8 @@ struct GcDecodedPacket {
     uint32_t inner_emsg{0};
     bool has_source_job{false};
     uint64_t source_job_id{kJobIdNil};
+    bool has_target_job{false};
+    uint64_t target_job_id{kJobIdNil};
     std::string body;
     GcDeliveryContext delivery;
 };

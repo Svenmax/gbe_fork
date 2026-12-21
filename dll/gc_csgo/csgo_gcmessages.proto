@@ -1,0 +1,35 @@
+syntax = "proto2";
+
+package gamecoordinator.csgo;
+
+// Foundation CS:GO / CS2 (AppID 730) Game Coordinator protobuf definitions.
+// Ready for plugging in CS:GO inventory, matchmaking hello, and LAN lobby handlers.
+
+enum ECsgoGCMsg {
+    k_EMsgGCCStrike15_v2_MatchmakingClient2GCHello = 9109;
+    k_EMsgGCCStrike15_v2_MatchmakingGC2ClientHello = 9110;
+    k_EMsgGCCStrike15_v2_Client2GCEconPreviewDataBlockRequest = 9156;
+    k_EMsgGCCStrike15_v2_Client2GCEconPreviewDataBlockResponse = 9157;
+}
+
+message PlayerRankingInfo {
+    optional uint32 account_id = 1;
+    optional uint32 rank_id = 2;
+    optional uint32 wins = 3;
+    optional uint32 rank_type_id = 6;
+}
+
+message PlayerCommendationInfo {
+    optional uint32 cmd_friendly = 1;
+    optional uint32 cmd_teaching = 2;
+    optional uint32 cmd_leader = 4;
+}
+
+message CMsgGCCStrike15_v2_MatchmakingGC2ClientHello {
+    optional uint32 account_id = 1;
+    optional uint32 vac_banned = 4;
+    optional PlayerRankingInfo ranking = 7;
+    optional PlayerCommendationInfo commendation = 8;
+    optional int32 player_level = 17;
+    optional int32 player_cur_xp = 18;
+}

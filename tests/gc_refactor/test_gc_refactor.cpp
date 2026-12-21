@@ -1,4 +1,5 @@
 #include "diag/gbe_diag_log.h"
+#include "diag/gc_packet_recorder.h"
 #include "gc_common/gc_wire_envelope.h"
 #include "gc_common/gc_message_router.h"
 #include "gc_common/vpk_vdf_reader.h"
@@ -61,12 +62,24 @@ void TestDiagLogger() {
 
     GBE_DIAG_INST(gbe::diag::Level::Info, "CLIENT_GC", reinterpret_cast<const void *>(0x1234), "TEST_SCOPE", "hello %d", 42);
     GBE_DIAG_DEBUG("SUPPRESSED_SCOPE", "should_not_appear");
+
+    // Verify symbolic EMsg lookup & GC Packet Flight Recorder
+    CHECK_EQ(std::string(gbe::diag::LookupGcEMsgName(570u, 7038u)), std::string("k_EMsgGCPracticeLobbyCreate"));
+    CHECK_EQ(std::string(gbe::diag::LookupGcEMsgName(570u, 4513u)), std::string("k_EMsgGCLobbyInviteResponse"));
+    CHECK_EQ(std::string(gbe::diag::LookupGcEMsgName(730u, 9110u)), std::string("k_EMsgGCCStrike15_v2_MatchmakingGC2ClientHello"));
+    gbe::diag::SetPacketRecorderEnabled(true);
+    const uint8_t sample_pkt[] = {0x08, 0x01};
+    gbe::diag::RecordGcPacket(gbe::diag::PacketDir::SendToGc, false, reinterpret_cast<const void *>(0x1234),
+                              570u, 7038u | 0x80000000u, false, true, 0x99ULL, sample_pkt, sizeof(sample_pkt));
+    gbe::diag::SetPacketRecorderEnabled(false);
+
     gbe::diag::Flush();
 
     std::ifstream in(log_path);
     std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     CHECK_TRUE(content.find("[CLIENT_GC:") != std::string::npos);
     CHECK_TRUE(content.find("[TEST_SCOPE] hello 42") != std::string::npos);
+    CHECK_TRUE(content.find("[GC_PKT_TAP] TX->GC app=570 emsg=7038(k_EMsgGCPracticeLobbyCreate)") != std::string::npos);
     CHECK_TRUE(content.find("should_not_appear") == std::string::npos);
     in.close();
     std::remove(log_path);

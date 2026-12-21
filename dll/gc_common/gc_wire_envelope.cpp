@@ -174,12 +174,18 @@ bool DecodeDirectGcPacket(
     const uint8_t *hdr_ptr = bytes + 8;
     const size_t body_offset = 8u + static_cast<size_t>(hdr_len);
 
-    // CMsgProtoBufHeader: field 10 = job_id_source (fixed64)
+    // CMsgProtoBufHeader: field 10 = job_id_source (fixed64), field 11 = job_id_target (fixed64)
     const ProtoFieldSpan job_src_span = FindProtoField(hdr_ptr, hdr_len, 10u);
     uint64_t src_job = kJobIdNil;
     if (ExtractFieldUint64(hdr_ptr, hdr_len, job_src_span, src_job) && src_job != kJobIdNil) {
         out_packet.has_source_job = true;
         out_packet.source_job_id = src_job;
+    }
+    const ProtoFieldSpan job_tgt_span = FindProtoField(hdr_ptr, hdr_len, 11u);
+    uint64_t tgt_job = kJobIdNil;
+    if (ExtractFieldUint64(hdr_ptr, hdr_len, job_tgt_span, tgt_job)) {
+        out_packet.has_target_job = true;
+        out_packet.target_job_id = tgt_job;
     }
 
     out_packet.valid = true;

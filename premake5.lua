@@ -162,6 +162,8 @@ local function genproto()
 
     local out_dir = 'proto_gen/' .. os_iden
     local out_dir_tf2 = out_dir .. "/tf2"
+    local out_dir_dota = out_dir .. "/dota"
+    local out_dir_csgo = out_dir .. "/csgo"
 
     if os.target() == "windows" then
         protoc_exe = protoc_exe .. '.exe'
@@ -173,16 +175,12 @@ local function genproto()
     end
 
     print("Generating from .proto file!")
-    local ok_mk, err_mk = os.mkdir(out_dir)
-    if not ok_mk then
-        error("Error: " .. err_mk)
-        return
-    end
-
-    local ok_mk, err_mk = os.mkdir(out_dir_tf2)
-    if not ok_mk then
-        error("Error: " .. err_mk)
-        return
+    for _, dir_to_make in ipairs({out_dir, out_dir_tf2, out_dir_dota, out_dir_csgo}) do
+        local ok_mk, err_mk = os.mkdir(dir_to_make)
+        if not ok_mk then
+            error("Error: " .. err_mk)
+            return
+        end
     end
 
     if os.target() == "linux" then
@@ -201,6 +199,12 @@ local function genproto()
         return
     end
     if not os.execute(protoc_exe .. ' dll/gc_tf2/*.proto -I./dll/gc_steam -I./dll/gc_tf2 --cpp_out=' .. out_dir_tf2 ) then
+        return
+    end
+    if not os.execute(protoc_exe .. ' dll/gc_dota/*.proto -I./dll/gc_dota --cpp_out=' .. out_dir_dota ) then
+        return
+    end
+    if not os.execute(protoc_exe .. ' dll/gc_csgo/*.proto -I./dll/gc_csgo --cpp_out=' .. out_dir_csgo ) then
         return
     end
     return os.execute(protoc_exe .. ' dll/net.proto -I./dll/ --cpp_out=' .. out_dir)
@@ -1291,12 +1295,17 @@ project "test_gc_refactor"
     targetname "test_gc_refactor_%{cfg.platform}"
 
     filter {} -- reset the filter and remove all active keywords
+    defines {
+        "GBE_NO_PROTOBUF",
+    }
     includedirs {
         "dll",
     }
     files {
         "dll/diag/gbe_diag_log.cpp",
         "dll/diag/gbe_diag_log.h",
+        "dll/diag/gc_packet_recorder.cpp",
+        "dll/diag/gc_packet_recorder.h",
         "dll/gc_common/gc_wire_envelope.cpp",
         "dll/gc_common/gc_wire_envelope.h",
         "dll/gc_common/gc_message_router.h",

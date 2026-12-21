@@ -1,0 +1,352 @@
+syntax = "proto2";
+
+package gamecoordinator.dota;
+
+// ============================================================================
+// Practice Lobby & Invite Messages (Official Dota 2 Wire Field Layout)
+// ============================================================================
+
+message CMsgPracticeLobbySetDetails {
+    optional uint64 lobby_id = 1;
+    optional string game_name = 2;
+    optional uint32 server_region = 4;
+    optional uint32 game_mode = 5;
+    optional uint32 bot_difficulty_radiant = 9;
+    optional bool allow_cheats = 10;
+    optional bool fill_with_bots = 11;
+    optional bool allow_spectating = 13;
+    optional string pass_key = 15;
+    optional bool lan = 25;
+    optional uint32 visibility = 33;
+    optional uint32 bot_difficulty_dire = 43;
+    optional uint64 bot_radiant = 44;
+    optional uint64 bot_dire = 45;
+    optional string lan_host_ping_location = 48;
+}
+
+message CMsgPracticeLobbyCreate {
+    optional string search_key = 1;
+    optional string pass_key = 5;
+    optional uint32 client_version = 6;
+    optional CMsgPracticeLobbySetDetails lobby_details = 7;
+}
+
+message CMsgPracticeLobbyJoin {
+    optional uint64 lobby_id = 1;
+    optional uint32 client_version = 2;
+    optional string pass_key = 3;
+    optional fixed64 custom_game_crc = 4;
+    optional fixed32 custom_game_timestamp = 5;
+}
+
+message CMsgPracticeLobbyJoinResponse {
+    optional uint32 result = 1;
+}
+
+message CMsgPracticeLobbySetTeamSlot {
+    optional uint32 team = 1;
+    optional uint32 slot = 2;
+    optional uint32 bot_difficulty = 3;
+}
+
+message CMsgPracticeLobbyKick {
+    optional uint32 account_id = 3;
+}
+
+message CMsgPracticeLobbyJoinBroadcastChannel {
+    optional uint32 channel = 1;
+    optional string preferred_description = 2;
+    optional string preferred_country_code = 3;
+    optional string preferred_language_code = 4;
+}
+
+message CMsgDOTABroadcastChannelUpdate {
+    optional uint32 channel = 1;
+    optional string country_code = 2;
+    optional string description = 3;
+    optional string language_code = 4;
+}
+
+message CMsgPracticeLobbyCloseBroadcastChannel {
+    optional uint32 channel = 1;
+}
+
+message CMsgPracticeLobbyListResponseEntry {
+    message CLobbyMember {
+        optional uint32 account_id = 1;
+        optional string player_name = 2;
+    }
+    optional uint64 id = 1;
+    repeated CLobbyMember members = 5;
+    optional bool requires_pass_key = 6;
+    optional uint32 leader_account_id = 7;
+    optional string name = 10;
+    optional uint32 game_mode = 12;
+    optional uint32 dota_tv_delay = 13;
+    optional uint32 players = 14;
+    optional uint32 max_players = 16;
+    optional uint32 server_region = 17;
+    optional string lan_host_ping_location = 20;
+    optional uint32 min_player_level = 21;
+    optional uint32 max_player_level = 22;
+}
+
+message CMsgPracticeLobbyListResponse {
+    repeated CMsgPracticeLobbyListResponseEntry lobbies = 1;
+    optional fixed64 tournament_games_mask = 11;
+}
+
+message CMsgFriendPracticeLobbyListResponse {
+    repeated CMsgPracticeLobbyListResponseEntry lobbies = 1;
+}
+
+message CMsgInviteToLobby {
+    optional fixed64 steam_id = 1;
+    optional uint32 client_version = 2;
+}
+
+message CMsgInvitationCreated {
+    optional uint64 group_id = 1;
+    optional fixed64 steam_id = 2;
+    optional bool user_offline = 3;
+}
+
+message CMsgLobbyInviteResponse {
+    optional fixed64 lobby_id = 1;
+    optional bool accept = 2;
+    optional uint32 client_version = 3;
+    optional fixed64 custom_game_crc = 6;
+    optional fixed32 custom_game_timestamp = 7;
+}
+
+message CSODOTALobbyInvite {
+    message LobbyMember {
+        optional string name = 1;
+        optional fixed64 steam_id = 2;
+    }
+    optional uint64 group_id = 1;
+    optional fixed64 sender_id = 2;
+    optional string sender_name = 3;
+    repeated LobbyMember members = 4;
+    optional uint64 custom_game_id = 5;
+    optional fixed64 invite_gid = 6;
+    optional fixed64 custom_game_crc = 7;
+    optional fixed32 custom_game_timestamp = 8;
+}
+
+// ============================================================================
+// Chat Channel Messages
+// ============================================================================
+
+message CMsgDOTAJoinChatChannel {
+    optional string persona_name = 1;
+    optional string channel_name = 2;
+    optional string password = 3;
+    optional uint32 channel_type = 4;
+}
+
+message CMsgDOTAJoinChatChannelResponse {
+    message ChatMember {
+        optional fixed64 steam_id = 1;
+        optional string persona_name = 2;
+        optional uint32 channel_user_id = 3;
+        optional uint32 status = 4;
+    }
+    optional uint32 response = 1;
+    optional string channel_name = 2;
+    optional fixed64 channel_id = 3;
+    optional uint32 max_members = 4;
+    repeated ChatMember members = 5;
+    optional uint32 channel_type = 6;
+    optional uint32 result = 7;
+    optional bool gc_initiated_join = 8;
+    optional uint32 channel_user_id = 9;
+    optional string welcome_message = 10;
+    optional uint32 special_privileges = 11;
+}
+
+message CMsgDOTALeaveChatChannel {
+    optional uint64 channel_id = 1;
+}
+
+message CMsgDOTAOtherJoinedChatChannel {
+    optional fixed64 channel_id = 1;
+    optional string persona_name = 2;
+    optional fixed64 steam_id = 3;
+    optional uint32 channel_user_id = 4;
+    optional uint32 status = 5;
+}
+
+message CMsgDOTAOtherLeftChatChannel {
+    optional fixed64 channel_id = 1;
+    optional fixed64 steam_id = 2;
+    optional uint32 channel_user_id = 3;
+}
+
+message CMsgDOTAChatMessage {
+    optional uint32 account_id = 1;
+    optional uint64 channel_id = 2;
+    optional string persona_name = 3;
+    optional string text = 4;
+    optional uint32 timestamp = 5;
+    optional uint32 suggest_invite_account_id = 6;
+    optional string suggest_invite_name = 7;
+}
+
+// ============================================================================
+// Spectating & SourceTV Messages
+// ============================================================================
+
+message CMsgSpectateFriendGame {
+    optional fixed64 steam_id = 1;
+    optional bool live = 2;
+}
+
+message CMsgSpectateFriendGameResponse {
+    optional fixed64 server_steamid = 4;
+    optional uint32 watch_live_result = 5;
+}
+
+message CMsgWatchGame {
+    optional fixed64 server_steamid = 1;
+    optional uint32 client_version = 2;
+    optional fixed64 watch_server_steamid = 3;
+    optional uint64 lobby_id = 4;
+}
+
+message CMsgWatchGameResponse {
+    optional uint32 watch_game_result = 1;
+    optional uint32 source_tv_public_addr = 2;
+    optional uint32 source_tv_private_addr = 3;
+    optional uint32 source_tv_port = 4;
+    optional fixed64 game_server_steamid = 5;
+    optional fixed64 watch_server_steamid = 6;
+    optional fixed64 watch_tv_unique_secret_code = 7;
+}
+
+message CSourceTVGameSmall {
+    message Player {
+        optional uint32 account_id = 1;
+        optional uint32 hero_id = 2;
+        optional uint32 team_slot = 3;
+        optional uint32 team = 4;
+    }
+    optional uint32 activate_time = 1;
+    optional uint32 deactivate_time = 2;
+    optional uint64 server_steam_id = 3;
+    optional uint64 lobby_id = 4;
+    optional uint32 league_id = 5;
+    optional uint32 lobby_type = 6;
+    optional int32 game_time = 7;
+    optional uint32 delay = 8;
+    optional uint32 spectators = 9;
+    optional uint32 game_mode = 10;
+    optional uint32 average_mmr = 11;
+    optional uint64 match_id = 12;
+    repeated Player players = 22;
+}
+
+message CMsgGCToClientFindTopSourceTVGamesResponse {
+    optional string search_key = 1;
+    optional uint32 start_game = 2;
+    optional uint32 num_games = 3;
+    optional uint32 game_list_index = 4;
+    optional uint32 specific_games = 5;
+    repeated CSourceTVGameSmall game_list = 7;
+}
+
+// ============================================================================
+// Economy, Store, Profile & Match Utility Messages
+// ============================================================================
+
+message CGCStorePurchaseInit_LineItem {
+    optional uint32 item_def_id = 1;
+    optional uint32 quantity = 2;
+    optional uint64 cost_in_local_currency = 3;
+    optional uint32 purchase_type = 4;
+    optional uint64 supplemental_data = 5;
+}
+
+message CGCStorePurchaseInit {
+    optional string country = 1;
+    optional int32 language = 2;
+    optional int32 currency = 3;
+    repeated CGCStorePurchaseInit_LineItem line_items = 4;
+}
+
+message CGCStorePurchaseInitResponse {
+    optional int32 result = 1;
+    optional uint64 txn_id = 2;
+    optional string url = 3;
+    repeated uint64 item_ids = 4;
+}
+
+message CMsgClientToGCUnlockItemStyle {
+    optional uint64 item_to_unlock = 1;
+    optional uint32 style_index = 2;
+    repeated uint64 consumable_item_ids = 3;
+}
+
+message CMsgClientToGCUnlockItemStyleResponse {
+    optional int32 response = 1;
+    optional uint64 item_id = 2;
+    optional uint32 style_index = 3;
+}
+
+message CMsgClientToGCSetItemStyle {
+    optional uint64 item_id = 1;
+    optional uint32 style_index = 2;
+}
+
+message CMsgClientToGCSetItemStyleResponse {
+    optional int32 response = 1;
+}
+
+message CMsgGCRequestCrateItems {
+    optional uint32 crate_item_def = 1;
+}
+
+message CMsgGCRequestCrateItemsResponse {
+    optional uint32 response = 1;
+    repeated uint32 item_defs = 2;
+}
+
+message CMsgDOTAClaimEventAction {
+    optional uint32 event_id = 1;
+    optional uint32 action_id = 2;
+    optional uint32 quantity = 3;
+}
+
+message CMsgDOTAClaimEventActionResponse {
+    message GrantedRewardData {
+        optional uint32 grant_index = 1;
+        optional uint32 score_index = 2;
+        optional uint32 reward_index = 3;
+        optional uint32 action_id = 5;
+    }
+    optional uint32 result = 1;
+    repeated GrantedRewardData reward_results = 2;
+    optional uint32 action_id = 3;
+}
+
+message CMsgClientToGCLookupAccountName {
+    optional uint32 account_id = 1;
+}
+
+message CMsgClientToGCLookupAccountNameResponse {
+    optional uint32 account_id = 1;
+    optional string account_name = 2;
+}
+
+message CMsgPlayerConductScorecard {
+    optional uint32 account_id = 1;
+    optional uint32 raw_behavior_score = 17;
+    optional uint32 old_raw_behavior_score = 18;
+    optional uint32 behavior_rating = 21;
+}
+
+message CMsgLeaverDetected {
+    optional fixed64 steam_id = 1;
+    optional uint32 leaver_status = 2;
+    optional uint32 disconnect_reason = 6;
+}
