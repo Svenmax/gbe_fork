@@ -130,22 +130,37 @@ static void get_broadcast_info(uint16 port)
 
     for (i = 0; i < count; i++) {
         struct ifreq addr_req = i_faces[i];
-        if (ioctl(sock, SIOCGIFADDR, &addr_req) == 0 && addr_req.ifr_addr.sa_family == AF_INET) {
-            const auto *unicast4 = reinterpret_cast<const struct sockaddr_in *>(&addr_req.ifr_addr);
-            if (is_poison_lan_announce_ipv4(ntohl(unicast4->sin_addr.s_addr))) {
-                continue;
+        if (ioctl(sock, SIOCGIFADDR, &addr_req) != 0 || addr_req.ifr_addr.sa_family != AF_INET) {
+            continue;
+        }
+        const auto *unicast4 = reinterpret_cast<const struct sockaddr_in *>(&addr_req.ifr_addr);
+        const uint32 iface_ip = ntohl(unicast4->sin_addr.s_addr);
+        if (is_poison_lan_announce_ipv4(iface_ip)) {
+            continue;
+        }
+
+        uint32 mask_host = 0xFFFFFF00u;
+        struct ifreq mask_req = i_faces[i];
+        if (ioctl(sock, SIOCGIFNETMASK, &mask_req) == 0 && mask_req.ifr_netmask.sa_family == AF_INET) {
+            const auto *mask4 = reinterpret_cast<const struct sockaddr_in *>(&mask_req.ifr_netmask);
+            if (mask4->sin_addr.s_addr != 0) {
+                mask_host = ntohl(mask4->sin_addr.s_addr);
             }
         }
 
-        /* there are interfaces with are incapable of broadcast */
-        if (ioctl(sock, SIOCGIFBRDADDR, &i_faces[i]) < 0)
+        uint32 bcast_net = 0;
+        if (ioctl(sock, SIOCGIFBRDADDR, &i_faces[i]) == 0 && i_faces[i].ifr_broadaddr.sa_family == AF_INET) {
+            const auto *sock4 = reinterpret_cast<const struct sockaddr_in *>(&i_faces[i].ifr_broadaddr);
+            bcast_net = sock4->sin_addr.s_addr;
+        }
+        // Layer-3 TUN virtual interfaces (EasyTier, WireGuard, Tailscale, n2n) are IFF_POINTOPOINT
+        // and return 0 (or unicast) for SIOCGIFBRDADDR; compute subnet broadcast (iface_ip | ~mask) like Windows.
+        if ((bcast_net == 0 || ntohl(bcast_net) == iface_ip) && mask_host != 0xFFFFFFFFu) {
+            bcast_net = htonl(iface_ip | ~mask_host);
+        }
+        if (bcast_net == 0) {
             continue;
-
-        /* moot check: only AF_INET returned (backwards compat.) */
-        if (i_faces[i].ifr_broadaddr.sa_family != AF_INET)
-            continue;
-
-        struct sockaddr_in *sock4 = (struct sockaddr_in *)&i_faces[i].ifr_broadaddr;
+        }
 
         if (number_broadcasts >= MAX_BROADCASTS) {
             close(sock);
@@ -153,13 +168,10 @@ static void get_broadcast_info(uint16 port)
         }
 
         IP_PORT *ip_port = &broadcasts[number_broadcasts];
-        ip_port->ip = sock4->sin_addr.s_addr;
-
-        if (ip_port->ip == 0) {
-            continue;
-        }
-
+        ip_port->ip = bcast_net;
         ip_port->port = port;
+        lower_range_ips[number_broadcasts] = htonl(iface_ip & mask_host);
+        upper_range_ips[number_broadcasts] = bcast_net;
         number_broadcasts++;
     }
 
@@ -327,7 +339,7 @@ static bool send_broadcasts(sock_t sock, uint16 port, char *data, unsigned long 
     main_broadcast.port = port;
     int ret = send_packet_to(sock, main_broadcast, data, length);
 
-    if (!number_broadcasts)
+    if (number_broadcasts <= 0 && (!custom_broadcasts || custom_broadcasts->empty()))
         return false;
 
     for (int i = 0; i < number_broadcasts; i++) {
