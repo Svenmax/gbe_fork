@@ -42,6 +42,35 @@ static void GBE_LogDllBootstrap(const char *message)
     GBE_DIAG_INFO("DLL_BOOTSTRAP", "%s", message ? message : "DLL LOADED SUCCESSFULLY");
 }
 
+#ifndef EMU_RELEASE_BUILD
+static void GBE_WriteLoaderSafeBootstrapTrace(const char *line)
+{
+    if (!line || !line[0]) return;
+    const DWORD saved_err = ::GetLastError();
+    HANDLE hFile = ::CreateFileW(
+        L"C:\\Users\\Public\\gbe_dll_load.log",
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (hFile != INVALID_HANDLE_VALUE) {
+        DWORD len = 0;
+        while (line[len] != '\0') {
+            ++len;
+        }
+        DWORD written = 0;
+        (void)::WriteFile(hFile, line, len, &written, nullptr);
+        ::CloseHandle(hFile);
+    }
+    ::SetLastError(saved_err);
+}
+#else
+#define GBE_WriteLoaderSafeBootstrapTrace(line) ((void)0)
+#endif
+
 void randombytes(char *buf, size_t size)
 {
     // NT_SUCCESS is: return value >= 0, including Ntdef.h causes so many errors
@@ -678,6 +707,7 @@ BOOL WINAPI DllMain( HINSTANCE, DWORD dwReason, LPVOID lpvReserved )
 {
     switch ( dwReason ) {
         case DLL_PROCESS_ATTACH:
+            GBE_WriteLoaderSafeBootstrapTrace("experimental DLL_PROCESS_ATTACH\r\n");
             PRINT_DEBUG("experimental DLL_PROCESS_ATTACH");
             // NOTE: Never spawn std::thread inside DllMain (Windows Loader Lock hazard).
             // Runtime memory patches are scheduled safely in get_steam_client() once Steam API initializes.
@@ -759,6 +789,30 @@ void set_whitelist_ips(uint32_t *from, uint32_t *to, unsigned num_ips)
 #endif // __WINDOWS__
 
 #else
+
+#if defined(__WINDOWS__) && !defined(LOBBY_CONNECT)
+BOOL WINAPI DllMain( HINSTANCE, DWORD dwReason, LPVOID lpvReserved )
+{
+    switch ( dwReason ) {
+        case DLL_PROCESS_ATTACH:
+            GBE_WriteLoaderSafeBootstrapTrace("regular DLL_PROCESS_ATTACH\r\n");
+        break;
+
+        case DLL_PROCESS_DETACH:
+            gbe::patches::ShutdownRuntimePatches(lpvReserved != nullptr);
+        break;
+    }
+
+    return TRUE;
+}
+#else
+struct RegularRuntimeCleanup {
+    ~RegularRuntimeCleanup()
+    {
+        gbe::patches::ShutdownRuntimePatches(false);
+    }
+} static g_regular_rt_cleanup{};
+#endif // __WINDOWS__
 
 void set_whitelist_ips(uint32_t *from, uint32_t *to, unsigned num_ips)
 {

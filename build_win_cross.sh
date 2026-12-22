@@ -166,18 +166,32 @@ with tempfile.TemporaryDirectory() as tmp:
         "-subj", "/CN=GSE/OU=GSE/O=GSE/C=UK",
         "-addext", "basicConstraints=critical,CA:true",
         "-addext", "keyUsage=digitalSignature",
+        "-addext", "subjectKeyIdentifier=hash",
+        "-addext", "authorityKeyIdentifier=keyid:always,issuer:always",
+        "-addext", "subjectAltName=email:GSE,URI:GSE",
+        "-addext", "issuerAltName=issuer:copy",
         "-addext", "extendedKeyUsage=codeSigning",
+        "-addext", "crlDistributionPoints=URI:GSE",
     ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     for dll in sorted(dlls):
         with open(dll, "r+b") as f:
-            hdr = f.read(0x400)
+            hdr = f.read(0x1000)
             if len(hdr) >= 0x80 and hdr[:2] == b"MZ":
                 e_lfanew, = struct.unpack_from("<I", hdr, 0x3C)
                 if e_lfanew >= 0x4C and e_lfanew + 0x58 <= len(hdr) and hdr[e_lfanew:e_lfanew+4] == b"PE\x00\x00":
-                    size_of_image, = struct.unpack_from("<I", hdr, e_lfanew + 24 + 56)
+                    num_sections, = struct.unpack_from("<H", hdr, e_lfanew + 6)
+                    opt_hdr_size, = struct.unpack_from("<H", hdr, e_lfanew + 20)
+                    size_of_headers, = struct.unpack_from("<I", hdr, e_lfanew + 24 + 60)
+                    sec_table_off = e_lfanew + 24 + opt_hdr_size
+                    pe_size = size_of_headers
+                    for s_idx in range(num_sections):
+                        s_off = sec_table_off + s_idx * 40
+                        if s_off + 40 <= len(hdr):
+                            raw_sz, = struct.unpack_from("<I", hdr, s_off + 16)
+                            pe_size += raw_sz
                     f.seek(0x40)
-                    f.write(b"VLV\x00" + struct.pack("<II", 1, size_of_image))
+                    f.write(b"VLV\x00" + struct.pack("<II", 1, pe_size))
         signed_dll = dll + ".signed"
         subprocess.check_call([
             "osslsigncode", "sign",

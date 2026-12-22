@@ -31,6 +31,11 @@ add_compile_options(
 add_link_options(
     /NOLOGO
     /DYNAMICBASE
+    /MERGE:.retplne=.rdata
+    /MERGE:memcpy_=.rdata
+    /MERGE:_RDATA=.rdata
+    /MERGE:protodes=.rdata
+    /MERGE:malloc_h=.text
 )
 
 set(GBE_COMMON_INCLUDES
@@ -61,6 +66,8 @@ set(GBE_OVERLAY_INCLUDES
 set(GBE_COMMON_DEFINES
     UNICODE
     _UNICODE
+    _WIN32_WINNT=0x0A00
+    WINVER=0x0A00
     _CRT_SECURE_NO_WARNINGS
     UTF_CPP_CPLUSPLUS=201703L
     CURL_STATICLIB
@@ -115,7 +122,8 @@ set(GBE_WIN_SYS_LIBS
     version.lib
     winhttp.lib
     crypt32.lib
-    xinput.lib
+    Xinput9_1_0.lib
+    delayimp.lib
     gdi32.lib
     dwmapi.lib
     opengl32.lib
@@ -166,6 +174,7 @@ set_target_properties(api_regular PROPERTIES
 target_include_directories(api_regular PRIVATE ${GBE_COMMON_INCLUDES})
 target_compile_definitions(api_regular PRIVATE ${GBE_COMMON_DEFINES})
 target_link_libraries(api_regular PRIVATE ${GBE_DEPS_STATIC_LIBS} ${GBE_WIN_SYS_LIBS})
+target_link_options(api_regular PRIVATE /DELAYLOAD:XINPUT9_1_0.dll)
 
 # 2. api_experimental -> experimental/x64/steam_api64.dll
 add_library(api_experimental SHARED
@@ -191,6 +200,7 @@ target_compile_definitions(api_experimental PRIVATE
     EMU_EXPERIMENTAL_BUILD
 )
 target_link_libraries(api_experimental PRIVATE ${GBE_OVERLAY_STATIC_LIBS} ${GBE_DEPS_STATIC_LIBS} ${GBE_WIN_SYS_LIBS})
+target_link_options(api_experimental PRIVATE /DELAYLOAD:XINPUT9_1_0.dll)
 
 # 3. steamclient_experimental -> experimental/x64/steamclient64.dll
 set(GBE_STEAMCLIENT_SRCS ${GBE_DLL_SRCS})
@@ -219,6 +229,7 @@ target_compile_definitions(steamclient_experimental PRIVATE
     EMU_EXPERIMENTAL_BUILD
 )
 target_link_libraries(steamclient_experimental PRIVATE ${GBE_OVERLAY_STATIC_LIBS} ${GBE_DEPS_STATIC_LIBS} ${GBE_WIN_SYS_LIBS})
+target_link_options(steamclient_experimental PRIVATE /DELAYLOAD:XINPUT9_1_0.dll)
 
 # 4. test_gc_refactor -> test_gc_refactor_x64.exe
 add_executable(test_gc_refactor
