@@ -142,5 +142,52 @@ fi
 echo "==> Building Windows x64 MSVC [${BUILD_CFG}]: ${TARGETS[*]} (jobs=$BUILD_JOBS)"
 cmake --build "$BUILD_DIR" --parallel "$BUILD_JOBS" --target "${TARGETS[@]}"
 
+# Apply Valve "VLV\0" DOS stub (--dosstub) + 4096-bit RSA SHA256 Authenticode signature (--winsign)
+# matching native premake5.lua postbuildcommands (file_dos_stub + sign_helper.bat).
+python3 - "build/win/msvc/${CFG_LOWER}" <<'PY'
+import os, struct, subprocess, sys, tempfile
+
+out_root = sys.argv[1]
+dlls = []
+for dirpath, _, filenames in os.walk(out_root):
+    for fn in filenames:
+        if fn.lower().endswith(".dll"):
+            dlls.append(os.path.join(dirpath, fn))
+
+if not dlls:
+    sys.exit(0)
+
+with tempfile.TemporaryDirectory() as tmp:
+    key_pem = os.path.join(tmp, "pvt.pem")
+    crt_pem = os.path.join(tmp, "cert.pem")
+    subprocess.check_call([
+        "openssl", "req", "-x509", "-nodes", "-days", "5525",
+        "-newkey", "rsa:4096", "-keyout", key_pem, "-out", crt_pem,
+        "-subj", "/CN=GSE/OU=GSE/O=GSE/C=UK",
+        "-addext", "basicConstraints=critical,CA:true",
+        "-addext", "keyUsage=digitalSignature",
+        "-addext", "extendedKeyUsage=codeSigning",
+    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    for dll in sorted(dlls):
+        with open(dll, "r+b") as f:
+            hdr = f.read(0x400)
+            if len(hdr) >= 0x80 and hdr[:2] == b"MZ":
+                e_lfanew, = struct.unpack_from("<I", hdr, 0x3C)
+                if e_lfanew >= 0x4C and e_lfanew + 0x58 <= len(hdr) and hdr[e_lfanew:e_lfanew+4] == b"PE\x00\x00":
+                    size_of_image, = struct.unpack_from("<I", hdr, e_lfanew + 24 + 56)
+                    f.seek(0x40)
+                    f.write(b"VLV\x00" + struct.pack("<II", 1, size_of_image))
+        signed_dll = dll + ".signed"
+        subprocess.check_call([
+            "osslsigncode", "sign",
+            "-certs", crt_pem, "-key", key_pem,
+            "-n", "GSE", "-h", "sha256",
+            "-in", dll, "-out", signed_dll,
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.replace(signed_dll, dll)
+        print(f"  [signed+vlv_dosstub] {dll}")
+PY
+
 echo "==> Done! Built Windows MSVC x64 artifacts:"
 find "build/win/msvc/${CFG_LOWER}" -type f \( -name "*.dll" -o -name "*.exe" \) | sort
