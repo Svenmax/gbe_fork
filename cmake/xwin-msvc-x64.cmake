@@ -31,3 +31,11 @@ set(CMAKE_MODULE_LINKER_FLAGS_INIT "${_XWIN_LINK_FLAGS}")
 
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 set(CMAKE_TRY_COMPILE_CONFIGURATION "Release")
+
+# Force release static CRT (/MT + _ITERATOR_DEBUG_LEVEL=0) even in Debug builds so
+# prebuilt Release third-party .lib archives (protobuf/abseil/curl/SDL3) link cleanly
+# and zero Debug VC++ redistributable DLLs (ucrtbased.dll) are required on target PCs.
+set(CMAKE_C_FLAGS_DEBUG_INIT   "/MT /O1 /Z7 /DNDEBUG")
+set(CMAKE_CXX_FLAGS_DEBUG_INIT "/MT /O1 /Z7 /DNDEBUG")
+set(CMAKE_SHARED_LINKER_FLAGS_DEBUG_INIT "/DEBUG")
+set(CMAKE_EXE_LINKER_FLAGS_DEBUG_INIT    "/DEBUG")
