@@ -398,10 +398,10 @@ local function cmake_build(dep_folder, is_32, extra_cmd_defs, c_flags_init, cxx_
         cxxflags_init_str = table.concat(all_cxxflags_init, " ")
     end
     if #cflags_init_str > 0 then
-        toolchain_file_content = toolchain_file_content .. 'set(CMAKE_C_FLAGS_INIT "' .. cflags_init_str .. '" )\n'
+        toolchain_file_content = toolchain_file_content .. 'set(CMAKE_C_FLAGS_INIT "${CMAKE_C_FLAGS_INIT} ' .. cflags_init_str .. '" )\n'
     end
     if #cxxflags_init_str > 0 then
-        toolchain_file_content = toolchain_file_content .. 'set(CMAKE_CXX_FLAGS_INIT "' .. cxxflags_init_str .. '" )\n'
+        toolchain_file_content = toolchain_file_content .. 'set(CMAKE_CXX_FLAGS_INIT "${CMAKE_CXX_FLAGS_INIT} ' .. cxxflags_init_str .. '" )\n'
     end
     if string.match(_ACTION, 'vs.+') then -- because libssq doesn't care about CMAKE_C/XX_FLAGS_INIT
         toolchain_file_content = toolchain_file_content .. 'set(CMAKE_C_FLAGS_RELEASE  "${CMAKE_C_FLAGS_RELEASE} /MT /D_MT" ) \n'
@@ -592,6 +592,8 @@ end
 if _OPTIONS["build-zlib"] or _OPTIONS["all-build"] then
     local zlib_common_defs = {
         "ZLIB_BUILD_EXAMPLES=OFF",
+        "ZLIB_BUILD_TESTING=OFF",
+        "ZLIB_BUILD_SHARED=OFF",
     }
     if _OPTIONS["32-build"] then
         cmake_build('zlib', true, zlib_common_defs)
@@ -804,10 +806,13 @@ if _OPTIONS["build-ingame_overlay"] or _OPTIONS["all-build"] then
         'INGAMEOVERLAY_DYNAMIC_RUNTIME=OFF',
         --'USE_MSVC_RUNTIME_LIBRARY_DLL=OFF', -- Should we?
     }
-    -- fix missing standard include/header file for gcc/clang
-    local ingame_overlay_fixes = {
-        '-include cstdint',
-    }
+    -- fix missing standard include/header file for gcc/clang/msvc
+    local ingame_overlay_fixes = {}
+    if string.match(_ACTION, 'vs.+') then
+        table.insert(ingame_overlay_fixes, '/FIcstdint')
+    else
+        table.insert(ingame_overlay_fixes, '-include cstdint')
+    end
     if string.match(_ACTION, 'gmake.*') then
         -- MinGW fixes
         if os.target() == 'windows' then
