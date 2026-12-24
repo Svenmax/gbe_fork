@@ -13,18 +13,21 @@
 | `dll/diag/gbe_diag_log.{h,cpp}` | 跨平台线程安全诊断日志器（常驻句柄、毫秒时间戳、线程 ID、`[CLIENT_GC]`/`[SERVER_GC]` 实例标识、作用域过滤） |
 | `dll/diag/gc_packet_recorder.{h,cpp}` | GC 报文飞行记录仪（`GBE_TRACE_PACKETS=1`），自动将已知 EMsg 反序列化为可读 Protobuf 文本 |
 | `dll/patches/binary_patch_engine.{h,cpp}` | 跨平台安全内存补丁引擎（精确扫描 PE `.text` / ELF `PT_LOAD(PF_X)` / Mach-O `__TEXT` 可执行段，杜绝越界段错误与 `DllMain` Loader Lock 死锁） |
-| `dll/gc_common/gc_wire_envelope.{h,cpp}` | Valve GC 通用信封编解码（统一解包/回包 Direct `0x80000000` 与 Wrapped `5452 ClientToGC` / `5453 ClientFromGC`） |
+| `dll/gc_common/gc_wire_envelope.{h,cpp}` & `gc_msg_headers.h` | Valve GC 通用二进制头与信封编解码（统一解包/回包 Direct `0x80000000` 与 Wrapped `5452 ClientToGC` / `5453 ClientFromGC`） |
 | `dll/gc_common/gc_message_router.h` | O(1) GC 路由表（内置重复 EMsg 覆盖拦截、Direct/Wrapped 通道许可校验、未注册消息安全拒绝） |
 | `dll/gc_common/vpk_vdf_reader.{h,cpp}` | Source 1/2 通用 VPK v1/v2 解包器与 Valve KeyValues (VDF) 文本解析器 |
 | `dll/game_profiles/app_profile_policy.{h,cpp}` | 按 AppID 隔离的运行期策略表（登录态覆盖、票据取消广播抑制、LAN P2P 重连拦截等），消除散落硬编码 `570` |
-| `dll/steam_game_coordinator.cpp` | 精简版通用 GC 协调器核心（约 2,200 行：消息队列、TF2/通用物品序列化、`SendMessage_`/`RetrieveMessage` 主循环） |
-| `dll/dota2/dota_session_hub.{h,cpp}` | Dota 2 进程内唯一权威会话中心（协调同进程 `CLIENT_GC` 与 `SERVER_GC` 状态、防回退保护、`[LOBBY_FSM]` 状态流转审计、断线重连上下文） |
-| `dll/dota2/dota_lobby_lan_sync.cpp` | Dota 2 房间状态机与底层 `Steam_Matchmaking` 局域网 KV 同步引擎 |
-| `dll/dota2/dota_lobby_match_handlers.cpp` | Dota 2 房间创建/列表/加入/邀请、开局、放弃比赛（Abandon）、正常结算（SignOut）及 SourceTV 观战处理器 |
-| `dll/dota2/dota_chat_presence.cpp` | Dota 2 聊天频道（7009/7010/7272/7273）、解说席广播频道及 Rich Presence 状态栏同步 |
+| `dll/steam_game_coordinator.{h,cpp}` | 纯净通用 GC 协调器网关（零 Dota 2 / CS:GO 私有成员：仅管理消息队列、通用/TF2 物品持久化与生命周期回调，通过 `std::unique_ptr<DotaGcCoordinator>` 委托 Dota 2） |
+| `dll/dota2/dota_gc_coordinator.{h,cpp}` | 独立 `DotaGcCoordinator` 协调器类（仅持有本实例连接与轮询游标，通过宿主队列接口与 `Steam_Game_Coordinator` 解耦） |
+| `dll/dota2/dota_session_hub.{h,cpp}` & `dota_session_state.h` | Dota 2 进程内唯一权威状态源 `DotaLobbyState`（同进程 `CLIENT_GC` 与 `SERVER_GC` 受锁直连读写，彻底消除双份 `GBE_LocalLobby` 与 `Publish`/`Restore` 互拷，内置防回退守卫与 `[LOBBY_FSM]` 流转审计） |
+| `dll/dota2/dota_lobby_lan_sync.cpp` | Dota 2 运行期开局推进与跨机器 `Steam_Matchmaking` 局域网 `"gbe_dota_*"` KV 序列化器 |
+| `dll/dota2/dota_lobby_match_handlers.cpp` | Dota 2 房间创建/列表/加入/邀请、开局、放弃比赛（Abandon）、正常结算（SignOut）及 SourceTV 观战处理器（全量统一于 `GcDeliveryContext`） |
+| `dll/dota2/dota_chat_presence.cpp` | Dota 2 聊天频道（7009/7010/7272/7273）、解说席广播频道及 Rich Presence 状态栏同步（全量统一于 `GcDeliveryContext`） |
 | `dll/dota2/dota_econ_handlers.cpp` | Dota 2 登录饰品注入、VPK 全饰品解锁、商店购买（2510）、宝箱/捆绑包、款式解锁与宝石打孔（1087） |
 | `dll/dota2/dota_postlogin_handlers.cpp` | Dota 2 Client/Server Hello 握手、登录同步流与统一/Direct 路由分发入口 |
-| `dll/dota2/dota_so_proto_builders.{h,cpp}` | Dota 2 SO Cache（2004/2011/2014/2015/2016/24/25/26）及底层报文构造函数库 |
+| `dll/dota2/dota_welcome_proto_builders.cpp` | Dota 2 Client/Server Welcome 欢迎包、账户/资料响应及玩家饰品 SO 缓存构造函数库 |
+| `dll/dota2/dota_lobby_so_builders.cpp` | Dota 2 大厅 SO（2004/2011/2014/2015/2016/24/25/26/29）、房间列表、邀请与聊天报文解析/构造函数库 |
+| `dll/dota2/dota_proto_wire_patchers.cpp` | 底层 Protobuf Wire 编解码、抓包模板运行时字节/Varint 修补与诊断摘要函数库 |
 | `dll/dota2/dota_capture_templates.{h,cpp}` | 官方抓包二进制/Hex 模板常量库（集中单次定义，消除跨编译单元膨胀） |
 | `dll/gc_dota/dota_gcmessages.proto` | Dota 2 官方协议布局强类型 Protobuf 定义 |
 | `dll/gc_csgo/csgo_gcmessages.proto` & `csgo_gc_coordinator.{h,cpp}` | CS:GO / CS2（`AppID 730`）GC 协议定义与模块化路由入口（已内置 `4006->4004` 与 `9109->9110` 握手） |
@@ -43,7 +46,7 @@
 # 开启详细诊断日志（支持 off / error / warn / info / debug / trace）
 export GBE_LOG=debug
 
-# 指定日志输出路径（不设则默认输出至系统临时目录下的 gbe_gc_debug.log）
+# 指定日志输出路径（不设则每次启动默认生成带 8 位随机编号的 gbe_gc_debug_<随机编号>.log，如 C:\Users\Public\gbe_gc_debug_58392041.log 或 /tmp/gbe_gc_debug_58392041.log）
 export GBE_LOG_PATH=/tmp/gbe_dota2.log
 
 # 开启 GC 报文飞行记录仪：自动打印收发方向、符号化 EMsg 名称与解码后的 Protobuf 字段内容！
@@ -77,8 +80,8 @@ export GBE_LOG_FILTER="LOBBY_FSM,GC_PKT_TAP,GC_DOTA_LOBBY"
    ```bash
    ./third-party/common/linux/premake/premake5 --file=premake5.lua --genproto --os=linux gmake
    ```
-3. **编写业务处理函数**：根据领域归属放入 `dll/dota2/dota_lobby_match_handlers.cpp`、`dota_chat_presence.cpp` 或 `dota_econ_handlers.cpp`，使用 `GBE_SendDotaGcPacket(packet.delivery, resp_emsg, inner_payload)` 或 `gbe::gc::BuildOutboundGcReply` 回包。
-4. **单点注册路由**：在 `dll/dota2/dota_postlogin_handlers.cpp` 的 `GBE_DispatchUnifiedDotaGcRoute` 中调用 `r.Register(kEMsg, "HandlerName", ...)`。**无需分别维护 Direct 与 Wrapped 两套分支**，`gc_wire_envelope` 会自动兼容两种封装模式；若误注册重复的 EMsg，路由表会在启动时自动拦截并记录错误日志。
+3. **编写业务处理函数**：在 `DotaGcCoordinator` 中声明，根据领域归属放入 `dll/dota2/dota_lobby_match_handlers.cpp`、`dota_chat_presence.cpp` 或 `dota_econ_handlers.cpp`，使用 `SendGcPacket(delivery, resp_emsg, inner_payload)` 或 `gbe::gc::BuildOutboundGcReply` 回包。
+4. **单点注册路由**：在 `dll/dota2/dota_postlogin_handlers.cpp` 的 `DotaGcCoordinator::DispatchUnifiedGcRoute` 中调用 `r.Register(kEMsg, "HandlerName", ...)`。**无需分别维护 Direct 与 Wrapped 两套分支**，`gc_wire_envelope` 会自动兼容两种封装模式；若误注册重复的 EMsg，路由表会在启动时自动拦截并记录错误日志。
 
 ### 3.2 扩展 CS:GO / CS2（`AppID 730`）功能
 

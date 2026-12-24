@@ -53,6 +53,50 @@ int g_failures = 0;
     } while (0)
 
 void TestDiagLogger() {
+    // 1. Default path without GBE_LOG_PATH appends a unique 8-digit per-run random suffix
+#ifdef __WINDOWS__
+    _putenv_s("GBE_LOG_PATH", "");
+    _putenv_s("GBE_LOG", "debug");
+    _putenv_s("GBE_LOG_FILTER", "");
+#else
+    unsetenv("GBE_LOG_PATH");
+    setenv("GBE_LOG", "debug", 1);
+    unsetenv("GBE_LOG_FILTER");
+#endif
+    gbe::diag::ResetForTesting();
+
+    const std::string run_id_1(gbe::diag::GetLogRunId());
+    const std::string active_path_1(gbe::diag::GetActiveLogPath());
+    CHECK_EQ(run_id_1.size(), static_cast<size_t>(8));
+    for (char c : run_id_1) {
+        CHECK_TRUE(c >= '0' && c <= '9');
+    }
+    char expected_name_1[64]{};
+    gbe::diag::FormatDefaultLogFileName(run_id_1.c_str(), expected_name_1, sizeof(expected_name_1));
+    CHECK_EQ(std::string(expected_name_1), "gbe_gc_debug_" + run_id_1 + ".log");
+    CHECK_TRUE(active_path_1.find(expected_name_1) != std::string::npos);
+
+    GBE_DIAG_INFO("RUN1_SCOPE", "first_run_marker");
+    gbe::diag::Flush();
+    {
+        std::ifstream in1(active_path_1);
+        std::string content1((std::istreambuf_iterator<char>(in1)), std::istreambuf_iterator<char>());
+        CHECK_TRUE(content1.find("[DIAG_INIT] log_opened run_id=" + run_id_1) != std::string::npos);
+        CHECK_TRUE(content1.find("[RUN1_SCOPE] first_run_marker") != std::string::npos);
+    }
+
+    // Second run generates a distinct random suffix and separate file
+    gbe::diag::ResetForTesting();
+    const std::string run_id_2(gbe::diag::GetLogRunId());
+    const std::string active_path_2(gbe::diag::GetActiveLogPath());
+    CHECK_EQ(run_id_2.size(), static_cast<size_t>(8));
+    CHECK_TRUE(run_id_1 != run_id_2);
+    CHECK_TRUE(active_path_1 != active_path_2);
+    gbe::diag::ResetForTesting();
+    std::remove(active_path_1.c_str());
+    std::remove(active_path_2.c_str());
+
+    // 2. Explicit GBE_LOG_PATH override & scope filter rules
 #ifdef __WINDOWS__
     const char *log_path = "test_gbe_diag_tmp.log";
     _putenv_s("GBE_LOG_PATH", log_path);
@@ -574,6 +618,516 @@ void TestEconItemVpkPersistenceFilter() {
     CHECK_TRUE(gbe::econ::ShouldPersistEconItem(user_item));
 }
 
+void TestDotaHostWearableSessionHubLifecycle() {
+    auto &hub = gbe::dota::GetDotaSessionHub();
+    hub.ResetAllForTests();
+
+    constexpr uint64 kLobbyId = 7478967757835792ULL;
+    constexpr uint64 kHostSteamId = 76561198009163076ULL;
+    constexpr uint32 kMuertaHeroId = 138u;
+
+    // 1. Client GC infers owner_hero_id=138 from 2569 during HERO_SELECTION/STRATEGY_TIME;
+    // subsequent Server GC publish with owner_hero_id=0 (before PLAYER_HERO 7034 arrives)
+    // must NOT clobber the known hero assignment.
+    GBE_SharedDotaLobbyState cli{};
+    cli.active = true;
+    cli.lobby_id = kLobbyId;
+    cli.state = 2u;
+    cli.game_state = 2u;
+    cli.server_id = 90071999729518508ULL;
+    cli.connect = "172.22.71.172:27015";
+    cli.owner_steam_id = kHostSteamId;
+    cli.owner_hero_id = kMuertaHeroId;
+    GBE_DotaLobbyMemberState host_member{};
+    host_member.steam_id = kHostSteamId;
+    host_member.hero_id = kMuertaHeroId;
+    cli.members.push_back(host_member);
+    hub.PublishSharedLobby(cli, "2569_owner_hero_inferred", false, nullptr);
+    CHECK_EQ(hub.shared_lobby().owner_hero_id, kMuertaHeroId);
+
+    GBE_SharedDotaLobbyState srv = cli;
+    srv.game_state = 3u;
+    srv.owner_hero_id = 0u;
+    srv.members[0].hero_id = 0u;
+    hub.PublishSharedLobby(srv, "7034_strategy_poll_before_player_hero", true, nullptr);
+    CHECK_EQ(hub.shared_lobby().owner_hero_id, kMuertaHeroId);
+    CHECK_EQ(hub.shared_lobby().members[0].hero_id, kMuertaHeroId);
+
+    // 2. Last 2569 modified items tracking & PRE_GAME / wearable one-shots
+    hub.RecordLastEquipModifiedItems(kMuertaHeroId, {0x400078F502EA1D44ULL, 0x400078F602EA1D44ULL});
+    CHECK_EQ(hub.GetLastEquipModifiedItemsForHero(kMuertaHeroId).size(), static_cast<size_t>(2));
+    CHECK_EQ(hub.GetLastEquipModifiedItemsForHero(34u).size(), static_cast<size_t>(0));
+
+    // Hero ID 0 must never consume PRE_GAME equip push one-shot
+    hub.MarkHostPreGameEquipPushed(kLobbyId, kHostSteamId, 0u);
+    CHECK_TRUE(!hub.HasPushedHostPreGameEquip(kLobbyId, kHostSteamId, kMuertaHeroId));
+
+    hub.MarkHostLocalWearablesRefreshed(kLobbyId, kHostSteamId, kMuertaHeroId);
+    hub.MarkHostPreGameEquipPushed(kLobbyId, kHostSteamId, kMuertaHeroId);
+    CHECK_TRUE(hub.HasRefreshedHostLocalWearables(kLobbyId, kHostSteamId, kMuertaHeroId));
+    CHECK_TRUE(hub.HasPushedHostPreGameEquip(kLobbyId, kHostSteamId, kMuertaHeroId));
+
+    // Strategy/Pre-Game 2569 equip change clears both one-shots so PRE_GAME re-pushes
+    hub.ClearHostWearableOneShots();
+    CHECK_TRUE(!hub.HasRefreshedHostLocalWearables(kLobbyId, kHostSteamId, kMuertaHeroId));
+    CHECK_TRUE(!hub.HasPushedHostPreGameEquip(kLobbyId, kHostSteamId, kMuertaHeroId));
+
+    // ResetSharedLobby clears modified items and one-shots
+    hub.MarkHostPreGameEquipPushed(kLobbyId, kHostSteamId, kMuertaHeroId);
+    hub.ResetSharedLobby("postgame_cleanup", true, nullptr);
+    CHECK_TRUE(!hub.HasPushedHostPreGameEquip(kLobbyId, kHostSteamId, kMuertaHeroId));
+    CHECK_EQ(hub.GetLastEquipModifiedItemsForHero(kMuertaHeroId).size(), static_cast<size_t>(0));
+
+    hub.ResetAllForTests();
+}
+
+void TestDotaP2PRedirectAndCertDelayNoPopup() {
+    auto &hub = gbe::dota::GetDotaSessionHub();
+    hub.ResetAllForTests();
+
+    // 1. Before match launch (no active reconnect context), GetCertAsync delay is 0.0s
+    CHECK_EQ(GBE_ComputeDotaCertAsyncDelaySeconds(true), 0.0);
+
+    GBE_SharedDotaLobbyState srv{};
+    srv.active = true;
+    srv.lobby_id = 7478967757835792ULL;
+    srv.state = 2u;
+    srv.game_state = 4u; // PRE_GAME
+    srv.server_id = 90071999729518508ULL;
+    srv.connect = "172.22.71.172:27015";
+    srv.owner_steam_id = 76561198009163076ULL;
+    hub.PublishSharedLobby(srv, "match_active", true, nullptr);
+
+    // 2. Active Dota 2 LAN match: GetCertAsync must defer Cert failure 3 (> 0.0s) so
+    // GameServerChangeRequested_t(0.0s) closes the P2P connection before 5001 popup fires,
+    // while non-Dota apps (policy=false) remain at 0.0s.
+    CHECK_TRUE(GBE_ComputeDotaCertAsyncDelaySeconds(true) >= 0.5);
+    CHECK_EQ(GBE_ComputeDotaCertAsyncDelaySeconds(false), 0.0);
+
+    // 3. ConnectP2P calls BAllowDirectConnectToPeer (conn_id=0) on main thread, followed
+    // 3ms later by SendP2PRendezvous (conn_id=2411389178) on worker thread:
+    //   - First call fires redirect immediately
+    //   - Second call 3ms later is deduplicated (returns false) while still matching server_id
+    //   - Subsequent manual Reconnect click 2s later re-arms automatically and fires again
+    GBE_DotaP2PRedirectTracker tracker{};
+    const auto t0 = std::chrono::steady_clock::now();
+    GBE_DotaReconnectContext ctx{};
+    bool matched_server = false;
+
+    CHECK_TRUE(GBE_TryConsumeDotaP2PRedirectAttempt(
+        true, srv.server_id, 0u, t0, tracker, &ctx, &matched_server));
+    CHECK_TRUE(matched_server);
+    CHECK_EQ(std::string(ctx.connect), std::string("172.22.71.172:27015"));
+
+    matched_server = false;
+    CHECK_TRUE(!GBE_TryConsumeDotaP2PRedirectAttempt(
+        true, srv.server_id, 2411389178u, t0 + std::chrono::milliseconds(3), tracker, &ctx, &matched_server));
+    CHECK_TRUE(matched_server);
+    CHECK_EQ(tracker.last_conn_id, 2411389178u);
+
+    // Clicking Reconnect again 2000ms later without any intervening auth ticket event must fire
+    matched_server = false;
+    CHECK_TRUE(GBE_TryConsumeDotaP2PRedirectAttempt(
+        true, srv.server_id, 0u, t0 + std::chrono::milliseconds(2000), tracker, &ctx, &matched_server));
+    CHECK_TRUE(matched_server);
+
+    hub.ResetAllForTests();
+}
+
+void TestDotaSingleSourceOfTruthMutateAndPostGameGuards() {
+    auto &hub = gbe::dota::GetDotaSessionHub();
+    hub.ResetAllForTests();
+
+    CHECK_EQ(hub.lobby_revision(), 0ULL);
+
+    // 1. Client GC creates lobby directly in DotaSessionHub (no local GBE_LocalLobby copy)
+    const auto created = hub.MutateLobby("7038_create", /*is_server=*/false, nullptr, [](gbe::dota::DotaLobbyState &s) {
+        s.active = true;
+        s.lobby_id = 8800112233445566ULL;
+        s.owner_steam_id = 76561198000000001ULL;
+        s.lan = true;
+        s.state = 0u;
+        s.game_state = 0u;
+    });
+    const uint64_t rev1 = hub.lobby_revision();
+    CHECK_TRUE(rev1 > 0ULL);
+    CHECK_TRUE(created.valid);
+    CHECK_EQ(hub.SnapshotLobby().lobby_id, 8800112233445566ULL);
+
+    // 2. Server GC updates tv_secret_code, tv_port, connect, server_id, state=2, game_state=2
+    //    Client GC immediately sees all fields in SnapshotLobby() without Restore copy!
+    hub.MutateLobby("4508_server_info", /*is_server=*/true, nullptr, [](gbe::dota::DotaLobbyState &s) {
+        s.match_id = 50001ULL;
+        s.server_id = 0x01400001AC100001ULL;
+        s.connect = "172.16.0.1:27015";
+        s.tv_secret_code = 0xCAFEBABE12345678ULL;
+        s.tv_port = 27020u;
+        s.state = 2u;
+        s.game_state = 2u;
+    });
+    const uint64_t rev2 = hub.lobby_revision();
+    CHECK_TRUE(rev2 > rev1);
+    const auto snap = hub.SnapshotLobby();
+    CHECK_EQ(snap.tv_secret_code, 0xCAFEBABE12345678ULL);
+    CHECK_EQ(snap.tv_port, 27020u);
+
+    GBE_DotaReconnectContext rctx{};
+    CHECK_TRUE(GBE_GetDotaReconnectContext(&rctx));
+
+    // 3. Stale Client GC mutation (allow_client_override=false) cannot regress state/game_state/server_id
+    hub.MutateLobby("stale_client_poll", /*is_server=*/false, nullptr, [](gbe::dota::DotaLobbyState &s) {
+        s.state = 1u;
+        s.game_state = 0u;
+        s.server_id = 0ULL;
+    });
+    CHECK_EQ(hub.SnapshotLobby().state, 2u);
+    CHECK_EQ(hub.SnapshotLobby().game_state, 2u);
+    CHECK_EQ(hub.SnapshotLobby().server_id, 0x01400001AC100001ULL);
+
+    // 4. Abandoned lobby suppression & postgame state immediately block P2P reconnect interception
+    hub.MarkAbandonedLobbySuppressed(snap.lobby_id, "7035_abandon", false, nullptr);
+    CHECK_TRUE(hub.IsAbandonedLobbySuppressed(snap.lobby_id));
+    CHECK_TRUE(!GBE_GetDotaReconnectContext(&rctx));
+    hub.ClearAbandonedLobbySuppression(snap.lobby_id, "clear_test", false, nullptr);
+    CHECK_TRUE(!hub.IsAbandonedLobbySuppressed(snap.lobby_id));
+    CHECK_TRUE(GBE_GetDotaReconnectContext(&rctx));
+
+    // Postgame teardown (state=3, abandon_postgame_active=true) also blocks reconnect
+    hub.MutateLobby("postgame_teardown", /*is_server=*/true, nullptr, [](gbe::dota::DotaLobbyState &s) {
+        s.state = 3u;
+        s.game_state = 6u;
+        s.abandon_postgame_active = true;
+        s.has_chat_channel = true;
+        s.chat_channel_id = 999888ULL;
+        s.chat_channel_name = "PostGame_8800112233445566";
+    });
+    CHECK_TRUE(!GBE_GetDotaReconnectContext(&rctx));
+
+    // 5. PostGameChannelState survives ResetSharedLobby until 7272 closes it
+    gbe::dota::DotaPostGameChannelState pg{};
+    pg.active = true;
+    pg.lobby_id = snap.lobby_id;
+    pg.generic_lobby_id = 109775240917155841ULL;
+    pg.chat_channel_id = 999888ULL;
+    pg.chat_channel_name = "PostGame_8800112233445566";
+    hub.SetPostGameChannel(pg);
+    hub.ResetSharedLobby("signout_25_finalize", true, nullptr);
+    CHECK_TRUE(!hub.SnapshotLobby().valid);
+    CHECK_TRUE(hub.GetPostGameChannel().active);
+    CHECK_EQ(hub.GetPostGameChannel().chat_channel_id, 999888ULL);
+    hub.ClearPostGameChannel();
+    CHECK_TRUE(!hub.GetPostGameChannel().active);
+
+    hub.ResetAllForTests();
+}
+
+void TestGcWireHexAndWrappedExtraction() {
+    using namespace gbe::gc;
+
+    // 1. Hex roundtrip & malformed input rejection
+    const uint8_t raw[] = {0x00, 0xAB, 0xCD, 0xEF, 0x19};
+    const std::string hex = FormatHex(raw, sizeof(raw));
+    CHECK_EQ(hex, std::string("00abcdef19"));
+
+    std::string decoded;
+    CHECK_TRUE(DecodeHexString("00 AB cd\nef 19", decoded));
+    CHECK_EQ(decoded.size(), sizeof(raw));
+    CHECK_TRUE(std::memcmp(decoded.data(), raw, sizeof(raw)) == 0);
+    CHECK_TRUE(!DecodeHexString("00A", decoded));   // odd nibble count
+    CHECK_TRUE(!DecodeHexString("00GZ", decoded));  // non-hex characters
+
+    // 2. Empty outer_session_field_raw on wrapped context must be rejected
+    GcDeliveryContext bad_wrapped = GcDeliveryContext::Wrapped(570u, 76561198000000001ULL, "");
+    uint32_t bad_type = 0;
+    std::string bad_out;
+    CHECK_TRUE(!BuildOutboundGcReply(bad_wrapped, 7055u, true, 0x1234ULL, "ok", bad_type, bad_out));
+
+    // 3. ExtractWrappedClientFromGcPayload roundtrip
+    GcDeliveryContext good_wrapped = GcDeliveryContext::Wrapped(570u, 76561198000000001ULL, "\x01");
+    uint32_t wire_type = 0;
+    std::string wire_pkt;
+    CHECK_TRUE(BuildOutboundGcReply(good_wrapped, 7055u, true, 0x55667788ULL, "lobby_resp", wire_type, wire_pkt));
+    CHECK_EQ(wire_type, (kEMsgClientFromGC | kProtoMask));
+
+    std::string inner_extracted;
+    std::string mismatch_extracted;
+    CHECK_TRUE(ExtractWrappedClientFromGcPayload(wire_pkt, 7055u, inner_extracted));
+    CHECK_TRUE(!ExtractWrappedClientFromGcPayload(wire_pkt, 8012u, mismatch_extracted));
+
+    GcDecodedPacket inner_decoded{};
+    CHECK_TRUE(DecodeDirectGcPacket(570u, 76561198000000001ULL, 7055u | kProtoMask,
+                                    inner_extracted.data(), static_cast<uint32_t>(inner_extracted.size()), inner_decoded));
+    CHECK_EQ(inner_decoded.inner_emsg, 7055u);
+    CHECK_TRUE(inner_decoded.has_target_job);
+    CHECK_EQ(inner_decoded.target_job_id, 0x55667788ULL);
+    CHECK_EQ(inner_decoded.body, std::string("lobby_resp"));
+}
+
+void TestDotaRematchLanOwnerSignonAndAbandonGuards() {
+    auto &hub = gbe::dota::GetDotaSessionHub();
+    hub.ResetAllForTests();
+
+    constexpr uint64_t kHostSteamId  = 76561198009163076ULL;
+    constexpr uint64_t kGuestSteamId = 76561198082232161ULL;
+
+    // 1. Match 1 runs through HERO_SELECTION -> PRE_GAME, then user disconnects & abandons (7035)
+    gbe::dota::DotaLobbyState match1{};
+    match1.valid = true;
+    match1.active = true;
+    match1.lobby_id = 28958206040072459ULL;
+    match1.match_id = 10721680956ULL;
+    match1.lan = true;
+    match1.state = 2u;
+    match1.game_state = 4u;
+    match1.owner_steam_id = kHostSteamId;
+    match1.owner_hero_id = 67u;
+    match1.owner_connected = false; // disconnected before clicking Abandon
+    hub.PublishSharedLobby(match1, "match1_pregame_disconnected", true, nullptr);
+
+    // Legitimate abandon in Match 1 (game_state >= 2 and owner_connected == false) must NOT be ignored
+    CHECK_TRUE(!gbe::dota::ShouldIgnoreSpuriousLanOwnerSignonAbandon(
+        hub.SnapshotLobby(), /*is_server=*/false, kHostSteamId, /*peer_has_active_server_lobby=*/true));
+
+    hub.MarkAbandonedLobbySuppressed(match1.lobby_id, "7035_ready_for_abandon_teardown", false, nullptr);
+    hub.ResetSharedLobby("7014_pre_postgame_retrieved", false, nullptr);
+
+    // 2. Match 2 created & launched on Listen Server; server enters WAIT_FOR_PLAYERS_TO_LOAD (state=2, game_state=1)
+    // while client.dll is still completing signon (!IsInGame()).
+    gbe::dota::DotaLobbyState match2{};
+    match2.valid = true;
+    match2.active = true;
+    match2.lobby_id = 46116800117099985ULL;
+    match2.match_id = 15728375522ULL;
+    match2.server_id = 90072000074613932ULL;
+    match2.connect = "192.168.4.172:27015";
+    match2.lan = true;
+    match2.state = 2u;
+    match2.game_state = 1u;
+    match2.owner_steam_id = kHostSteamId;
+    match2.owner_connected = true;
+    hub.PublishSharedLobby(match2, "match2_wait_for_players", true, nullptr);
+
+    const auto snap_wfp = hub.SnapshotLobby();
+    CHECK_TRUE(!hub.IsAbandonedLobbySuppressed(snap_wfp.lobby_id));
+
+    // Must defer pushing pre-HERO_SELECTION CSODOTALobby SO to local LAN owner client during signon,
+    // preventing client.dll OnLobbySOChanged (!IsInGame() && game_state != 0) from auto-firing 7035.
+    CHECK_TRUE(gbe::dota::ShouldDeferLanOwnerPreHeroSelectionLobbyPush(snap_wfp, kHostSteamId));
+    CHECK_TRUE(!gbe::dota::ShouldDeferLanOwnerPreHeroSelectionLobbyPush(snap_wfp, kGuestSteamId));
+
+    // Defense-in-depth: spurious client 7035 while connected on active local server before HERO_SELECTION is ignored,
+    // whereas legitimate dashboard abandon after disconnecting (owner_connected=false) or remote guest 7035 is honored.
+    CHECK_TRUE(gbe::dota::ShouldIgnoreSpuriousLanOwnerSignonAbandon(
+        snap_wfp, /*is_server=*/false, kHostSteamId, /*peer_has_active_server_lobby=*/true));
+    CHECK_TRUE(!gbe::dota::ShouldIgnoreSpuriousLanOwnerSignonAbandon(
+        snap_wfp, /*is_server=*/false, kGuestSteamId, /*peer_has_active_server_lobby=*/false));
+    CHECK_TRUE(!gbe::dota::ShouldIgnoreSpuriousLanOwnerSignonAbandon(
+        snap_wfp, /*is_server=*/true, kHostSteamId, /*peer_has_active_server_lobby=*/true));
+
+    gbe::dota::DotaLobbyState disconnected_wfp = snap_wfp;
+    disconnected_wfp.owner_connected = false;
+    CHECK_TRUE(!gbe::dota::ShouldIgnoreSpuriousLanOwnerSignonAbandon(
+        disconnected_wfp, /*is_server=*/false, kHostSteamId, /*peer_has_active_server_lobby=*/true));
+
+    // 3. Once server reaches HERO_SELECTION (game_state=2 after PR:OnFullyJoinedServer), push is unblocked
+    // and normal in-match abandon is allowed again.
+    hub.MutateLobby("match2_hero_selection", /*is_server=*/true, nullptr, [](gbe::dota::DotaLobbyState &s) {
+        s.game_state = 2u;
+    });
+    const auto snap_hs = hub.SnapshotLobby();
+    CHECK_TRUE(!gbe::dota::ShouldDeferLanOwnerPreHeroSelectionLobbyPush(snap_hs, kHostSteamId));
+    CHECK_TRUE(!gbe::dota::ShouldIgnoreSpuriousLanOwnerSignonAbandon(
+        snap_hs, /*is_server=*/false, kHostSteamId, /*peer_has_active_server_lobby=*/true));
+
+    hub.ResetAllForTests();
+}
+
+void TestDotaLobbyChatMemberNamesAnd2014Resolution() {
+    auto &hub = gbe::dota::GetDotaSessionHub();
+    hub.ResetAllForTests();
+
+    constexpr uint64 kHostSteamId  = 76561198009163076ULL;
+    constexpr uint64 kGuestSteamId = 76561198175565134ULL;
+
+    // 1. Multi-member 2014 resolution: both host (index 0) and guest (index 1) get visible names
+    GBE_DotaLobbyMemberState host{};
+    host.steam_id = kHostSteamId;
+    host.name = "aaa";
+
+    GBE_DotaLobbyMemberState guest{};
+    guest.steam_id = kGuestSteamId;
+    guest.name = "gse orca";
+
+    CHECK_EQ(gbe::dota::ResolveStaticLobbyMemberName(host, kHostSteamId, "aaa"), std::string("aaa"));
+    CHECK_EQ(gbe::dota::ResolveStaticLobbyMemberName(guest, kHostSteamId, "aaa"), std::string("gse orca"));
+
+    // 2. Live persona fallback when member.name has not been populated yet, and SteamID fallback
+    // so an active member slot never serializes as an empty string in #ParticipantList.
+    GBE_DotaLobbyMemberState pending_guest{};
+    pending_guest.steam_id = kGuestSteamId;
+    CHECK_EQ(
+        gbe::dota::ResolveStaticLobbyMemberName(pending_guest, kHostSteamId, "aaa", "gse orca"),
+        std::string("gse orca"));
+    CHECK_EQ(
+        gbe::dota::ResolveStaticLobbyMemberName(pending_guest, kHostSteamId, "aaa", "Unknown User"),
+        std::to_string(kGuestSteamId));
+
+    // 3. Tombstone slot (steam_id == 0 after owner transfer / kick) remains empty, while
+    // promoted owner at index 1 resolves owner_name cleanly.
+    GBE_DotaLobbyMemberState tombstone{};
+    CHECK_EQ(gbe::dota::ResolveStaticLobbyMemberName(tombstone, kGuestSteamId, "gse orca"), std::string());
+
+    GBE_DotaLobbyMemberState promoted_owner{};
+    promoted_owner.steam_id = kGuestSteamId;
+    CHECK_EQ(gbe::dota::ResolveStaticLobbyMemberName(promoted_owner, kGuestSteamId, "gse orca"), std::string("gse orca"));
+
+    // 4. DotaSessionHub preserves known member names across Server GC commits that omit names
+    gbe::dota::DotaLobbyState cli{};
+    cli.valid = true;
+    cli.active = true;
+    cli.lobby_id = 34568340419538395ULL;
+    cli.owner_steam_id = kHostSteamId;
+    cli.owner_name = "aaa";
+    cli.members = { host, guest };
+    hub.PublishSharedLobby(cli, "client_lobby_with_names", false, nullptr);
+
+    gbe::dota::DotaLobbyState srv = cli;
+    srv.state = 2u;
+    srv.game_state = 1u;
+    srv.members[0].name.clear();
+    srv.members[1].name.clear();
+    srv.members[1].connected = true;
+    hub.PublishSharedLobby(srv, "server_member_connected_without_names", true, nullptr);
+
+    const auto snap = hub.SnapshotLobby();
+    CHECK_EQ(snap.members.size(), static_cast<size_t>(2));
+    CHECK_EQ(snap.members[0].name, std::string("aaa"));
+    CHECK_EQ(snap.members[1].name, std::string("gse orca"));
+    CHECK_TRUE(snap.members[1].connected);
+
+    hub.ResetAllForTests();
+}
+
+void TestDotaMultiNicEndpointLockAndEarlyReconnect() {
+    auto &hub = gbe::dota::GetDotaSessionHub();
+    hub.ResetAllForTests();
+
+    constexpr uint32_t kVpnWorkingIp = MakeIPv4(172, 19, 60, 1);
+    constexpr uint32_t kVpnBrokenIp  = MakeIPv4(10, 110, 0, 18);
+    constexpr uint32_t kLoopbackIp   = MakeIPv4(127, 0, 0, 1);
+
+    // 1. Endpoint IPv4 parsing ("A.B.C.D:port" and "+connect A.B.C.D:port")
+    CHECK_EQ(gbe::dota::ParseDotaConnectEndpointIPv4("172.19.60.1:27015"), kVpnWorkingIp);
+    CHECK_EQ(gbe::dota::ParseDotaConnectEndpointIPv4("+connect 10.110.0.18:27015"), kVpnBrokenIp);
+    CHECK_EQ(gbe::dota::ParseDotaConnectEndpointIPv4(""), 0u);
+
+    // 2. Dual-VPN host: both 172.19.60.1 and 10.110.0.18 are peer-verified, own_ip drifted to 10.110.0.18,
+    //    while Source 2 bound/primary server_private_ip is 172.19.60.1 -> must choose 172.19.60.1.
+    const std::vector<uint32> dual_vpn_peers = { kVpnBrokenIp, kVpnWorkingIp };
+    CHECK_EQ(
+        gbe::dota::SelectPreferredDotaLanServerIp(0u, kVpnWorkingIp, kVpnBrokenIp, dual_vpn_peers),
+        kVpnWorkingIp);
+
+    // 3. Home router (192.168.4.172, self-echo only -> NOT in peer_verified_ips) + Virtual-LAN (172.19.60.2, peer-verified):
+    //    Even if network_own_ip still held self-echoed 192.168.4.172, must pick remote-peer-verified 172.19.60.2!
+    constexpr uint32_t kGuestVpnIp        = MakeIPv4(172, 19, 60, 2);
+    constexpr uint32_t kGuestHomeRouterIp = MakeIPv4(192, 168, 4, 172);
+    const std::vector<uint32> single_vpn_peers = { kGuestVpnIp };
+    CHECK_EQ(
+        gbe::dota::SelectPreferredDotaLanServerIp(0u, kGuestHomeRouterIp, kGuestHomeRouterIp, single_vpn_peers),
+        kGuestVpnIp);
+
+    // 3b. Lobby-member route disambiguation: even if another Goldberg instance on the home router put
+    //     192.168.4.172 into peer_verified_ips alongside 172.19.60.2, the active lobby member's route
+    //     ({172.19.60.2}) wins over the unreachable home router IP!
+    const std::vector<uint32> mixed_lan_and_vpn_peers = { kGuestHomeRouterIp, kGuestVpnIp };
+    const std::vector<uint32> lobby_member_routes = { kGuestVpnIp };
+    CHECK_EQ(
+        gbe::dota::SelectPreferredDotaLanServerIp(
+            0u, kGuestHomeRouterIp, kGuestHomeRouterIp, mixed_lan_and_vpn_peers, lobby_member_routes),
+        kGuestVpnIp);
+
+    // 4. Pre-launch (state=0) and SERVERSETUP (state=1, game_state=0) do NOT intercept P2P or lock endpoint.
+    constexpr uint64 kHostSteamId  = 76561197985137488ULL;
+    constexpr uint64 kGuestSteamId = 76561198009163076ULL;
+    gbe::dota::DotaLobbyState lob{};
+    lob.valid = true;
+    lob.active = true;
+    lob.lan = true;
+    lob.lobby_id = 28887938885469609ULL;
+    lob.match_id = 19057664403ULL;
+    lob.owner_steam_id = kHostSteamId;
+    lob.server_id = 90071997017358354ULL;
+    lob.connect = "10.110.0.18:27015";
+    lob.state = 1u;
+    lob.game_state = 0u;
+
+    GBE_DotaLobbyMemberState host_m{};
+    host_m.steam_id = kHostSteamId;
+    host_m.connected = true;
+    GBE_DotaLobbyMemberState guest_m{};
+    guest_m.steam_id = kGuestSteamId;
+    guest_m.connected = false;
+    lob.members = { host_m, guest_m };
+
+    hub.PublishSharedLobby(lob, "7041_serversetup", true, nullptr);
+    GBE_DotaReconnectContext rctx{};
+    CHECK_TRUE(!GBE_GetDotaReconnectContext(&rctx));
+    CHECK_EQ(GBE_ComputeDotaCertAsyncDelaySeconds(true), 0.0);
+    CHECK_TRUE(!gbe::dota::ShouldLockActiveMatchConnectEndpoint(hub.SnapshotLobby()));
+
+    // 5. Match enters RUN + WAIT_FOR_PLAYERS_TO_LOAD (state=2, game_state=1) with 0 remote players connected:
+    //    - Endpoint is NOT locked yet so 4508 can correct 10.110.0.18 -> 172.19.60.1
+    //    - P2P Reconnect & Cert delay MUST already be active so clicking Reconnect in state=2/game_state=1
+    //      redirects to LAN UDP instead of failing with 5001 Cert failure 3!
+    lob.state = 2u;
+    lob.game_state = 1u;
+    hub.PublishSharedLobby(lob, "4506_wait_for_players", true, nullptr);
+    CHECK_TRUE(!gbe::dota::ShouldLockActiveMatchConnectEndpoint(hub.SnapshotLobby()));
+    CHECK_TRUE(GBE_GetDotaReconnectContext(&rctx));
+    CHECK_TRUE(GBE_ComputeDotaCertAsyncDelaySeconds(true) >= 0.5);
+
+    lob.connect = "172.19.60.1:27015";
+    lob.server_id = 0x01400001AC133C01ULL;
+    hub.PublishSharedLobby(lob, "4508_corrected_before_remote_connect", true, nullptr);
+
+    GBE_DotaP2PRedirectTracker tracker{};
+    bool matched_server = false;
+    CHECK_TRUE(GBE_TryConsumeDotaP2PRedirectAttempt(
+        true, lob.server_id, 0u, std::chrono::steady_clock::now(), tracker, &rctx, &matched_server));
+    CHECK_TRUE(matched_server);
+    CHECK_EQ(std::string(rctx.connect), std::string("172.19.60.1:27015"));
+
+    // 6. Remote player connects on Server GC -> endpoint locks immediately AND verified_remote_connect_ip
+    //    is persisted for subsequent rematches hosted by THIS machine!
+    lob.members[1].connected = true;
+    hub.PublishSharedLobby(lob, "7034_remote_connected", true, nullptr);
+    CHECK_TRUE(gbe::dota::ShouldLockActiveMatchConnectEndpoint(hub.SnapshotLobby()));
+    CHECK_EQ(hub.verified_remote_connect_ip(), kVpnWorkingIp);
+
+    // 7. Host-swap guard (Match #1 Guest -> Match #2 Host):
+    //    When Client GC (is_server=false) observes a connected remote lobby, it must record
+    //    verified_peer_server_ip() (the remote host's IP) and NEVER pollute verified_remote_connect_ip()!
+    hub.ResetAllForTests();
+    hub.PublishSharedLobby(lob, "client_joined_remote_host_match1", /*is_server=*/false, nullptr);
+    CHECK_EQ(hub.verified_remote_connect_ip(), 0u);
+    CHECK_EQ(hub.verified_peer_server_ip(), kVpnWorkingIp);
+
+    // Loopback connect is never locked over a routable LAN IP
+    gbe::dota::DotaLobbyState loopback_lob = lob;
+    loopback_lob.connect = "127.0.0.1:27015";
+    CHECK_TRUE(!gbe::dota::ShouldLockActiveMatchConnectEndpoint(loopback_lob));
+    hub.RecordVerifiedRemoteConnectIp(kVpnWorkingIp);
+    CHECK_EQ(
+        gbe::dota::SelectPreferredDotaLanServerIp(hub.verified_remote_connect_ip(), 0u, kVpnBrokenIp, dual_vpn_peers),
+        kVpnWorkingIp);
+    CHECK_EQ(
+        gbe::dota::SelectPreferredDotaLanServerIp(0u, 0u, kLoopbackIp, {}),
+        kLoopbackIp);
+
+    hub.ResetAllForTests();
+}
+
 } // namespace
 
 int main() {
@@ -586,6 +1140,13 @@ int main() {
     TestLanIpFilterPreservesVirtualLan();
     TestDotaReconnectRearmAndThreadSafety();
     TestEconItemVpkPersistenceFilter();
+    TestDotaHostWearableSessionHubLifecycle();
+    TestDotaP2PRedirectAndCertDelayNoPopup();
+    TestDotaSingleSourceOfTruthMutateAndPostGameGuards();
+    TestGcWireHexAndWrappedExtraction();
+    TestDotaRematchLanOwnerSignonAndAbandonGuards();
+    TestDotaLobbyChatMemberNamesAnd2014Resolution();
+    TestDotaMultiNicEndpointLockAndEarlyReconnect();
 
     if (g_failures == 0) {
         std::printf("[PASS] All test_gc_refactor suites passed (0 failures).\n");
