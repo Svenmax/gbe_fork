@@ -809,7 +809,24 @@ if _OPTIONS["build-ingame_overlay"] or _OPTIONS["all-build"] then
     -- fix missing standard include/header file for gcc/clang/msvc
     local ingame_overlay_fixes = {}
     if string.match(_ACTION, 'vs.+') then
-        table.insert(ingame_overlay_fixes, '/FIcstdint')
+        -- Visual Studio generators have no way to keep target-wide flags separate for C and C++
+        -- sources: the CXX flags are emitted as AdditionalOptions and get applied to .c files too.
+        -- A plain '/FIcstdint' therefore breaks C sources (e.g. capstone inside deps/mini_detour)
+        -- that are compiled with /TC, since <cstdint> is a C++ header and MSVC's STL rejects it in
+        -- C mode ("STL1003: Unexpected compiler, expected C++ compiler").
+        -- Force-include a language-aware shim instead: <cstdint> for C++, <stdint.h> for C.
+        local cstdint_shim = path.getabsolute(path.join(deps_dir, 'ingame_overlay_cstdint_shim.h')):gsub('\\', '/')
+        if not io.writefile(cstdint_shim, table.concat({
+            '#ifdef __cplusplus',
+            '#include <cstdint>',
+            '#else',
+            '#include <stdint.h>',
+            '#endif',
+            '',
+        }, '\n')) then
+            error('failed to create cstdint shim header: ' .. cstdint_shim)
+        end
+        table.insert(ingame_overlay_fixes, '/FI' .. cstdint_shim)
     else
         table.insert(ingame_overlay_fixes, '-include cstdint')
     end
