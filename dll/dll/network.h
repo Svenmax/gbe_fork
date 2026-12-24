@@ -104,6 +104,7 @@ class Networking
     sock_t query_socket, udp_socket{}, tcp_socket{};
     uint16 udp_port{}, tcp_port{};
     uint32 own_ip{};
+    std::vector<uint32> peer_verified_own_ips{};
     std::vector<struct Connection> connections{};
 
     std::vector<CSteamID> ids;
@@ -167,6 +168,8 @@ public:
     uint32 getIP(CSteamID id);
     uint16 getPort(CSteamID id);
     uint32 getOwnIP();
+    std::vector<uint32> getPeerVerifiedOwnIPs();
+    static uint32 getPrimaryLocalIPv4();
 
     void startQuery(IP_PORT ip_port);
     void shutDownQuery();

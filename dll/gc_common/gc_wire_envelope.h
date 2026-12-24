@@ -65,6 +65,17 @@ inline void AppendProtoString(std::string &buf, uint32_t field_number, const std
     AppendProtoBytes(buf, field_number, str.data(), str.size());
 }
 
+// Hex encoding/decoding utilities shared by GC persistence & template patchers.
+std::string FormatHex(const uint8_t *data, size_t size);
+bool DecodeHexString(const char *hex, std::string &decoded);
+
+// Extract inner GC protobuf frame from a Wrapped 5453 (k_EMsgClientFromGC -> CMsgGCClient) message.
+// If `expected_inner_emsg != 0`, verifies the inner masked EMsg matches.
+bool ExtractWrappedClientFromGcPayload(
+    const std::string &wrapped_message,
+    uint32_t expected_inner_emsg,
+    std::string &out_inner_payload);
+
 // Decode a Direct GC protobuf frame (ProtoBufMsgHeader_t + CMsgProtoBufHeader + body).
 bool DecodeDirectGcPacket(
     uint32_t app_id,

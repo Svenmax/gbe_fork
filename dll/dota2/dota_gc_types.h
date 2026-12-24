@@ -1,7 +1,9 @@
 #ifndef GBE_DOTA_GC_TYPES_H
 #define GBE_DOTA_GC_TYPES_H
 
-#include "dll/steam_game_coordinator.h"
+#include "dll/base.h"
+#include "gc_common/gc_msg_headers.h"
+#include "dota2/dota_session_state.h"
 #include "diag/gbe_diag_log.h"
 #include <cstdarg>
 #include <cstddef>
@@ -9,7 +11,6 @@
 #include <string>
 #include <vector>
 
-inline constexpr int GC_MIN_VERSION = 20091217;
 inline constexpr uint32 GBE_kProtoMask = 0x80000000u;
 inline constexpr uint32 GBE_kEMsgClientToGC = 5452u;
 inline constexpr uint32 GBE_kEMsgClientFromGC = 5453u;
@@ -133,63 +134,6 @@ struct GBE_DotaGenericLobbyEntry {
     uint32 player_count{};
     uint32 max_player_count{};
 };
-
-#pragma pack( push, 1 )
-//-----------------------------------------------------------------------------
-// Purpose: Header for messages from a client or gameserver to or from the GC
-//-----------------------------------------------------------------------------
-struct GCMsgHdr_t
-{
-    uint32  m_eMsg;                     // The message type
-    uint64  m_ulSteamID;                // User's SteamID
-};
-
-//-----------------------------------------------------------------------------
-// Purpose: Header for messages from a client or gameserver to or from the GC
-//          That contains source and destination jobs for the purpose of
-//          replying messages.
-//-----------------------------------------------------------------------------
-struct GCMsgHdrEx_t
-{
-    uint32  m_eMsg;                     // The message type
-    uint64  m_ulSteamID;                // User's SteamID
-    uint16  m_nHdrVersion;
-    JobID_t m_JobIDTarget;
-    JobID_t m_JobIDSource;
-};
-
-struct ProtoBufMsgHeader_t
-{
-    uint32          m_EMsgFlagged;          // High bit should be set to indicate this message header type is in use.  The rest of the bits indicate message type.
-    uint32          m_cubProtoBufExtHdr;    // Size of the extended header which is a serialized protobuf object.  Indicates where it ends and the serialized body protobuf begins.
-};
-#pragma pack(pop)
-
-template <class T>
-inline void ser_var(std::string &buf, const T &input)
-{
-    buf.append(reinterpret_cast<const char *>(&input), sizeof(T));
-}
-
-inline void ser_varstring(std::string &buf, const std::string &input)
-{
-    uint16 len = static_cast<uint16>(input.size());
-    if (len != 0) {
-        ser_var<uint16>(buf, len + 1);
-        buf.append(input + '\0');
-    } else {
-        ser_var<uint16>(buf, 0);
-    }
-}
-
-template <class T>
-inline T deser_var(const char *&p)
-{
-    T output;
-    memcpy(&output, p, sizeof(T));
-    p += sizeof(T);
-    return output;
-}
 
 struct GBE_ProtoFieldView
 {

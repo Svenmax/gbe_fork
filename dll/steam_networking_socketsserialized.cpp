@@ -26,9 +26,7 @@
 namespace {
 
 constexpr int GBE_kSerializedRendezvousPort = -5434;
-uint64 GBE_last_rendezvous_server_id = 0;
-uint32 GBE_last_rendezvous_conn_id = 0;
-std::chrono::steady_clock::time_point GBE_last_rendezvous_time{};
+GBE_DotaP2PRedirectTracker GBE_dota_p2p_redirect_tracker{};
 
 void GBE_LogSerializedNetSockTrace(const char *scope, uint64 local_id, uint64 remote_id, uint32 connection_id, uint32 size_or_reason)
 {
@@ -40,6 +38,58 @@ void GBE_LogSerializedNetSockTrace(const char *scope, uint64 local_id, uint64 re
         connection_id,
         size_or_reason
     );
+}
+
+bool GBE_MaybeFireDotaP2PLanRedirect(
+    Settings *settings,
+    SteamCallBacks *callbacks,
+    uint64 remote_steam_id,
+    uint32 connection_id,
+    const char *trigger_source,
+    bool *matched_server_out = nullptr)
+{
+    if (!settings || !callbacks)
+        return false;
+
+    const bool intercept_enabled =
+        gbe::profiles::GetAppRuntimePolicy(settings->get_local_game_id().AppID()).intercept_p2p_rendezvous_for_lan;
+
+    GBE_DotaReconnectContext ctx{};
+    if (!GBE_TryConsumeDotaP2PRedirectAttempt(
+            intercept_enabled,
+            remote_steam_id,
+            connection_id,
+            std::chrono::steady_clock::now(),
+            GBE_dota_p2p_redirect_tracker,
+            &ctx,
+            matched_server_out)) {
+        return false;
+    }
+
+    GBE_ReconnectLog(
+        "GBE_RECONNECT",
+        "Intercepted %s: remote_id=%llu conn_id=%u matches server_id=%llu, firing GameServerChangeRequested_t endpoint=%s",
+        trigger_source ? trigger_source : "P2P",
+        static_cast<unsigned long long>(remote_steam_id),
+        connection_id,
+        static_cast<unsigned long long>(ctx.server_id),
+        ctx.connect);
+
+    // Fire GameServerChangeRequested_t immediately (0.0s) so CHostStateMgr cancels the
+    // P2P connect attempt and switches to direct LAN UDP before GetCertAsync() resolves.
+    GameServerChangeRequested_t server_change{};
+    std::strncpy(server_change.m_rgchServer, ctx.connect, sizeof(server_change.m_rgchServer) - 1);
+    server_change.m_rgchServer[sizeof(server_change.m_rgchServer) - 1] = '\0';
+    callbacks->addCBResult(server_change.k_iCallback, &server_change, sizeof(server_change), 0.0);
+
+    // Also fire GameRichPresenceJoinRequested_t for belt-and-suspenders
+    std::string connect_command = std::string("+connect ") + ctx.connect;
+    GameRichPresenceJoinRequested_t rich_join{};
+    rich_join.m_steamIDFriend = CSteamID(static_cast<uint64>(ctx.owner_steam_id));
+    std::strncpy(rich_join.m_rgchConnect, connect_command.c_str(), sizeof(rich_join.m_rgchConnect) - 1);
+    rich_join.m_rgchConnect[sizeof(rich_join.m_rgchConnect) - 1] = '\0';
+    callbacks->addCBResult(rich_join.k_iCallback, &rich_join, sizeof(rich_join), 0.25);
+    return true;
 }
 
 }
@@ -89,68 +139,19 @@ void Steam_Networking_Sockets_Serialized::SendP2PRendezvous( CSteamID steamIDRem
     GBE_LogSerializedNetSockTrace("NETSOCK_SERIALIZED_SEND_RENDEZVOUS", settings->get_local_steam_id().ConvertToUint64(), steamIDRemote.ConvertToUint64(), unConnectionIDSrc, cbRendezvous);
 
     // --- Dota 2 LAN reconnect / initial connect interception ---
-    // When Dota tries to connect via P2P relay using the server's SteamID,
-    // it fails on LAN (Cert failure 3). We intercept this call and fire
-    // GameServerChangeRequested_t with the LAN IP instead, causing Dota's
-    // engine to execute "connect <LAN IP>" which works.
-    //
-    // This covers two scenarios:
-    //   a) Initial connect: Dota gets lobby with server_id, tries P2P first
-    //   b) Reconnect after disconnect: Dota retries P2P to same server_id
-    //
-    // Gates:
-    //   1. remote_id matches lobby server_id
-    //   2. game_state >= 2 (game started)
-    //   3. connect endpoint available (LAN IP)
-    //   4. One-shot per connection_id to avoid firing repeatedly
-    if (gbe::profiles::GetAppRuntimePolicy(settings->get_local_game_id().AppID()).intercept_p2p_rendezvous_for_lan) {
-        GBE_DotaReconnectContext ctx{};
-        if (GBE_GetDotaReconnectContext(&ctx) &&
-            steamIDRemote.ConvertToUint64() == ctx.server_id &&
-            ctx.game_state >= 2 &&
-            ctx.connect[0] != '\0')
-        {
-            // One-shot per P2P attempt: suppress packet bursts on the same connection_id,
-            // while automatically re-arming if Dota opens a fresh connection_id after a
-            // timeout (e.g. user clicked Reconnect when no auth ticket was ever issued).
-            const auto now = std::chrono::steady_clock::now();
-            const bool new_attempt_after_cooldown =
-                (unConnectionIDSrc != 0 && unConnectionIDSrc != GBE_last_rendezvous_conn_id &&
-                 (GBE_last_rendezvous_time.time_since_epoch().count() == 0 ||
-                  std::chrono::duration_cast<std::chrono::milliseconds>(now - GBE_last_rendezvous_time).count() >= 3000)) ||
-                (ctx.server_id != GBE_last_rendezvous_server_id);
-            if (new_attempt_after_cooldown) {
-                GBE_dota_reconnect_eligible.store(true);
-            }
-
-            bool expected = true;
-            if (GBE_dota_reconnect_eligible.compare_exchange_strong(expected, false)) {
-                GBE_last_rendezvous_server_id = ctx.server_id;
-                GBE_last_rendezvous_conn_id = unConnectionIDSrc;
-                GBE_last_rendezvous_time = now;
-                GBE_ReconnectLog("GBE_RECONNECT",
-                    "Intercepted SendP2PRendezvous: remote_id=%llu conn_id=%u matches server_id=%llu, firing GameServerChangeRequested_t endpoint=%s",
-                    (unsigned long long)steamIDRemote.ConvertToUint64(),
-                    unConnectionIDSrc,
-                    (unsigned long long)ctx.server_id,
-                    ctx.connect);
-
-                // Fire GameServerChangeRequested_t with LAN IP
-                GameServerChangeRequested_t server_change{};
-                std::strncpy(server_change.m_rgchServer, ctx.connect, sizeof(server_change.m_rgchServer) - 1);
-                server_change.m_rgchServer[sizeof(server_change.m_rgchServer) - 1] = '\0';
-                callbacks->addCBResult(server_change.k_iCallback, &server_change, sizeof(server_change), 0.0);
-
-                // Also fire GameRichPresenceJoinRequested_t for belt-and-suspenders
-                std::string connect_command = std::string("+connect ") + ctx.connect;
-                GameRichPresenceJoinRequested_t rich_join{};
-                rich_join.m_steamIDFriend = CSteamID(static_cast<uint64>(ctx.owner_steam_id));
-                std::strncpy(rich_join.m_rgchConnect, connect_command.c_str(), sizeof(rich_join.m_rgchConnect) - 1);
-                rich_join.m_rgchConnect[sizeof(rich_join.m_rgchConnect) - 1] = '\0';
-                callbacks->addCBResult(rich_join.k_iCallback, &rich_join, sizeof(rich_join), 0.25);
-            }
-        }
-    }
+    // BAllowDirectConnectToPeer intercepts on the main thread during ConnectP2P;
+    // SendP2PRendezvous serves as a belt-and-suspenders fallback and suppresses
+    // broadcasting useless P2P rendezvous frames when targeting the LAN server_id.
+    bool matched_dota_server = false;
+    GBE_MaybeFireDotaP2PLanRedirect(
+        settings,
+        callbacks,
+        steamIDRemote.ConvertToUint64(),
+        unConnectionIDSrc,
+        "SendP2PRendezvous",
+        &matched_dota_server);
+    if (matched_dota_server)
+        return;
     // --- End Dota 2 LAN connect interception ---
 
     if (!steamIDRemote.IsValid() || !pMsgRendezvous || cbRendezvous == 0)
@@ -210,8 +211,17 @@ SteamAPICall_t Steam_Networking_Sockets_Serialized::GetCertAsync()
     struct SteamNetworkingSocketsCert_t data = {};
     data.m_eResult = k_EResultNoConnection;
 
-    auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
-    callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+    // Defer cert failure delivery during active Dota 2 LAN matches so ConnectP2P's
+    // immediate redirect (fired at 0.0s in BAllowDirectConnectToPeer) cleanly closes
+    // the temporary P2P connection before SteamNetworkingSocketsCert_t arrives; otherwise
+    // P2P (which lacks UDP's IP_AllowWithoutAuth=1) fails locally with reason 5001 and
+    // pops up a NETWORK_DISCONNECT_UNUSUAL error modal right before reconnecting.
+    const bool intercept_enabled =
+        gbe::profiles::GetAppRuntimePolicy(settings->get_local_game_id().AppID()).intercept_p2p_rendezvous_for_lan;
+    const double cert_delay = GBE_ComputeDotaCertAsyncDelaySeconds(intercept_enabled);
+
+    auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data), cert_delay);
+    callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), cert_delay);
     return ret;
 }
 
@@ -271,7 +281,17 @@ bool Steam_Networking_Sockets_Serialized::BAllowDirectConnectToPeer(SteamNetwork
 {
     PRINT_DEBUG_TODO();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    GBE_LogSerializedNetSockTrace("NETSOCK_SERIALIZED_ALLOW_DIRECT", settings->get_local_steam_id().ConvertToUint64(), identity.GetSteamID64(), 0, 1);
+    const uint64 remote_steam_id = identity.GetSteamID64();
+    GBE_LogSerializedNetSockTrace("NETSOCK_SERIALIZED_ALLOW_DIRECT", settings->get_local_steam_id().ConvertToUint64(), remote_steam_id, 0, 1);
+
+    // Intercept Dota 2 LAN P2P connect/reconnect immediately on the main thread during
+    // ConnectP2P (before worker-thread SendP2PRendezvous or deferred GetCertAsync).
+    GBE_MaybeFireDotaP2PLanRedirect(
+        settings,
+        callbacks,
+        remote_steam_id,
+        0,
+        "BAllowDirectConnectToPeer");
     return true;
 }
 

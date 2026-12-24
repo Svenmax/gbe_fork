@@ -508,7 +508,7 @@ void *Steam_Client::GetISteamGenericInterface( HSteamUser hSteamUser, HSteamPipe
 
         GBE_LogGenericInterfaceRequest("GC_INTERFACE_REQUEST", pchVersion, hSteamUser, hSteamPipe, steam_game_coordinator_temp, server);
         if (server && steam_game_coordinator_temp) {
-            steam_game_coordinator_temp->GBE_MaybePrimeDotaServerWelcomeFromCache("gc_interface_request");
+            steam_game_coordinator_temp->on_gc_interface_requested();
         }
 
         if (strcmp(pchVersion, STEAMGAMECOORDINATOR_INTERFACE_VERSION) == 0) {

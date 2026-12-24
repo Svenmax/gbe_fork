@@ -1,23 +1,18 @@
 /* Dota 2 Economy, VPK Item Unlock, Store, Style, Crate & Socket GC Handlers */
 
+#include "dota2/dota_gc_coordinator.h"
 #include "dll/steam_game_coordinator.h"
 #include "dll/dll.h"
 #include "dota2/econ_unlock_items.h"
 #include "dota2/dota_gc_types.h"
-#include "dota2/dota_capture_templates.h"
 #include "dota2/dota_so_proto_builders.h"
-#include "dota2/dota_session_hub.h"
-#include "gc_common/gc_message_router.h"
-#include <algorithm>
-#include <array>
-#include <cctype>
-#include <cstdio>
+
 #include <cstdlib>
 #include <cstring>
-#include <ctime>
 #include <string>
 #include <unordered_set>
 #include <vector>
+
 #include <steammessages.pb.h>
 #include <tf2/base_gcmessages.pb.h>
 #include <tf2/econ_gcmessages.pb.h>
@@ -27,7 +22,10 @@
 
 using namespace gamecoordinator::tf2;
 
-bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::string &message)
+namespace gbe {
+namespace dota {
+
+bool DotaGcCoordinator::PatchLoginCacheSubscribedInventory(std::string &message)
 {
     if (message.size() < sizeof(ProtoBufMsgHeader_t))
         return false;
@@ -46,8 +44,9 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
         return false;
 
     auto *objects = protomsg.mutable_objects();
-    const CSteamID steam_id = settings->get_local_steam_id();
-    const auto &local_items = load_items_from_file();
+    const CSteamID steam_id = LocalSteamId();
+    const auto &local_items = host_.load_items_from_file();
+    auto &items = host_.mutable_items();
     bool patched_items = false;
 
     for (int i = 0; i < objects->size(); ++i) {
@@ -57,7 +56,7 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
 
         object->clear_object_data();
         for (const Econ_Item &item : local_items) {
-            object->add_object_data(item_to_gcprotobuf(item, steam_id));
+            object->add_object_data(host_.serialize_item_to_gcprotobuf(item, steam_id));
         }
 
         patched_items = true;
@@ -68,15 +67,12 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
         auto *object = protomsg.add_objects();
         object->set_type_id(1u);
         for (const Econ_Item &item : local_items) {
-            object->add_object_data(item_to_gcprotobuf(item, steam_id));
+            object->add_object_data(host_.serialize_item_to_gcprotobuf(item, steam_id));
         }
     }
 
-    // Dota 2: inject all cosmetic items from VPK items_game.txt
-    // Controlled by GBE_DOTA_UNLOCK_ITEMS env var: "0" to disable, "1" or unset to enable
-    // GBE_DOTA_UNLOCK_ITEMS_MAX limits the count (default: no limit)
-    if (gc_profile == GC_PROFILE_DOTA2) {
-        auto &vpk_cache = gbe::dota::GetDotaSessionHub().vpk_schema_cache();
+    {
+        auto &vpk_cache = GetDotaSessionHub().vpk_schema_cache();
         bool &vpk_items_loaded = vpk_cache.loaded;
         std::vector<GBE_DotaItemDef> &vpk_item_defs = vpk_cache.item_defs;
         GBE_DotaStyleUnlockInfo &vpk_style_unlock = vpk_cache.style_unlock;
@@ -92,13 +88,17 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
                 auto vpk_data = GBE_LoadAllDotaItemsFromVpk();
                 vpk_item_defs = std::move(vpk_data.item_defs);
                 vpk_style_unlock = vpk_data.style_unlock;
-                gbe::dota::GetDotaSessionHub().vpk_loot_data() = std::move(vpk_data.loot_data);
-                GBE_GC_DebugLog("GC_DOTA_ITEMS", "loaded %zu cosmetic item defs from VPK items_game.txt (style_unlock_attrs=%s loot_lists=%zu treasures=%zu tools=%zu bundles=%zu)",
-                    vpk_item_defs.size(), vpk_style_unlock.found ? "found" : "not_found",
-                    gbe::dota::GetDotaSessionHub().vpk_loot_data().loot_lists.size(), gbe::dota::GetDotaSessionHub().vpk_loot_data().treasure_to_loot_list.size(),
-                    gbe::dota::GetDotaSessionHub().vpk_loot_data().tool_to_loot_list.size(), gbe::dota::GetDotaSessionHub().vpk_loot_data().bundle_contents.size());
+                GetDotaSessionHub().vpk_loot_data() = std::move(vpk_data.loot_data);
+                GBE_GC_DebugLog(
+                    "GC_DOTA_ITEMS",
+                    "loaded %zu cosmetic item defs from VPK items_game.txt (style_unlock_attrs=%s loot_lists=%zu treasures=%zu tools=%zu bundles=%zu)",
+                    vpk_item_defs.size(),
+                    vpk_style_unlock.found ? "found" : "not_found",
+                    GetDotaSessionHub().vpk_loot_data().loot_lists.size(),
+                    GetDotaSessionHub().vpk_loot_data().treasure_to_loot_list.size(),
+                    GetDotaSessionHub().vpk_loot_data().tool_to_loot_list.size(),
+                    GetDotaSessionHub().vpk_loot_data().bundle_contents.size());
 
-                // Log style diagnostics
                 const auto &sd = vpk_data.style_diag;
                 GBE_GC_DebugLog("GC_DOTA_STYLES", "multi_style_items=%u locked=%u", sd.multi_style_items, sd.items_with_locked_styles);
                 for (const auto &[field_name, count] : sd.style_field_counts) {
@@ -106,20 +106,18 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
                 }
                 for (const auto &sample : sd.samples) {
                     GBE_GC_DebugLog("GC_DOTA_STYLES", "  sample def=%u styles=%u style1=[%s]",
-                        sample.def_index, sample.num_styles, sample.style1_fields.c_str());
+                                    sample.def_index, sample.num_styles, sample.style1_fields.c_str());
                 }
             }
         }
 
         if (!vpk_items_disabled && !vpk_item_defs.empty()) {
-            // Max items to inject (default: all, override via GBE_DOTA_UNLOCK_ITEMS_MAX)
             size_t max_items = vpk_item_defs.size();
             const char *env_max = std::getenv("GBE_DOTA_UNLOCK_ITEMS_MAX");
             if (env_max && env_max[0]) {
                 try { max_items = std::stoul(env_max); } catch (...) {}
             }
 
-            // Collect existing (def_index, quality) pairs and item_ids from user items to avoid duplicates or ID collisions
             auto make_def_qual_key = [](uint32_t def_idx, uint32_t qual) -> uint64_t {
                 return (static_cast<uint64_t>(def_idx) << 16ull) | static_cast<uint64_t>(qual & 0xFFFFu);
             };
@@ -130,7 +128,6 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
                 used_item_ids.insert(item.id);
             }
 
-            // Find the type_id=1 object (or create one)
             CMsgSOCacheSubscribed_SubscribedType *item_object = nullptr;
             for (int i = 0; i < protomsg.mutable_objects()->size(); ++i) {
                 if (protomsg.mutable_objects()->Get(i).type_id() == 1u) {
@@ -143,13 +140,6 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
                 item_object->set_type_id(1u);
             }
 
-            // Deterministic VPK Item IDs derived from def_index + quality tier so equipped/customized
-            // items persisted in items.json keep stable IDs across restarts and client patches:
-            //   base Unique (4): 0x40000000 + def_index
-            //   Glitter    (22): 0x44000000 + def_index
-            //   Holo       (23): 0x48000000 + def_index
-            //   Gold       (24): 0x4C000000 + def_index
-            // Falls back to [0x50000001..] if a legacy items.json entry already occupies the slot.
             const uint32_t account_id = steam_id.GetAccountID();
             uint32_t item_seq = 1;
             uint32_t fallback_seq = 1;
@@ -165,7 +155,8 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
             size_t skipped_existing_count = 0;
 
             for (const auto &def : vpk_item_defs) {
-                if (injected_count >= max_items) break;
+                if (injected_count >= max_items)
+                    break;
 
                 if (existing_def_qual.count(make_def_qual_key(def.def_index, 4u)) == 0) {
                     const uint32_t pref_base = (def.def_index > 0u && def.def_index < 0x03FFFFFFu)
@@ -180,14 +171,12 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
                     proto_item.set_inventory(item_seq);
                     proto_item.set_quantity(1);
                     proto_item.set_level(1);
-                    proto_item.set_quality(4); // Unique
+                    proto_item.set_quality(4);
                     proto_item.set_flags(0);
                     proto_item.set_origin(0);
                     proto_item.set_in_use(false);
                     proto_item.set_style(0);
                     proto_item.set_original_id(item_id);
-                    proto_item.set_contains_equipped_state(false);
-                    proto_item.set_contains_equipped_state_v2(false);
 
                     {
                         auto *attr = proto_item.add_attribute();
@@ -203,7 +192,7 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
                     mem_item.id = item_id;
                     mem_item.def = def.def_index;
                     mem_item.level = 1;
-                    mem_item.quality = static_cast<EItemQuality>(4); // Unique
+                    mem_item.quality = static_cast<EItemQuality>(4);
                     mem_item.inv_pos = item_seq;
                     mem_item.quantity = 1;
                     mem_item.flags = 0;
@@ -229,7 +218,6 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
                     skipped_existing_count++;
                 }
 
-                // Inject sticker quality variants (quality field = 22, 23, 24)
                 if (def.is_sticker) {
                     static const uint32_t sticker_variant_qualities[] = { 22, 23, 24 };
                     for (uint32_t sq : sticker_variant_qualities) {
@@ -250,14 +238,12 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
                         variant_item.set_inventory(item_seq);
                         variant_item.set_quantity(1);
                         variant_item.set_level(1);
-                        variant_item.set_quality(sq); // 22=Glitter, 23=Holo, 24=Gold
+                        variant_item.set_quality(sq);
                         variant_item.set_flags(0);
                         variant_item.set_origin(0);
                         variant_item.set_in_use(false);
                         variant_item.set_style(0);
                         variant_item.set_original_id(var_id);
-                        variant_item.set_contains_equipped_state(false);
-                        variant_item.set_contains_equipped_state_v2(false);
 
                         item_object->add_object_data(variant_item.SerializeAsString());
 
@@ -282,10 +268,8 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
             }
 
             GBE_GC_DebugLog("GC_DOTA_ITEMS", "injected %zu CSOEconItem entries from %zu unique defs (skipped %zu existing)",
-                injected_count, vpk_item_defs.size(), skipped_existing_count);
+                            injected_count, vpk_item_defs.size(), skipped_existing_count);
 
-            // Ensure ALL existing items have attr=400 with all bits set.
-            // Items loaded from items.json may or may not already have attr=400.
             {
                 size_t patched_count = 0;
                 uint32_t all_unlocked = 0xFFFFFFFFu;
@@ -294,7 +278,7 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
                     for (auto &attr : item.attributes) {
                         if (attr.def == 400u) {
                             if (attr.value_bytes.size() < 4 ||
-                                memcmp(attr.value_bytes.data(), &all_unlocked, 4) != 0) {
+                                std::memcmp(attr.value_bytes.data(), &all_unlocked, 4) != 0) {
                                 attr.value_bytes.assign(reinterpret_cast<const char *>(&all_unlocked), 4);
                                 patched_count++;
                             }
@@ -329,16 +313,18 @@ bool Steam_Game_Coordinator::GBE_PatchDotaLoginCacheSubscribedInventory(std::str
         "patched login CacheSubscribed inventory items=%zu had_type1=%d total_types=%d",
         local_items.size(),
         patched_items ? 1 : 0,
-        protomsg.objects_size()
-    );
+        protomsg.objects_size());
 
     return true;
 }
 
-
-bool Steam_Game_Coordinator::GBE_HandleDotaAddSocketRequest(const uint8 *body, size_t body_size, bool has_request_job, uint64 request_job_id)
+bool DotaGcCoordinator::HandleAddSocketRequest(
+    const uint8 *body,
+    size_t body_size,
+    bool has_request_job,
+    uint64 request_job_id)
 {
-    if (is_server || !body || body_size == 0)
+    if (is_server_ || !body || body_size == 0)
         return false;
 
     uint64 field1_item_id = 0;
@@ -377,6 +363,7 @@ bool Steam_Game_Coordinator::GBE_HandleDotaAddSocketRequest(const uint8 *body, s
     tool_item_id = field1_item_id;
     subject_item_id = field2_item_id;
 
+    auto &items = host_.mutable_items();
     Econ_Item *subject_item = nullptr;
     bool found_tool = (tool_item_id == 0);
     for (Econ_Item &item : items) {
@@ -438,8 +425,8 @@ bool Steam_Game_Coordinator::GBE_HandleDotaAddSocketRequest(const uint8 *body, s
             GBE_AppendProtoBytesField(socket_attr.value_bytes, 1u, socket_payload);
             subject_item->attributes.push_back(socket_attr);
 
-            save_items_to_file();
-            callback_item_updated(settings->get_local_steam_id(), *subject_item);
+            host_.save_items_to_file();
+            host_.notify_item_updated(LocalSteamId(), *subject_item);
         }
     }
 
@@ -452,7 +439,7 @@ bool Steam_Game_Coordinator::GBE_HandleDotaAddSocketRequest(const uint8 *body, s
 
     std::string response_message;
     GBE_BuildDotaJobReplyOrZeroHeaderPayload(GBE_kDotaAddSocketResponse, has_request_job, request_job_id, response_body, response_message);
-    push_incoming_now(GBE_kDotaAddSocketResponse | GBE_kProtoMask, response_message);
+    host_.push_incoming_immediate(GBE_kDotaAddSocketResponse | GBE_kProtoMask, response_message);
 
     GBE_GC_DebugLog(
         "GC_DOTA_DIRECT",
@@ -465,20 +452,20 @@ bool Steam_Game_Coordinator::GBE_HandleDotaAddSocketRequest(const uint8 *body, s
         socket_index,
         socket_attr_def,
         static_cast<unsigned long long>(request_job_id),
-        response_message.size()
-    );
+        response_message.size());
 
     return true;
 }
 
-
-bool Steam_Game_Coordinator::GBE_HandleDotaDirectEconRequest(
+bool DotaGcCoordinator::HandleDirectEconRequest(
     uint32 request_emsg,
     const uint8 *body,
     size_t body_size,
     bool has_source_job,
     uint64 source_job)
 {
+    auto &items = host_.mutable_items();
+
     if (request_emsg == GBE_kDotaUnlockItemStyle) {
         uint64 unlock_item_id = 0;
         uint32 unlock_style_index = 255u;
@@ -487,30 +474,16 @@ bool Steam_Game_Coordinator::GBE_HandleDotaDirectEconRequest(
         GBE_ExtractProtoFieldUint32(body, body_size, GBE_FindProtoField(body, body_size, 2u), unlock_style_index);
         GBE_ExtractProtoFieldUint64(body, body_size, GBE_FindProtoField(body, body_size, 3u), consumable_item_id);
 
-        GBE_GC_DebugLog(
-            "GC_DOTA_DIRECT",
-            "received direct 2571 UnlockItemStyle source_job=%llu item_id=0x%llx style_index=%u consumable=0x%llx body_size=%zu",
-            static_cast<unsigned long long>(source_job),
-            static_cast<unsigned long long>(unlock_item_id),
-            unlock_style_index,
-            static_cast<unsigned long long>(consumable_item_id),
-            body_size
-        );
-
-        // Step 1: Update item's attr 400 (unlocked styles bitmask) BEFORE replying
         if (unlock_item_id != 0 && unlock_style_index != 255u) {
             for (Econ_Item &item : items) {
                 if (item.id == unlock_item_id) {
-                    // Also update item.style to the requested style
                     item.style = static_cast<uint8>(unlock_style_index);
-                    // Find or create attr 400
                     bool found_attr = false;
                     for (auto &attr : item.attributes) {
                         if (attr.def == 400u) {
                             uint32_t current_val = 0;
-                            if (attr.value_bytes.size() >= 4) {
-                                memcpy(&current_val, attr.value_bytes.data(), 4);
-                            }
+                            if (attr.value_bytes.size() >= 4)
+                                std::memcpy(&current_val, attr.value_bytes.data(), 4);
                             current_val |= (1u << unlock_style_index);
                             attr.value_bytes.assign(reinterpret_cast<const char *>(&current_val), 4);
                             found_attr = true;
@@ -520,64 +493,47 @@ bool Steam_Game_Coordinator::GBE_HandleDotaDirectEconRequest(
                     if (!found_attr) {
                         Econ_Item_Attribute unlock_attr;
                         unlock_attr.def = 400u;
-                        uint32_t val = 0xFFFFFFFFu; // unlock all styles in LAN
+                        uint32_t val = 0xFFFFFFFFu;
                         unlock_attr.value_bytes.assign(reinterpret_cast<const char *>(&val), 4);
                         unlock_attr.type = Econ_Item_Attribute::ATTR_TYPE_INT;
                         item.attributes.push_back(unlock_attr);
                     }
-                    // Push SO update immediately (emsg=22 CMsgSOSingleObject) via push_incoming_now
                     {
-                        uint32 msg_type_so = ESOMsg::k_ESOMsg_Update | protobuf_mask;
-                        std::string so_message = build_protomsg_header(msg_type_so);
+                        const uint32 msg_type_so = ESOMsg::k_ESOMsg_Update | GBE_kProtoMask;
+                        std::string so_message = host_.build_gc_protomsg_header(msg_type_so);
                         CMsgSOSingleObject so_msg;
-                        so_msg.set_owner(settings->get_local_steam_id().ConvertToUint64());
+                        so_msg.set_owner(LocalSteamId64());
                         so_msg.set_type_id(1);
-                        so_msg.set_object_data(item_to_gcprotobuf(item, settings->get_local_steam_id()));
+                        so_msg.set_object_data(host_.serialize_item_to_gcprotobuf(item, LocalSteamId()));
                         so_msg.AppendToString(&so_message);
-                        push_incoming_now(msg_type_so, so_message);
+                        host_.push_incoming_immediate(msg_type_so, so_message);
                     }
-                    GBE_GC_DebugLog(
-                        "GC_DOTA_DIRECT",
-                        "2571 unlock: updated attr=400 for item 0x%llx style_bit=%u and pushed SO update (immediate)",
-                        static_cast<unsigned long long>(unlock_item_id),
-                        unlock_style_index
-                    );
                     break;
                 }
             }
         }
 
-        // Step 2: Consume the consumable item (delete from inventory + push SO Destroy immediately)
         if (consumable_item_id != 0) {
             for (auto it = items.begin(); it != items.end(); ++it) {
                 if (it->id == consumable_item_id) {
                     items.erase(it);
-                    // Push SO Destroy immediately (emsg=24 CMsgSOSingleObject)
-                    {
-                        uint32 msg_type_del = ESOMsg::k_ESOMsg_Destroy | protobuf_mask;
-                        std::string del_message = build_protomsg_header(msg_type_del);
-                        CMsgSOSingleObject del_msg;
-                        del_msg.set_owner(settings->get_local_steam_id().ConvertToUint64());
-                        del_msg.set_type_id(1);
-                        CSOEconItem del_proto_item;
-                        del_proto_item.set_id(consumable_item_id);
-                        del_msg.set_object_data(del_proto_item.SerializeAsString());
-                        del_msg.AppendToString(&del_message);
-                        push_incoming_now(msg_type_del, del_message);
-                    }
-                    GBE_GC_DebugLog(
-                        "GC_DOTA_DIRECT",
-                        "2571 unlock: consumed item 0x%llx (SO Destroy pushed immediate)",
-                        static_cast<unsigned long long>(consumable_item_id)
-                    );
+                    const uint32 msg_type_del = ESOMsg::k_ESOMsg_Destroy | GBE_kProtoMask;
+                    std::string del_message = host_.build_gc_protomsg_header(msg_type_del);
+                    CMsgSOSingleObject del_msg;
+                    del_msg.set_owner(LocalSteamId64());
+                    del_msg.set_type_id(1);
+                    CSOEconItem del_proto_item;
+                    del_proto_item.set_id(consumable_item_id);
+                    del_msg.set_object_data(del_proto_item.SerializeAsString());
+                    del_msg.AppendToString(&del_message);
+                    host_.push_incoming_immediate(msg_type_del, del_message);
                     break;
                 }
             }
         }
 
-        // Step 3: Build and send 2572 response
         std::string resp_body;
-        GBE_AppendProtoVarIntField(resp_body, 1u, 0u); // k_UnlockStyle_Succeeded
+        GBE_AppendProtoVarIntField(resp_body, 1u, 0u);
         if (unlock_item_id != 0)
             GBE_AppendProtoVarIntField(resp_body, 2u, unlock_item_id);
         if (unlock_style_index != 255u)
@@ -585,98 +541,61 @@ bool Steam_Game_Coordinator::GBE_HandleDotaDirectEconRequest(
 
         std::string response_message;
         GBE_BuildDotaJobReplyOrZeroHeaderPayload(GBE_kDotaUnlockItemStyleResponse, has_source_job, source_job, resp_body, response_message);
-
-        GBE_GC_DebugLog(
-            "GC_DOTA_DIRECT",
-            "replying req=2571 resp=2572 source_job=%llu size=%zu note=unlock style success item_id=0x%llx style_index=%u",
-            static_cast<unsigned long long>(source_job),
-            response_message.size(),
-            static_cast<unsigned long long>(unlock_item_id),
-            unlock_style_index
-        );
-        push_incoming_now(GBE_kDotaUnlockItemStyleResponse | GBE_kProtoMask, response_message);
-
+        host_.push_incoming_immediate(GBE_kDotaUnlockItemStyleResponse | GBE_kProtoMask, response_message);
         return true;
     }
 
-    // Handle k_EMsgClientToGCSetItemStyle (2577) -> reply 2578
-    // Proto: CMsgClientToGCSetItemStyle { optional uint64 item_id = 1; optional uint32 style_index = 2 [default = 255]; }
-    // Proto: CMsgClientToGCSetItemStyleResponse { optional ESetStyle response = 1 [default = k_SetStyle_Succeeded]; }
     if (request_emsg == GBE_kDotaSetItemStyle) {
         uint64 style_item_id = 0;
         uint32 style_index = 255u;
         GBE_ExtractProtoFieldUint64(body, body_size, GBE_FindProtoField(body, body_size, 1u), style_item_id);
         GBE_ExtractProtoFieldUint32(body, body_size, GBE_FindProtoField(body, body_size, 2u), style_index);
 
-        GBE_GC_DebugLog(
-            "GC_DOTA_DIRECT",
-            "received direct 2577 SetItemStyle source_job=%llu item_id=0x%llx style_index=%u body_size=%zu",
-            static_cast<unsigned long long>(source_job),
-            static_cast<unsigned long long>(style_item_id),
-            style_index,
-            body_size
-        );
-
         bool found = false;
         if (style_item_id != 0 && style_index != 255u) {
+            const DotaLobbyState lobby = CurrentLobby();
             for (Econ_Item &item : items) {
                 if (item.id != style_item_id)
                     continue;
                 item.style = static_cast<uint8>(style_index);
                 found = true;
 
-                // Push SO update (emsg=21) so the client immediately sees the style change
-                callback_item_updated(settings->get_local_steam_id(), item);
+                host_.notify_item_updated(LocalSteamId(), item);
 
-                // Forward style change to server GC if active
-                if (gc_profile == GC_PROFILE_DOTA2 && !is_server) {
-                    Steam_Client *steam_client = get_steam_client();
-                    Steam_Game_Coordinator *server_gc = steam_client ? steam_client->steam_gameserver_game_coordinator : nullptr;
-                    if (server_gc && server_gc->GBE_HasActiveServerLobby(GBE_local_lobby.lobby_id)) {
-                        GBE_PushDotaPlayerEquippedItemsCacheToGC(server_gc, settings->get_local_steam_id(), items, true, "set_item_style_forward");
+                if (!is_server_) {
+                    DotaGcCoordinator *server_dota = PeerCoordinator();
+                    if (server_dota && server_dota->HasActiveServerLobby(lobby.lobby_id)) {
+                        const CSteamID local_sid = LocalSteamId();
+                        GetDotaSessionHub().ClearHostWearableOneShots();
+                        GBE_PushDotaPlayerEquippedItemsCacheToGC(&server_dota->host(), local_sid, items, true, "set_item_style_forward");
+                        server_dota->host().request_wearable_respawn(local_sid, 0.1);
+                        server_dota->host().request_wearable_respawn(local_sid, 1.5);
+                        host_.request_wearable_respawn(local_sid, 0.1);
+                        host_.request_wearable_respawn(local_sid, 1.5);
                     }
                 }
-
-                GBE_GC_DebugLog(
-                    "GC_DOTA_DIRECT",
-                    "applied style: item_id=0x%llx new_style=%u",
-                    static_cast<unsigned long long>(style_item_id),
-                    style_index
-                );
                 break;
             }
             if (found)
-                save_items_to_file();
+                host_.save_items_to_file();
         }
 
-        // Build 2578 response: field 1 varint = 0 (k_SetStyle_Succeeded)
         std::string resp_body;
         GBE_AppendProtoVarIntField(resp_body, 1u, 0u);
-
         std::string response_message;
         GBE_BuildDotaJobReplyOrZeroHeaderPayload(GBE_kDotaSetItemStyleResponse, has_source_job, source_job, resp_body, response_message);
-
-        GBE_GC_DebugLog(
-            "GC_DOTA_DIRECT",
-            "replying req=2577 resp=2578 source_job=%llu size=%zu found=%d style_index=%u",
-            static_cast<unsigned long long>(source_job),
-            response_message.size(),
-            (int)found,
-            style_index
-        );
-        push_incoming_now(GBE_kDotaSetItemStyleResponse | GBE_kProtoMask, response_message);
+        host_.push_incoming_immediate(GBE_kDotaSetItemStyleResponse | GBE_kProtoMask, response_message);
         return true;
     }
 
-
     if (request_emsg == 2569u) {
-        // Parse the repeated equips (field 1, length-delimited sub-messages)
         struct EquipOp { uint64_t item_id; uint32_t new_class; uint32_t new_slot; uint32_t style_index; };
         std::vector<EquipOp> equip_ops;
         {
             size_t offset = 0;
             while (offset < body_size) {
-                if (body[offset] != 0x0a) break;
+                if (body[offset] != 0x0a)
+                    break;
                 offset++;
                 uint64_t sub_len = 0;
                 unsigned shift = 0;
@@ -684,9 +603,11 @@ bool Steam_Game_Coordinator::GBE_HandleDotaDirectEconRequest(
                     uint8_t b = body[offset++];
                     sub_len |= (uint64_t)(b & 0x7F) << shift;
                     shift += 7;
-                    if (!(b & 0x80)) break;
+                    if (!(b & 0x80))
+                        break;
                 }
-                if (offset + sub_len > body_size) break;
+                if (offset + sub_len > body_size)
+                    break;
                 const uint8_t *sub = body + offset;
                 size_t sub_off = 0;
                 EquipOp op{0, 0, 0, 255};
@@ -701,7 +622,8 @@ bool Steam_Game_Coordinator::GBE_HandleDotaDirectEconRequest(
                             uint8_t b = sub[sub_off++];
                             val |= (uint64_t)(b & 0x7F) << s;
                             s += 7;
-                            if (!(b & 0x80)) break;
+                            if (!(b & 0x80))
+                                break;
                         }
                         if (field_num == 1) op.item_id = val;
                         else if (field_num == 2) op.new_class = (uint32_t)val;
@@ -716,8 +638,9 @@ bool Steam_Game_Coordinator::GBE_HandleDotaDirectEconRequest(
             }
         }
 
-        // Apply equip logic and track which items were modified
         std::unordered_set<uint64_t> modified_item_ids;
+        uint32 inferred_hero_id = 0u;
+        bool mixed_hero_classes = false;
         for (size_t ei = 0; ei < equip_ops.size(); ei++) {
             const auto &op = equip_ops[ei];
             bool found_target = false;
@@ -736,178 +659,144 @@ bool Steam_Game_Coordinator::GBE_HandleDotaDirectEconRequest(
                     modified_item_ids.insert(item.id);
                 }
             }
-            GBE_GC_DebugLog(
-                "GC_DOTA_DIRECT",
-                "equip op[%zu]: item_id=0x%llx (%llu) new_class=%u new_slot=%u style_index=%u found=%d items_count=%zu",
-                ei,
-                static_cast<unsigned long long>(op.item_id),
-                static_cast<unsigned long long>(op.item_id),
-                op.new_class, op.new_slot,
-                op.style_index,
-                (int)found_target,
-                items.size()
-            );
+            if ((found_target || (op.item_id == 0 || op.item_id == UINT64_MAX)) &&
+                op.new_class > 0u && op.new_class < 1000u) {
+                if (inferred_hero_id == 0u)
+                    inferred_hero_id = op.new_class;
+                else if (inferred_hero_id != op.new_class)
+                    mixed_hero_classes = true;
+            }
         }
-        GBE_GC_DebugLog(
-            "GC_DOTA_DIRECT",
-            "equip result: modified_items=%zu total_ops=%zu",
-            modified_item_ids.size(), equip_ops.size()
-        );
+        if (mixed_hero_classes)
+            inferred_hero_id = 0u;
 
-        // Generate a cache version (monotonically increasing timestamp-based)
-        const uint64_t equip_cache_version = gbe::dota::GetDotaSessionHub().NextEquipCacheVersion();
+        {
+            std::vector<uint64> modified_vec(modified_item_ids.begin(), modified_item_ids.end());
+            GetDotaSessionHub().RecordLastEquipModifiedItems(inferred_hero_id, modified_vec);
+        }
 
-        // Build msg 26 (k_ESOMsg_UpdateMultiple = CMsgSOMultipleObjects)
-        // Contains: objects_modified (field 2), version (field 3), owner_soid (field 6), service_id (field 7)
+        const uint64_t equip_cache_version = GetDotaSessionHub().NextEquipCacheVersion();
+        const CSteamID player_steam_id = LocalSteamId();
+        const uint64 player_steam64 = player_steam_id.ConvertToUint64();
+
         std::string update_message;
         if (!modified_item_ids.empty()) {
             CMsgSOMultipleObjects update_msg;
-
-            // owner_soid: type=1, id=steam_id
             auto *owner = update_msg.mutable_owner_soid();
             owner->set_type(1u);
-            owner->set_id(settings->get_local_steam_id().ConvertToUint64());
+            owner->set_id(player_steam64);
 
-            // Add modified items (field 2 = repeated SingleObject objects)
             for (uint64_t mid : modified_item_ids) {
                 for (const Econ_Item &item : items) {
-                    if (item.id != mid) continue;
+                    if (item.id != mid)
+                        continue;
                     auto *obj = update_msg.add_objects();
                     obj->set_type_id(1);
-                    obj->set_object_data(item_to_gcprotobuf(item, settings->get_local_steam_id()));
+                    obj->set_object_data(host_.serialize_item_to_gcprotobuf(item, player_steam_id));
                     break;
                 }
             }
-
             update_msg.set_version(equip_cache_version);
             update_msg.set_service_id(1u);
 
-            // Serialize into GC message format: emsg(4) + proto_hdr_len(4) + proto_hdr + body
-            {
-                uint32_t flagged_emsg = 26u | GBE_kProtoMask;
-                // Empty proto header (matching official capture)
-                uint32_t hdr_len = 0;
-                update_message.resize(sizeof(flagged_emsg) + sizeof(hdr_len));
-                memcpy(&update_message[0], &flagged_emsg, sizeof(flagged_emsg));
-                memcpy(&update_message[sizeof(flagged_emsg)], &hdr_len, sizeof(hdr_len));
-                update_msg.AppendToString(&update_message);
-            }
+            uint32_t flagged_emsg = 26u | GBE_kProtoMask;
+            uint32_t hdr_len = 0;
+            update_message.resize(sizeof(flagged_emsg) + sizeof(hdr_len));
+            std::memcpy(&update_message[0], &flagged_emsg, sizeof(flagged_emsg));
+            std::memcpy(&update_message[sizeof(flagged_emsg)], &hdr_len, sizeof(hdr_len));
+            update_msg.AppendToString(&update_message);
 
-            GBE_GC_DebugLog(
-                "GC_DOTA_DIRECT",
-                "replying req=2569 resp=26 source_job=%llu size=%zu note=SO cache update modified_items=%zu",
-                static_cast<unsigned long long>(source_job),
-                update_message.size(),
-                modified_item_ids.size()
-            );
-            push_incoming_now(26u | GBE_kProtoMask, update_message);
+            host_.push_incoming_immediate(26u | GBE_kProtoMask, update_message);
         }
 
-        // Build msg 2570 (CMsgClientToGCEquipItemsResponse) with so_cache_version_id
         {
             std::string resp_body;
-            // field 1, wire type 1 (fixed64) -> tag = 0x09
             resp_body.push_back(0x09);
-            resp_body.append(reinterpret_cast<const char*>(&equip_cache_version), 8);
+            resp_body.append(reinterpret_cast<const char *>(&equip_cache_version), 8);
 
             std::string response_message;
             uint32_t flagged_emsg = 2570u | GBE_kProtoMask;
             CMsgProtoBufHeader response_protohdr;
-            if (has_source_job) {
+            if (has_source_job)
                 response_protohdr.set_job_id_target(source_job);
-            }
             response_protohdr.set_job_id_source(18446744073709551615ULL);
             std::string serialized_protohdr = response_protohdr.SerializeAsString();
             uint32_t hdr_len = static_cast<uint32_t>(serialized_protohdr.size());
 
             response_message.resize(sizeof(flagged_emsg) + sizeof(hdr_len));
-            memcpy(&response_message[0], &flagged_emsg, sizeof(flagged_emsg));
-            memcpy(&response_message[sizeof(flagged_emsg)], &hdr_len, sizeof(hdr_len));
+            std::memcpy(&response_message[0], &flagged_emsg, sizeof(flagged_emsg));
+            std::memcpy(&response_message[sizeof(flagged_emsg)], &hdr_len, sizeof(hdr_len));
             response_message += serialized_protohdr;
             response_message += resp_body;
 
-            GBE_GC_DebugLog(
-                "GC_DOTA_DIRECT",
-                "replying req=2569 resp=2570 source_job=%llu size=%zu note=equip response count=%zu version=%llu",
-                static_cast<unsigned long long>(source_job),
-                response_message.size(),
-                equip_ops.size(),
-                static_cast<unsigned long long>(equip_cache_version)
-            );
-            push_incoming_now(2570u | GBE_kProtoMask, response_message);
+            host_.push_incoming_immediate(2570u | GBE_kProtoMask, response_message);
         }
 
-        save_items_to_file();
+        host_.save_items_to_file();
 
-        // Forward item equip changes to the server GC so the dedicated server
-        // can update wearables in real-time (e.g. during strategy phase).
-        //
-        // [FIX] The server GC's settings->get_local_steam_id() returns the
-        // game-server steam ID, not the lobby owner's personal steam ID.  At
-        // 7450 time (batch player resources) the server therefore fails to
-        // recognise the host as "local" and falls through to all_user_items,
-        // which may have no equip_states yet.  Even when equip_states arrive
-        // later via network inventory response, the Source 2 engine only
-        // creates wearable entities from a CacheSubscribed (emsg=24) that
-        // establishes the player's SO cache.  Bare emsg=21/26 arriving
-        // *before* any CacheSubscribed for that owner are silently dropped by
-        // the engine because no SO cache exists for the owner yet.
-        //
-        // Fix: before pushing emsg=21/26, always push a full player-item
-        // CacheSubscribed (emsg=24, owner_type=1) containing ALL currently
-        // equipped items.  This guarantees the engine has a valid SO cache
-        // for the player before the individual Create/Update messages arrive,
-        // and – crucially – provides the engine with the loadout data it
-        // needs to build wearable entities at hero-spawn time.
-        if (!is_server && gc_profile == GC_PROFILE_DOTA2 && !update_message.empty()) {
-            Steam_Client *steam_client = get_steam_client();
-            Steam_Game_Coordinator *server_gc = steam_client ? steam_client->steam_gameserver_game_coordinator : nullptr;
-            if (server_gc && server_gc->GBE_HasActiveServerLobby(GBE_local_lobby.lobby_id)) {
-                const uint64 player_steam64 = settings->get_local_steam_id().ConvertToUint64();
-                const CSteamID player_steam_id = settings->get_local_steam_id();
+        DotaLobbyState lobby = CurrentLobby();
+        if (!is_server_ && !update_message.empty()) {
+            DotaGcCoordinator *server_dota = PeerCoordinator();
+            if (server_dota && server_dota->HasActiveServerLobby(lobby.lobby_id)) {
+                GetDotaSessionHub().ClearHostWearableOneShots();
+                server_dota->ResetHostShowcaseEquipPushed();
 
-                // Push to server GC so remote players see host cosmetics
-                GBE_PushDotaPlayerEquippedItemsCacheToGC(server_gc, player_steam_id, items, true, "equip_forward_host_resubscribe_server");
+                if (inferred_hero_id != 0u) {
+                    lobby = MutateAuthoritativeLobby("2569_owner_hero_inferred", [&](DotaLobbyState &s) {
+                        s.owner_hero_id = inferred_hero_id;
+                        for (auto &member : s.members) {
+                            if (member.steam_id == player_steam64)
+                                member.hero_id = inferred_hero_id;
+                        }
+                    });
+                    GBE_GC_DebugLog(
+                        "GC_DOTA_DIRECT",
+                        "inferred host owner_hero_id=%u from 2569 steam64=%llu lobby_id=%llu",
+                        inferred_hero_id,
+                        static_cast<unsigned long long>(player_steam64),
+                        static_cast<unsigned long long>(lobby.lobby_id));
+                }
 
-                // Step 1: Send emsg=21 (k_ESOMsg_Create) for each modified item
+                GBE_PushDotaPlayerEquippedItemsCacheToGC(&server_dota->host(), player_steam_id, items, true, "equip_forward_host_resubscribe_server");
+
                 uint64_t create_version = equip_cache_version - modified_item_ids.size();
                 for (uint64_t mid : modified_item_ids) {
                     for (const Econ_Item &item : items) {
-                        if (item.id != mid) continue;
-
+                        if (item.id != mid)
+                            continue;
                         create_version++;
                         CMsgSOSingleObject create_msg;
                         auto *create_owner = create_msg.mutable_owner_soid();
                         create_owner->set_type(1u);
                         create_owner->set_id(player_steam64);
                         create_msg.set_type_id(1);
-                        create_msg.set_object_data(item_to_gcprotobuf(item, player_steam_id));
+                        create_msg.set_object_data(host_.serialize_item_to_gcprotobuf(item, player_steam_id));
                         create_msg.set_version(create_version);
 
                         std::string create_message;
                         GBE_BuildDotaZeroHeaderPayload(21u, create_msg.SerializeAsString(), create_message);
-                        server_gc->push_incoming_message(21u | GBE_kProtoMask, create_message);
+                        server_dota->host().push_incoming_message(21u | GBE_kProtoMask, create_message);
                         break;
                     }
                 }
 
-                // Step 2: Send emsg=26 (CMsgSOMultipleObjects) with all modified items
-                server_gc->push_incoming_message(26u | GBE_kProtoMask, update_message);
+                server_dota->host().push_incoming_message(26u | GBE_kProtoMask, update_message);
+
+                server_dota->host().request_wearable_respawn(player_steam_id, 0.1);
+                server_dota->host().request_wearable_respawn(player_steam_id, 1.5);
+                host_.request_wearable_respawn(player_steam_id, 0.1);
+                host_.request_wearable_respawn(player_steam_id, 1.5);
 
                 GBE_GC_DebugLog(
                     "GC_DOTA_DIRECT",
-                    "forwarded equip to server GC: emsg21_count=%zu emsg26_size=%zu lobby_id=%llu",
+                    "forwarded equip to server GC + queued dual 1029: emsg21_count=%zu emsg26_size=%zu lobby_id=%llu hero_id=%u",
                     modified_item_ids.size(),
                     update_message.size(),
-                    static_cast<unsigned long long>(GBE_local_lobby.lobby_id)
-                );
+                    static_cast<unsigned long long>(lobby.lobby_id),
+                    lobby.owner_hero_id);
             }
 
-            // Also broadcast equipped items via network so the remote server GC
-            // (on the host machine in LAN mode) can build CacheSubscribed for us.
-            // This handles the case where we are a remote player and the server GC
-            // is in a different process.
-            {
+            if (network_) {
                 std::vector<const Econ_Item *> equipped_items;
                 for (const auto &item : items) {
                     if (!item.equip_states.empty())
@@ -916,7 +805,7 @@ bool Steam_Game_Coordinator::GBE_HandleDotaDirectEconRequest(
 
                 if (!equipped_items.empty()) {
                     auto response_msg = new GameServer_Items_Messages::InventoryResponse();
-                    response_msg->set_steam_api_call(0);  // 0 = unsolicited push
+                    response_msg->set_steam_api_call(0);
 
                     for (const Econ_Item *ep : equipped_items) {
                         auto new_item = response_msg->add_items();
@@ -953,43 +842,69 @@ bool Steam_Game_Coordinator::GBE_HandleDotaDirectEconRequest(
 
                     Common_Message msg{};
                     msg.set_allocated_gameserver_items_messages(gameserver_items_msg);
-                    msg.set_source_id(settings->get_local_steam_id().ConvertToUint64());
-                    network->sendToAllGameservers(&msg, true);
-
-                    GBE_GC_DebugLog(
-                        "GC_DOTA_DIRECT",
-                        "broadcast equipped items to gameservers via network: steam64=%llu equipped_items=%zu",
-                        static_cast<unsigned long long>(settings->get_local_steam_id().ConvertToUint64()),
-                        equipped_items.size()
-                    );
+                    msg.set_source_id(player_steam64);
+                    network_->sendToAllGameservers(&msg, true);
                 }
             }
         }
 
-        // [FIX] When the local player (host) equips items during an active game,
-        // the lobby snapshot that was previously replayed is now stale.  Reset the
-        // flag so the next GBE_MaybeReplayCurrentDotaPrivateLobbySnapshot call will
-        // rebuild and push a fresh Lobby CacheSubscribed (emsg=24) containing the
-        // updated equipped items.  Without this, the host's game client never
-        // receives the updated wearable data for its own hero.
-        if (!is_server && gc_profile == GC_PROFILE_DOTA2 &&
-            GBE_local_lobby.active && GBE_local_lobby.lobby_id != 0 &&
-            GBE_local_lobby.state == 2u && GBE_local_lobby.game_state >= 2u &&
-            GBE_dota_private_lobby_snapshot_replayed) {
-            GBE_dota_private_lobby_snapshot_replayed = false;
-            GBE_MaybeReplayCurrentDotaPrivateLobbySnapshot("equip_items_refresh");
+        if (!is_server_ && lobby.active && lobby.lobby_id != 0 &&
+            lobby.state == 2u && lobby.game_state >= 2u &&
+            private_lobby_snapshot_replayed_) {
+            private_lobby_snapshot_replayed_ = false;
+            MaybeReplayCurrentPrivateLobbySnapshot("equip_items_refresh");
         }
 
         return true;
     }
 
+    auto grant_inventory_item = [&](uint32 granted_def, uint8 origin_code, uint32 id_prefix) {
+        const CSteamID player_steam_id = LocalSteamId();
+        const uint32_t account_id = player_steam_id.GetAccountID();
+        const uint32_t seq = static_cast<uint32_t>(items.size()) + 1;
+        const uint64_t new_item_id = (static_cast<uint64_t>(id_prefix + seq) << 32ull) | static_cast<uint64_t>(account_id);
+
+        Econ_Item new_item;
+        new_item.id = new_item_id;
+        new_item.def = granted_def;
+        new_item.level = 1;
+        new_item.quality = static_cast<EItemQuality>(4);
+        new_item.inv_pos = seq;
+        new_item.quantity = 1;
+        new_item.flags = 0;
+        new_item.origin = origin_code;
+        new_item.in_use = false;
+        new_item.original_id = new_item_id;
+        new_item.style = 0;
+        items.push_back(new_item);
+
+        CSOEconItem proto_item;
+        proto_item.set_id(new_item_id);
+        proto_item.set_account_id(account_id);
+        proto_item.set_def_index(granted_def);
+        proto_item.set_inventory(seq);
+        proto_item.set_quantity(1);
+        proto_item.set_level(1);
+        proto_item.set_quality(4);
+        proto_item.set_flags(0);
+        proto_item.set_origin(origin_code);
+        proto_item.set_in_use(false);
+        proto_item.set_style(0);
+        proto_item.set_original_id(new_item_id);
+
+        CMsgSOSingleObject create_msg;
+        create_msg.set_type_id(1);
+        create_msg.set_object_data(proto_item.SerializeAsString());
+        create_msg.set_version(0);
+        std::string create_response;
+        GBE_BuildDotaZeroHeaderPayload(21u, create_msg.SerializeAsString(), create_response);
+        host_.push_incoming_immediate(21u | GBE_kProtoMask, create_response);
+    };
 
     switch (request_emsg) {
         case 8209: {
-            // CMsgDOTAClaimEventAction -> CMsgDOTAClaimEventActionResponse
             gamecoordinator::dota::CMsgDOTAClaimEventAction req_proto;
             (void)req_proto.ParseFromArray(body, static_cast<int>(body_size));
-            const uint32 claim_event_id = req_proto.event_id();
             const uint32 claim_action_id = req_proto.action_id();
 
             gamecoordinator::dota::CMsgDOTAClaimEventActionResponse resp_proto;
@@ -1003,14 +918,10 @@ bool Steam_Game_Coordinator::GBE_HandleDotaDirectEconRequest(
 
             std::string claim_response;
             GBE_BuildDotaJobReplyOrZeroHeaderPayload(8210u, has_source_job, source_job, resp_proto.SerializeAsString(), claim_response);
-            push_incoming_now(8210u | GBE_kProtoMask, claim_response);
-
-            GBE_GC_DebugLog("GC_DOTA_DIRECT", "claim event action -> success event=%u action=%u source_job=%llu",
-                claim_event_id, claim_action_id, static_cast<unsigned long long>(source_job));
+            host_.push_incoming_immediate(8210u | GBE_kProtoMask, claim_response);
             return true;
         }
         case 2510: {
-            // StorePurchaseInit - client wants to buy an item from the store.
             gamecoordinator::dota::CGCStorePurchaseInit purchase_req;
             uint32_t purchased_def = 0;
             uint32_t purchased_qty = 1;
@@ -1026,12 +937,9 @@ bool Steam_Game_Coordinator::GBE_HandleDotaDirectEconRequest(
                 }
             }
 
-            if (purchased_def == 0) {
-                GBE_GC_DebugLog("GC_DOTA_DIRECT", "StorePurchaseInit failed to parse item_def_id body_size=%zu", body_size);
+            if (purchased_def == 0)
                 return true;
-            }
 
-            // Build StorePurchaseInitResponse (msg 2511): result=1, txn_id=fake
             {
                 gamecoordinator::dota::CGCStorePurchaseInitResponse resp_proto;
                 resp_proto.set_result(1);
@@ -1039,432 +947,219 @@ bool Steam_Game_Coordinator::GBE_HandleDotaDirectEconRequest(
 
                 std::string response_message;
                 GBE_BuildDotaJobReplyOrZeroHeaderPayload(2511u, has_source_job, source_job, resp_proto.SerializeAsString(), response_message);
-                push_incoming_now(2511u | GBE_kProtoMask, response_message);
+                host_.push_incoming_immediate(2511u | GBE_kProtoMask, response_message);
             }
 
-            // Grant the purchased item to inventory
-            {
-                CSteamID player_steam_id = settings->get_local_steam_id();
-                uint32_t account_id = player_steam_id.GetAccountID();
-
-                for (uint32_t qi = 0; qi < purchased_qty; qi++) {
-                    uint32_t seq = static_cast<uint32_t>(items.size()) + 1;
-                    uint64_t new_item_id = (static_cast<uint64_t>(0x50000000u + seq) << 32ull) | static_cast<uint64_t>(account_id);
-
-                    Econ_Item item;
-                    item.id = new_item_id;
-                    item.def = purchased_def;
-                    item.level = 1;
-                    item.quality = static_cast<EItemQuality>(4);
-                    item.inv_pos = seq;
-                    item.quantity = 1;
-                    item.flags = 0;
-                    item.origin = 2; // purchased
-                    item.in_use = false;
-                    item.original_id = new_item_id;
-                    item.style = 0;
-                    items.push_back(item);
-
-                    // Notify client via SOCreate (msg 21 = k_ESOMsg_Create)
-                    CSOEconItem proto_item;
-                    proto_item.set_id(new_item_id);
-                    proto_item.set_account_id(account_id);
-                    proto_item.set_def_index(purchased_def);
-                    proto_item.set_inventory(seq);
-                    proto_item.set_quantity(1);
-                    proto_item.set_level(1);
-                    proto_item.set_quality(4);
-                    proto_item.set_flags(0);
-                    proto_item.set_origin(2);
-                    proto_item.set_in_use(false);
-                    proto_item.set_style(0);
-                    proto_item.set_original_id(new_item_id);
-
-                    CMsgSOSingleObject create_msg;
-                    create_msg.set_type_id(1);
-                    create_msg.set_object_data(proto_item.SerializeAsString());
-                    create_msg.set_version(0);
-
-                    std::string create_body = create_msg.SerializeAsString();
-                    std::string create_response;
-                    GBE_BuildDotaZeroHeaderPayload(21u, create_body, create_response);
-                    push_incoming_now(21u | GBE_kProtoMask, create_response);
-                }
-
-                save_items_to_file();
+            for (uint32_t qi = 0; qi < purchased_qty; qi++) {
+                grant_inventory_item(purchased_def, 2u, 0x50000000u);
             }
-
-            GBE_GC_DebugLog(
-                "GC_DOTA_DIRECT",
-                "StorePurchaseInit success def=%u qty=%u source_job=%llu",
-                purchased_def, purchased_qty,
-                static_cast<unsigned long long>(source_job)
-            );
+            host_.save_items_to_file();
             return true;
         }
         case 1092: {
-            // k_EMsgGCRequestCrateItems -> k_EMsgGCRequestCrateItemsResponse (1093)
             gamecoordinator::dota::CMsgGCRequestCrateItems crate_req;
             (void)crate_req.ParseFromArray(body, static_cast<int>(body_size));
             const uint32 crate_def = crate_req.crate_item_def();
 
             gamecoordinator::dota::CMsgGCRequestCrateItemsResponse crate_resp;
-            crate_resp.set_response(0u); // k_Succeeded
-            auto tll_it = gbe::dota::GetDotaSessionHub().vpk_loot_data().treasure_to_loot_list.find(crate_def);
-            if (tll_it != gbe::dota::GetDotaSessionHub().vpk_loot_data().treasure_to_loot_list.end()) {
-                auto ll_it = gbe::dota::GetDotaSessionHub().vpk_loot_data().loot_lists.find(tll_it->second);
-                if (ll_it != gbe::dota::GetDotaSessionHub().vpk_loot_data().loot_lists.end()) {
+            crate_resp.set_response(0u);
+            const auto &loot_data = GetDotaSessionHub().vpk_loot_data();
+            auto tll_it = loot_data.treasure_to_loot_list.find(crate_def);
+            if (tll_it != loot_data.treasure_to_loot_list.end()) {
+                auto ll_it = loot_data.loot_lists.find(tll_it->second);
+                if (ll_it != loot_data.loot_lists.end()) {
                     for (const auto &entry_name : ll_it->second) {
-                        auto def_it = gbe::dota::GetDotaSessionHub().vpk_loot_data().name_to_def.find(entry_name);
-                        if (def_it != gbe::dota::GetDotaSessionHub().vpk_loot_data().name_to_def.end()) {
+                        auto def_it = loot_data.name_to_def.find(entry_name);
+                        if (def_it != loot_data.name_to_def.end())
                             crate_resp.add_item_defs(def_it->second);
-                        }
                     }
                 }
             }
             std::string response_message;
             GBE_BuildDotaJobReplyOrZeroHeaderPayload(1093u, has_source_job, source_job, crate_resp.SerializeAsString(), response_message);
-            push_incoming_now(1093u | GBE_kProtoMask, response_message);
-            GBE_GC_DebugLog("GC_DOTA_DIRECT", "RequestCrateItems -> success crate_def=%u source_job=%llu",
-                crate_def, static_cast<unsigned long long>(source_job));
+            host_.push_incoming_immediate(1093u | GBE_kProtoMask, response_message);
             return true;
         }
         case 1025: {
-            // k_EMsgGCUseItemRequest -> k_EMsgGCUseItemResponse (1026)
-            // Client wants to "use" an item (open a treasure).
-            // Find the item in inventory, get its def_index, look up loot list,
-            // pick a random item, grant it, then respond.
             uint64 use_item_id = 0;
             {
                 size_t pos = 0;
                 while (pos < body_size) {
                     uint32 fn = 0, wt = 0;
                     size_t fo = 0, vo = 0, vs = 0, fe = 0;
-                    if (!GBE_ReadNextProtoField(body, body_size, pos, fn, wt, fo, vo, vs, fe)) break;
+                    if (!GBE_ReadNextProtoField(body, body_size, pos, fn, wt, fo, vo, vs, fe))
+                        break;
                     if (fn == 1u && wt == 0u) {
-                        uint64 v = 0; size_t tmp = vo;
+                        uint64 v = 0;
+                        size_t tmp = vo;
                         GBE_ReadVarUint64(body, body_size, tmp, v);
                         use_item_id = v;
-                    } else if (fn == 1u && wt == 1u) {
-                        if (vo + 8 <= body_size) memcpy(&use_item_id, body + vo, 8);
+                    } else if (fn == 1u && wt == 1u && vo + 8 <= body_size) {
+                        std::memcpy(&use_item_id, body + vo, 8);
                     }
                 }
             }
-            // Find item def_index from inventory
             uint32 item_def = 0;
             for (const auto &inv_item : items) {
-                if (inv_item.id == use_item_id) { item_def = inv_item.def; break; }
+                if (inv_item.id == use_item_id) {
+                    item_def = inv_item.def;
+                    break;
+                }
             }
-            // Try to open as treasure: look up loot list
             uint32 granted_def = 0;
             std::string resolved_loot_list;
-            auto tll_it = gbe::dota::GetDotaSessionHub().vpk_loot_data().treasure_to_loot_list.find(item_def);
-            if (tll_it != gbe::dota::GetDotaSessionHub().vpk_loot_data().treasure_to_loot_list.end()) {
+            const auto &loot_data = GetDotaSessionHub().vpk_loot_data();
+            auto tll_it = loot_data.treasure_to_loot_list.find(item_def);
+            if (tll_it != loot_data.treasure_to_loot_list.end()) {
                 resolved_loot_list = tll_it->second;
             } else {
-                // Try tool.usage.loot_list path (gem packs, gifts, etc.)
-                auto tool_it = gbe::dota::GetDotaSessionHub().vpk_loot_data().tool_to_loot_list.find(item_def);
-                if (tool_it != gbe::dota::GetDotaSessionHub().vpk_loot_data().tool_to_loot_list.end()) {
+                auto tool_it = loot_data.tool_to_loot_list.find(item_def);
+                if (tool_it != loot_data.tool_to_loot_list.end())
                     resolved_loot_list = tool_it->second;
-                }
             }
             if (!resolved_loot_list.empty()) {
-                auto ll_it = gbe::dota::GetDotaSessionHub().vpk_loot_data().loot_lists.find(resolved_loot_list);
-                if (ll_it != gbe::dota::GetDotaSessionHub().vpk_loot_data().loot_lists.end() && !ll_it->second.empty()) {
-                    // Pick random item from loot list
-                    size_t idx = static_cast<size_t>(rand()) % ll_it->second.size();
-                    const std::string &chosen_name = ll_it->second[idx];
-                    auto def_it = gbe::dota::GetDotaSessionHub().vpk_loot_data().name_to_def.find(chosen_name);
-                    if (def_it != gbe::dota::GetDotaSessionHub().vpk_loot_data().name_to_def.end()) {
+                auto ll_it = loot_data.loot_lists.find(resolved_loot_list);
+                if (ll_it != loot_data.loot_lists.end() && !ll_it->second.empty()) {
+                    size_t idx = static_cast<size_t>(std::rand()) % ll_it->second.size();
+                    auto def_it = loot_data.name_to_def.find(ll_it->second[idx]);
+                    if (def_it != loot_data.name_to_def.end())
                         granted_def = def_it->second;
-                    }
                 }
             }
-            // Grant the item if we found one
             if (granted_def != 0) {
-                CSteamID player_steam_id = settings->get_local_steam_id();
-                uint32_t account_id = player_steam_id.GetAccountID();
-                uint32_t seq = static_cast<uint32_t>(items.size()) + 1;
-                uint64_t new_item_id = (static_cast<uint64_t>(0x60000000u + seq) << 32ull) | static_cast<uint64_t>(account_id);
-
-                Econ_Item new_item;
-                new_item.id = new_item_id;
-                new_item.def = granted_def;
-                new_item.level = 1;
-                new_item.quality = static_cast<EItemQuality>(4);
-                new_item.inv_pos = seq;
-                new_item.quantity = 1;
-                new_item.flags = 0;
-                new_item.origin = 8; // opened from crate
-                new_item.in_use = false;
-                new_item.original_id = new_item_id;
-                new_item.style = 0;
-                items.push_back(new_item);
-
-                CSOEconItem proto_item;
-                proto_item.set_id(new_item_id);
-                proto_item.set_account_id(account_id);
-                proto_item.set_def_index(granted_def);
-                proto_item.set_inventory(seq);
-                proto_item.set_quantity(1);
-                proto_item.set_level(1);
-                proto_item.set_quality(4);
-                proto_item.set_flags(0);
-                proto_item.set_origin(8);
-                proto_item.set_in_use(false);
-                proto_item.set_style(0);
-                proto_item.set_original_id(new_item_id);
-
-                CMsgSOSingleObject create_msg;
-                create_msg.set_type_id(1);
-                create_msg.set_object_data(proto_item.SerializeAsString());
-                create_msg.set_version(0);
-                std::string create_body = create_msg.SerializeAsString();
-                std::string create_response;
-                GBE_BuildDotaZeroHeaderPayload(21u, create_body, create_response);
-                push_incoming_now(21u | GBE_kProtoMask, create_response);
-
-                save_items_to_file();
+                grant_inventory_item(granted_def, 8u, 0x60000000u);
+                host_.save_items_to_file();
             }
-            // Response
             std::string resp_body;
-            GBE_AppendProtoVarIntField(resp_body, 1u, granted_def != 0 ? 4u : 0u); // ItemUsed_ItemsGranted or ItemUsed
+            GBE_AppendProtoVarIntField(resp_body, 1u, granted_def != 0 ? 4u : 0u);
             std::string response_message;
             GBE_BuildDotaJobReplyOrZeroHeaderPayload(1026u, has_source_job, source_job, resp_body, response_message);
-            push_incoming_now(1026u | GBE_kProtoMask, response_message);
-            GBE_GC_DebugLog("GC_DOTA_DIRECT", "UseItemRequest -> item_id=0x%llx def=%u granted_def=%u source_job=%llu",
-                static_cast<unsigned long long>(use_item_id), item_def, granted_def,
-                static_cast<unsigned long long>(source_job));
+            host_.push_incoming_immediate(1026u | GBE_kProtoMask, response_message);
             return true;
         }
         case 2574: {
-            // k_EMsgClientToGCUnlockCrate -> k_EMsgClientToGCUnlockCrateResponse (2575)
-            // Open a treasure chest. Find crate in inventory, pick random from loot list, grant it.
             uint64 crate_item_id = 0;
-            uint64 key_item_id = 0;
             {
                 size_t pos = 0;
                 while (pos < body_size) {
                     uint32 fn = 0, wt = 0;
                     size_t fo = 0, vo = 0, vs = 0, fe = 0;
-                    if (!GBE_ReadNextProtoField(body, body_size, pos, fn, wt, fo, vo, vs, fe)) break;
+                    if (!GBE_ReadNextProtoField(body, body_size, pos, fn, wt, fo, vo, vs, fe))
+                        break;
                     if (fn == 1u && wt == 0u) {
-                        uint64 v = 0; size_t tmp = vo;
+                        uint64 v = 0;
+                        size_t tmp = vo;
                         GBE_ReadVarUint64(body, body_size, tmp, v);
                         crate_item_id = v;
-                    } else if (fn == 2u && wt == 0u) {
-                        uint64 v = 0; size_t tmp = vo;
-                        GBE_ReadVarUint64(body, body_size, tmp, v);
-                        key_item_id = v;
                     }
                 }
             }
-            // Find crate def_index
             uint32 crate_def = 0;
             for (const auto &inv_item : items) {
-                if (inv_item.id == crate_item_id) { crate_def = inv_item.def; break; }
-            }
-            // Pick random item from loot list
-            std::vector<uint32> granted_defs;
-            auto tll_it = gbe::dota::GetDotaSessionHub().vpk_loot_data().treasure_to_loot_list.find(crate_def);
-            if (tll_it != gbe::dota::GetDotaSessionHub().vpk_loot_data().treasure_to_loot_list.end()) {
-                auto ll_it = gbe::dota::GetDotaSessionHub().vpk_loot_data().loot_lists.find(tll_it->second);
-                if (ll_it != gbe::dota::GetDotaSessionHub().vpk_loot_data().loot_lists.end() && !ll_it->second.empty()) {
-                    size_t idx = static_cast<size_t>(rand()) % ll_it->second.size();
-                    const std::string &chosen_name = ll_it->second[idx];
-                    auto def_it = gbe::dota::GetDotaSessionHub().vpk_loot_data().name_to_def.find(chosen_name);
-                    if (def_it != gbe::dota::GetDotaSessionHub().vpk_loot_data().name_to_def.end()) {
-                        granted_defs.push_back(def_it->second);
-                    }
+                if (inv_item.id == crate_item_id) {
+                    crate_def = inv_item.def;
+                    break;
                 }
             }
-            // Grant items
-            CSteamID player_steam_id = settings->get_local_steam_id();
-            uint32_t account_id = player_steam_id.GetAccountID();
-            for (uint32 gdef : granted_defs) {
-                uint32_t seq = static_cast<uint32_t>(items.size()) + 1;
-                uint64_t new_item_id = (static_cast<uint64_t>(0x61000000u + seq) << 32ull) | static_cast<uint64_t>(account_id);
-
-                Econ_Item new_item;
-                new_item.id = new_item_id;
-                new_item.def = gdef;
-                new_item.level = 1;
-                new_item.quality = static_cast<EItemQuality>(4);
-                new_item.inv_pos = seq;
-                new_item.quantity = 1;
-                new_item.flags = 0;
-                new_item.origin = 8;
-                new_item.in_use = false;
-                new_item.original_id = new_item_id;
-                new_item.style = 0;
-                items.push_back(new_item);
-
-                CSOEconItem proto_item;
-                proto_item.set_id(new_item_id);
-                proto_item.set_account_id(account_id);
-                proto_item.set_def_index(gdef);
-                proto_item.set_inventory(seq);
-                proto_item.set_quantity(1);
-                proto_item.set_level(1);
-                proto_item.set_quality(4);
-                proto_item.set_flags(0);
-                proto_item.set_origin(8);
-                proto_item.set_in_use(false);
-                proto_item.set_style(0);
-                proto_item.set_original_id(new_item_id);
-
-                CMsgSOSingleObject create_msg;
-                create_msg.set_type_id(1);
-                create_msg.set_object_data(proto_item.SerializeAsString());
-                create_msg.set_version(0);
-                std::string create_body = create_msg.SerializeAsString();
-                std::string create_response;
-                GBE_BuildDotaZeroHeaderPayload(21u, create_body, create_response);
-                push_incoming_now(21u | GBE_kProtoMask, create_response);
+            std::vector<uint32> granted_defs;
+            const auto &loot_data = GetDotaSessionHub().vpk_loot_data();
+            auto tll_it = loot_data.treasure_to_loot_list.find(crate_def);
+            if (tll_it != loot_data.treasure_to_loot_list.end()) {
+                auto ll_it = loot_data.loot_lists.find(tll_it->second);
+                if (ll_it != loot_data.loot_lists.end() && !ll_it->second.empty()) {
+                    size_t idx = static_cast<size_t>(std::rand()) % ll_it->second.size();
+                    auto def_it = loot_data.name_to_def.find(ll_it->second[idx]);
+                    if (def_it != loot_data.name_to_def.end())
+                        granted_defs.push_back(def_it->second);
+                }
             }
-            if (!granted_defs.empty()) save_items_to_file();
-            // Build response with granted items
-            std::string resp_body;
-            GBE_AppendProtoVarIntField(resp_body, 1u, 0u); // k_EGCMsgResponseOK
             for (uint32 gdef : granted_defs) {
-                // CMsgClientToGCUnlockCrateResponse.Item: field 1=item_id, field 2=def_index
+                grant_inventory_item(gdef, 8u, 0x61000000u);
+            }
+            if (!granted_defs.empty())
+                host_.save_items_to_file();
+
+            std::string resp_body;
+            GBE_AppendProtoVarIntField(resp_body, 1u, 0u);
+            for (uint32 gdef : granted_defs) {
                 std::string item_sub;
                 GBE_AppendProtoVarIntField(item_sub, 2u, gdef);
                 GBE_AppendProtoBytesField(resp_body, 2u, item_sub);
             }
             std::string response_message;
             GBE_BuildDotaJobReplyOrZeroHeaderPayload(2575u, has_source_job, source_job, resp_body, response_message);
-            push_incoming_now(2575u | GBE_kProtoMask, response_message);
-            GBE_GC_DebugLog("GC_DOTA_DIRECT", "UnlockCrate -> OK crate_id=0x%llx crate_def=%u granted=%zu source_job=%llu",
-                static_cast<unsigned long long>(crate_item_id), crate_def,
-                granted_defs.size(), static_cast<unsigned long long>(source_job));
+            host_.push_incoming_immediate(2575u | GBE_kProtoMask, response_message);
             return true;
         }
         case 2576: {
-            // k_EMsgClientToGCUnpackBundle -> k_EMsgClientToGCUnpackBundleResponse (2567)
-            // Unpack a bundle: grant all contained items.
             uint64 bundle_item_id = 0;
             {
                 size_t pos = 0;
                 while (pos < body_size) {
                     uint32 fn = 0, wt = 0;
                     size_t fo = 0, vo = 0, vs = 0, fe = 0;
-                    if (!GBE_ReadNextProtoField(body, body_size, pos, fn, wt, fo, vo, vs, fe)) break;
+                    if (!GBE_ReadNextProtoField(body, body_size, pos, fn, wt, fo, vo, vs, fe))
+                        break;
                     if (fn == 1u && wt == 0u) {
-                        uint64 v = 0; size_t tmp = vo;
+                        uint64 v = 0;
+                        size_t tmp = vo;
                         GBE_ReadVarUint64(body, body_size, tmp, v);
                         bundle_item_id = v;
                     }
                 }
             }
-            // Find bundle def_index
             uint32 bundle_def = 0;
             for (const auto &inv_item : items) {
-                if (inv_item.id == bundle_item_id) { bundle_def = inv_item.def; break; }
-            }
-            // Look up bundle contents and grant all items
-            std::vector<uint32> granted_defs;
-            auto bc_it = gbe::dota::GetDotaSessionHub().vpk_loot_data().bundle_contents.find(bundle_def);
-            if (bc_it != gbe::dota::GetDotaSessionHub().vpk_loot_data().bundle_contents.end()) {
-                for (const auto &item_name : bc_it->second) {
-                    auto def_it = gbe::dota::GetDotaSessionHub().vpk_loot_data().name_to_def.find(item_name);
-                    if (def_it != gbe::dota::GetDotaSessionHub().vpk_loot_data().name_to_def.end()) {
-                        granted_defs.push_back(def_it->second);
-                    }
+                if (inv_item.id == bundle_item_id) {
+                    bundle_def = inv_item.def;
+                    break;
                 }
             }
-            // Grant items
-            CSteamID player_steam_id2 = settings->get_local_steam_id();
-            uint32_t account_id2 = player_steam_id2.GetAccountID();
-            for (uint32 gdef : granted_defs) {
-                uint32_t seq = static_cast<uint32_t>(items.size()) + 1;
-                uint64_t new_item_id = (static_cast<uint64_t>(0x62000000u + seq) << 32ull) | static_cast<uint64_t>(account_id2);
-
-                Econ_Item new_item;
-                new_item.id = new_item_id;
-                new_item.def = gdef;
-                new_item.level = 1;
-                new_item.quality = static_cast<EItemQuality>(4);
-                new_item.inv_pos = seq;
-                new_item.quantity = 1;
-                new_item.flags = 0;
-                new_item.origin = 8;
-                new_item.in_use = false;
-                new_item.original_id = new_item_id;
-                new_item.style = 0;
-                items.push_back(new_item);
-
-                CSOEconItem proto_item;
-                proto_item.set_id(new_item_id);
-                proto_item.set_account_id(account_id2);
-                proto_item.set_def_index(gdef);
-                proto_item.set_inventory(seq);
-                proto_item.set_quantity(1);
-                proto_item.set_level(1);
-                proto_item.set_quality(4);
-                proto_item.set_flags(0);
-                proto_item.set_origin(8);
-                proto_item.set_in_use(false);
-                proto_item.set_style(0);
-                proto_item.set_original_id(new_item_id);
-
-                CMsgSOSingleObject create_msg;
-                create_msg.set_type_id(1);
-                create_msg.set_object_data(proto_item.SerializeAsString());
-                create_msg.set_version(0);
-                std::string create_body = create_msg.SerializeAsString();
-                std::string create_response;
-                GBE_BuildDotaZeroHeaderPayload(21u, create_body, create_response);
-                push_incoming_now(21u | GBE_kProtoMask, create_response);
+            std::vector<uint32> granted_defs;
+            const auto &loot_data = GetDotaSessionHub().vpk_loot_data();
+            auto bc_it = loot_data.bundle_contents.find(bundle_def);
+            if (bc_it != loot_data.bundle_contents.end()) {
+                for (const auto &item_name : bc_it->second) {
+                    auto def_it = loot_data.name_to_def.find(item_name);
+                    if (def_it != loot_data.name_to_def.end())
+                        granted_defs.push_back(def_it->second);
+                }
             }
-            if (!granted_defs.empty()) save_items_to_file();
-            // Response
-            std::string resp_body;
-            GBE_AppendProtoVarIntField(resp_body, 2u, 0u); // k_UnpackBundle_Succeeded
             for (uint32 gdef : granted_defs) {
-                GBE_AppendProtoVarIntField(resp_body, 3u, gdef); // unpacked_item_def_indexes
+                grant_inventory_item(gdef, 8u, 0x62000000u);
+            }
+            if (!granted_defs.empty())
+                host_.save_items_to_file();
+
+            std::string resp_body;
+            GBE_AppendProtoVarIntField(resp_body, 2u, 0u);
+            for (uint32 gdef : granted_defs) {
+                GBE_AppendProtoVarIntField(resp_body, 3u, gdef);
             }
             std::string response_message;
             GBE_BuildDotaJobReplyOrZeroHeaderPayload(2567u, has_source_job, source_job, resp_body, response_message);
-            push_incoming_now(2567u | GBE_kProtoMask, response_message);
-            GBE_GC_DebugLog("GC_DOTA_DIRECT", "UnpackBundle -> Succeeded bundle_id=0x%llx bundle_def=%u granted=%zu source_job=%llu",
-                static_cast<unsigned long long>(bundle_item_id), bundle_def,
-                granted_defs.size(), static_cast<unsigned long long>(source_job));
+            host_.push_incoming_immediate(2567u | GBE_kProtoMask, response_message);
             return true;
         }
         case 8260: {
-            // k_EMsgClientToGCClaimEventActionUsingItem -> k_EMsgClientToGCClaimEventActionUsingItemResponse (8261)
-            // Similar to 8209 but uses an item. Parse event_id, action_id, item_id.
-            uint32 claim_event_id = 0;
             uint32 claim_action_id = 0;
-            uint64 claim_item_id = 0;
             {
                 size_t pos = 0;
                 while (pos < body_size) {
                     uint32 fn = 0, wt = 0;
                     size_t fo = 0, vo = 0, vs = 0, fe = 0;
-                    if (!GBE_ReadNextProtoField(body, body_size, pos, fn, wt, fo, vo, vs, fe)) break;
-                    if (fn == 1u && wt == 0u) {
-                        uint64 v = 0; size_t tmp = vo;
-                        GBE_ReadVarUint64(body, body_size, tmp, v);
-                        claim_event_id = static_cast<uint32>(v);
-                    } else if (fn == 2u && wt == 0u) {
-                        uint64 v = 0; size_t tmp = vo;
+                    if (!GBE_ReadNextProtoField(body, body_size, pos, fn, wt, fo, vo, vs, fe))
+                        break;
+                    if (fn == 2u && wt == 0u) {
+                        uint64 v = 0;
+                        size_t tmp = vo;
                         GBE_ReadVarUint64(body, body_size, tmp, v);
                         claim_action_id = static_cast<uint32>(v);
-                    } else if (fn == 3u && wt == 0u) {
-                        uint64 v = 0; size_t tmp = vo;
-                        GBE_ReadVarUint64(body, body_size, tmp, v);
-                        claim_item_id = v;
                     }
                 }
             }
-            // CMsgClientToGCClaimEventActionUsingItemResponse:
-            // field 1 = action_results (CMsgDOTAClaimEventActionResponse sub-message)
-            //   sub field 1 = result (0=Success)
-            //   sub field 3 = action_id
             std::string action_results;
-            GBE_AppendProtoVarIntField(action_results, 1u, 0u); // result = Success
+            GBE_AppendProtoVarIntField(action_results, 1u, 0u);
             std::string reward_data;
             GBE_AppendProtoVarIntField(reward_data, 1u, 0u);
             GBE_AppendProtoVarIntField(reward_data, 2u, 0u);
@@ -1474,14 +1169,10 @@ bool Steam_Game_Coordinator::GBE_HandleDotaDirectEconRequest(
             GBE_AppendProtoVarIntField(action_results, 3u, claim_action_id);
 
             std::string resp_body;
-            GBE_AppendProtoBytesField(resp_body, 1u, action_results); // action_results sub-message
+            GBE_AppendProtoBytesField(resp_body, 1u, action_results);
             std::string response_message;
             GBE_BuildDotaJobReplyOrZeroHeaderPayload(8261u, has_source_job, source_job, resp_body, response_message);
-            push_incoming_now(8261u | GBE_kProtoMask, response_message);
-            GBE_GC_DebugLog("GC_DOTA_DIRECT", "ClaimEventActionUsingItem -> success event=%u action=%u item=0x%llx source_job=%llu",
-                claim_event_id, claim_action_id,
-                static_cast<unsigned long long>(claim_item_id),
-                static_cast<unsigned long long>(source_job));
+            host_.push_incoming_immediate(8261u | GBE_kProtoMask, response_message);
             return true;
         }
         default:
@@ -1489,3 +1180,6 @@ bool Steam_Game_Coordinator::GBE_HandleDotaDirectEconRequest(
     }
     return false;
 }
+
+} // namespace dota
+} // namespace gbe

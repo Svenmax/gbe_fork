@@ -20,8 +20,9 @@
 
 #include "base.h"
 #include "econ_item.h"
-#include "gc_common/gc_wire_envelope.h"
-#include "dota2/dota_session_state.h"
+#include <functional>
+#include <memory>
+#include <utility>
 
 class Steam_User_Items;
 class Steam_GameServer_Items;
@@ -29,6 +30,12 @@ struct GCMsgHdr_t;
 struct GCMsgHdrEx_t;
 struct ProtoBufMsgHeader_t;
 class CMsgProtoBufHeader;
+
+namespace gbe {
+namespace dota {
+class DotaGcCoordinator;
+} // namespace dota
+} // namespace gbe
 
 class Steam_Game_Coordinator :
 public ISteamGameCoordinator
@@ -66,7 +73,6 @@ public ISteamGameCoordinator
         GC_PROFILE_TF2,
         GC_PROFILE_DOTA2,
         GC_PROFILE_CSGO,
-        //GC_PROFILE_PORTAL2,
     };
 
     int gc_version{};
@@ -76,83 +82,8 @@ public ISteamGameCoordinator
     bool delay_init{};
     bool welcome_received{};
     std::chrono::high_resolution_clock::time_point welcome_time{};
-    bool GBE_dota_login_sync_sent{};
-    bool GBE_dota_host_showcase_equip_pushed{};
-    bool GBE_dota_private_lobby_snapshot_replayed{};
-    uint32 GBE_last_dota_launch_state_pushed_game_state{};
-    bool GBE_pending_reset_after_cache_unsubscribed{};
-    uint64 GBE_pending_reset_after_cache_unsubscribed_lobby_id{};
-    uint64 GBE_suppressed_dota_abandon_lobby_id{};
-    bool GBE_pending_dota_abandon_finalize_after_7014{};
-    uint64 GBE_pending_dota_abandon_finalize_lobby_id{};
-    std::string GBE_last_dota_launch_persona_signature;
-    std::string GBE_last_dota_direct_connect_callback_signature;
-    std::chrono::high_resolution_clock::time_point GBE_last_lobby_poll_time{};
 
-    struct GBE_LocalLobby
-    {
-        bool active{};
-        uint64 lobby_id{};
-        uint64 generic_lobby_id{};
-        bool has_chat_channel{};
-        uint64 chat_channel_id{};
-        std::string chat_channel_name;
-        uint32 chat_channel_type{};
-        std::string room_name;
-        uint32 game_mode{};
-        uint32 server_region{};
-        bool lan{};
-        std::string lan_host_ping_location;
-        bool allow_cheats{};
-        bool fill_with_bots{};
-        bool allow_spectating{};
-        uint32 visibility{};
-        uint32 bot_difficulty_radiant{};
-        uint32 bot_difficulty_dire{};
-        uint64 bot_radiant{};
-        uint64 bot_dire{};
-        uint32 state{};
-        uint32 game_state{};
-        uint64 match_id{};
-        uint64 server_id{};
-        uint64 owner_steam_id{};
-        uint32 owner_account_id{};
-        std::string owner_name;
-        std::string connect;
-        uint32 game_start_time{};
-        uint32 owner_team{};
-        uint32 owner_slot{};
-        uint32 owner_hero_id{};
-        bool owner_connected{};
-        std::vector<GBE_DotaLobbyMemberState> members;
-        uint32 launch_phase{};
-        bool launch_4511_seen{};
-        bool has_broadcast_channel{};
-        uint32 broadcast_channel_id{};
-        std::string broadcast_country_code;
-        std::string broadcast_description;
-        std::string broadcast_language_code;
-        std::string pass_key;
-        uint64 tv_secret_code{};
-        uint32 tv_port{};
-        bool has_cache_version{};
-        uint64 cache_version{};
-        bool has_cache_service_id{};
-        uint32 cache_service_id{};
-        std::vector<uint32> cache_service_list;
-        bool has_cache_sync_version{};
-        uint64 cache_sync_version{};
-        bool abandon_postgame_active{};
-        uint64 abandon_pre_postgame_chat_channel_id{};
-        bool pending_leave_after_7040{};
-        uint64 pending_leave_lobby_id{};
-        bool seen_local_in_generic_lobby{};
-        bool kicked_suppressed_logged{};
-        bool waiting_join_confirmation_logged{};
-        bool owner_adoption_suppressed_logged{};
-    };
-
-    GBE_LocalLobby GBE_local_lobby{};
+    std::unique_ptr<gbe::dota::DotaGcCoordinator> dota_gc_;
 
     std::vector<Econ_Item> items;
     bool items_loaded{};
@@ -173,14 +104,7 @@ public ISteamGameCoordinator
     Steam_GameServer_Items *server_items();
     void parse_gc_config();
     bool is_welcome_message(const GC_Message &message);
-    void GBE_ApplyQueuedLobbyState(const GC_Message &message);
-    bool GBE_ShouldSuppressDotaAbandonedLobby(uint64 lobby_id) const;
-    void GBE_MarkDotaAbandonedLobbySuppressed(uint64 lobby_id, const char *reason);
-    void GBE_ClearDotaAbandonedLobbySuppression(uint64 lobby_id, const char *reason);
-    bool GBE_ShouldDiscardQueuedDotaLaunchMessageForAbandon(uint32 masked_emsg) const;
-    bool GBE_SetDotaLobbyMemberConnected(uint64 steam_id, bool connected);
-    bool GBE_ShouldHoldDotaLanLaunchForRemoteMembers(uint32 next_game_state, uint32 *remote_count_out, uint32 *connected_remote_count_out) const;
-    void GBE_DiscardQueuedDotaLaunchMessagesForAbandon(const char *reason);
+    void apply_queued_lobby_state(const GC_Message &message);
     void push_incoming(uint32 msg_type, const std::string &message, double delay = 0.1, bool apply_lobby_state = false, uint32 lobby_state = 0, uint32 lobby_game_state = 0);
     void push_incoming_now(uint32 msg_type, const std::string &message, bool apply_lobby_state = false, uint32 lobby_state = 0, uint32 lobby_game_state = 0);
 
@@ -189,7 +113,6 @@ public ISteamGameCoordinator
     std::string build_protomsg_header(uint32 msg_type, JobID_t target_job = k_GIDNil, JobID_t source_job = k_GIDNil);
     template <class T>
     std::tuple<ProtoBufMsgHeader_t, CMsgProtoBufHeader, T, bool> parse_protomsg(const void *input, uint32 input_size);
-    bool GBE_PatchDotaLoginCacheSubscribedInventory(std::string &message);
     uint64 item_id_local_to_network(uint64 item_id);
     uint64 item_id_network_to_local(uint64 item_id);
     std::string item_to_gcstruct(const Econ_Item &item, CSteamID steam_id);
@@ -202,85 +125,6 @@ public ISteamGameCoordinator
     void handle_set_item_style(const void *input, uint32 input_size);
     void handle_adjust_equip_state(const void *input, uint32 input_size);
     void handle_set_multiple_item_pos(const void *input, uint32 input_size);
-    void GBE_PushDotaLoginSyncMessages();
-    void GBE_ResetDotaPracticeLobbyLaunchPeripheralState();
-    bool GBE_ShouldTrackDotaPracticeLobbyLateSteamChain() const;
-    void GBE_UpdateDotaPracticeLobbyLaunchRichPresence(const char *status, const char *lobby_state, bool include_party, bool include_lobby = true);
-    void GBE_ClearDotaPracticeLobbyLaunchRichPresence();
-    void GBE_MaybeQueueDotaPracticeLobbyLaunchPersonaState(const char *status, const char *lobby_state, bool include_party, bool include_lobby, const char *reason);
-    void GBE_MaybeQueueDotaPracticeLobbyDirectConnectCallback(const char *reason);
-    void GBE_ReapplyDotaPracticeLobbyLaunchRichPresence(const char *reason);
-    void GBE_FinalizeDotaAbandonAfterOtherLeftChannel(uint64 consumed_lobby_id, const char *reason);
-    void GBE_FinalizeDotaNormalSignoutAfterCacheUnsubscribed(uint64 consumed_lobby_id, const char *reason);
-    bool GBE_QueueDotaPostGameTeardown(const char *reason, bool wrapped, const std::string *outer_session_field_raw, bool suppress_previous_chat_channel, bool push_cache_unsubscribed, bool push_postgame_join);
-    bool GBE_CaptureCurrentDotaLobbyState(const char *reason, GBE_LocalLobby &snapshot, bool restore_shared = true);
-    bool GBE_CaptureCurrentDotaLobbyStateWithPreviousSlots(const char *reason, const std::vector<GBE_DotaLobbyMemberState> &previous_members, uint64 previous_owner_steam_id, GBE_LocalLobby &snapshot);
-    void GBE_MaybeReplayCurrentDotaPrivateLobbySnapshot(const char *reason);
-    bool GBE_BuildAuthoritativeDotaPracticeLobbyCacheSubscribed(const GBE_LocalLobby &lobby, const std::string &player_name, std::string &message, bool preserve_server_id = false);
-    bool GBE_BuildAuthoritativeDotaPracticeLobbyDetailsUpdate(const GBE_LocalLobby &lobby, const std::string &player_name, std::string &message, bool preserve_server_id = false);
-    bool GBE_BuildCurrentDotaPracticeLobbyCacheSubscribedTemplateReplay(const GBE_LocalLobby &lobby, const std::string &player_name, std::string &message);
-    bool GBE_BuildCurrentDotaPracticeLobbyCacheSubscribedTemplateReplay(const std::string &player_name, std::string &message);
-    bool GBE_BuildCurrentDotaPracticeLobbyCacheSubscribedPayload(const GBE_LocalLobby &lobby, const std::string &player_name, std::string &message);
-    bool GBE_BuildCurrentDotaPracticeLobbyCacheSubscribedPayload(const std::string &player_name, std::string &message);
-    bool GBE_BuildCurrentDotaPracticeLobbyDetailsUpdate(const GBE_LocalLobby &lobby, const std::string &player_name, std::string &message);
-    void GBE_PushDotaLaunchStateToClientPeer(const char *reason);
-    bool GBE_TryQueueDotaPrelaunch021(const char *note, uint32 trigger_emsg, uint64 source_job);
-    bool GBE_TryQueueDotaRuntimeLobbyDetailsUpdate(const char *note, uint32 trigger_emsg, uint64 source_job, uint32 next_state, uint32 next_game_state, double delay = 0.0);
-    bool GBE_HasDotaLaunchServerSetupSync() const;
-    void GBE_MarkDotaLaunchPhase(uint32 phase, const char *reason);
-    bool GBE_TryAdvanceDotaLaunchToRun(const char *note, uint32 trigger_emsg, uint64 source_job, const char *reason);
-    void GBE_RecordDotaLobbyCacheSubscriptionState(const std::string &message, const char *reason);
-    void GBE_PublishSharedDotaLobbyState(const char *reason);
-    bool GBE_MaybeNotifyDotaPracticeLobbyMembersChanged(const char *reason);
-    bool GBE_MaybeHandleDotaPracticeLobbyKicked(const char *reason);
-    bool GBE_AdoptDotaGenericLobbyOwnerIfNeeded(const char *reason);
-    void GBE_PublishDotaPracticeLobbyLocalMemberData(const char *reason);
-    void GBE_PublishDotaPracticeLobbyMetadata(const char *reason);
-    bool GBE_FindDotaGenericLobbyByDotaLobbyId(uint64 dota_lobby_id, CSteamID &generic_lobby_id, GBE_LocalLobby *lobby_snapshot, const char *reason);
-    std::vector<GBE_LocalLobby> GBE_GetDotaGenericLobbySnapshots(const char *reason);
-    void GBE_RestoreSharedDotaLobbyState(const char *reason);
-    void ResetGCMemory(const char *reason = nullptr, bool leave_generic_lobby = true, bool clear_queued_messages = true);
-    void GBE_LeaveGenericLobby();
-    void GBE_SyncSettingsLobbyFromGenericLobby(const char *reason);
-    bool GBE_SyncGenericLobbyGameServer(const char *reason);
-    bool GBE_TrySyncDotaLobbyServerIdFromGameServer(const char *reason);
-    uint64 GBE_GetDotaLobbyOwnerSteamId() const;
-    uint32 GBE_GetDotaLobbyOwnerAccountId() const;
-    std::string GBE_GetDotaLobbyOwnerName() const;
-    bool GBE_HandleDotaJoinChatChannelRequest(const std::string &request_body, bool wrapped, const std::string *outer_session_field_raw);
-    bool GBE_HandleDotaAbandonCurrentGameRequest(bool wrapped, const std::string *outer_session_field_raw);
-    bool GBE_HandleDotaGameMatchSignOutRequest(bool wrapped, const std::string *outer_session_field_raw, bool has_request_job, uint64 request_job_id);
-    bool GBE_SendDotaPracticeLobbyDetailsUpdate(bool wrapped, const std::string *outer_session_field_raw, const char *reason);
-    bool GBE_HandleDotaPracticeLobbyCreateRequest(const std::string &request_body, uint64 request_job_id, bool wrapped, const std::string *outer_session_field_raw);
-    bool GBE_HandleDotaLobbyListRequest(bool has_request_job, uint64 request_job_id, bool wrapped, const std::string *outer_session_field_raw);
-    bool GBE_HandleDotaFriendPracticeLobbyListRequest(bool wrapped, const std::string *outer_session_field_raw);
-    bool GBE_HandleDotaPracticeLobbyJoinRequest(const std::string &request_body, uint64 request_job_id, bool has_request_job, bool wrapped, const std::string *outer_session_field_raw, bool send_join_response = true);
-    bool GBE_HandleDotaInviteToLobbyRequest(const std::string &request_body, bool wrapped, const std::string *outer_session_field_raw);
-    bool GBE_HandleDotaLobbyInviteResponseRequest(const std::string &request_body, bool wrapped, const std::string *outer_session_field_raw);
-    bool GBE_HandleDotaPracticeLobbyLeaveRequest(bool wrapped, const std::string *outer_session_field_raw);
-    bool GBE_HandleDotaPracticeLobbyLaunchRequest(bool wrapped, const std::string *outer_session_field_raw, bool has_request_job, uint64 request_job_id);
-    bool GBE_HandleDotaPracticeLobbySetDetailsRequest(const std::string &request_body, bool wrapped, const std::string *outer_session_field_raw);
-    bool GBE_HandleDotaPracticeLobbySetTeamSlotRequest(const std::string &request_body, uint64 request_job_id, bool has_request_job, bool wrapped, const std::string *outer_session_field_raw);
-    bool GBE_HandleDotaPracticeLobbyKickRequest(const std::string &request_body, bool wrapped, const std::string *outer_session_field_raw);
-    bool GBE_HandleDotaChatMessageRequest(const std::string &request_body, bool wrapped, const std::string *outer_session_field_raw);
-    bool GBE_HandleDotaFriendLobbyInviteMessage(Common_Message *msg);
-    bool GBE_HandleDotaNetworkLobbyInviteMessage(Common_Message *msg);
-    bool GBE_HandleDotaNetworkChatMessage(Common_Message *msg);
-    bool GBE_HandleDotaLeaveChatChannelRequest(const std::string &request_body, bool wrapped, const std::string *outer_session_field_raw);
-    bool GBE_HandleDotaPracticeLobbyJoinBroadcastChannelRequest(const std::string &request_body, uint64 request_job_id, bool has_request_job, bool wrapped, const std::string *outer_session_field_raw);
-    bool GBE_HandleDotaLobbyUpdateBroadcastChannelInfoRequest(const std::string &request_body, bool wrapped, const std::string *outer_session_field_raw);
-    bool GBE_HandleDotaPracticeLobbyCloseBroadcastChannelRequest(const std::string &request_body, bool wrapped, const std::string *outer_session_field_raw);
-    bool GBE_HandleDotaDestroyLobbyRequest(uint64 request_job_id, bool has_request_job, bool wrapped, const std::string *outer_session_field_raw);
-    bool GBE_HandleDotaAddSocketRequest(const uint8 *body, size_t body_size, bool has_request_job, uint64 request_job_id);
-    bool GBE_HandleDotaDirectEconRequest(uint32 request_emsg, const uint8 *body, size_t body_size, bool has_source_job, uint64 source_job);
-    bool GBE_SendDotaGcPacket(const gbe::gc::GcDeliveryContext &delivery, uint32 inner_emsg, const std::string &inner_payload);
-    bool GBE_HandleDotaFindTopSourceTVGamesRequest(const gbe::gc::GcDeliveryContext &delivery, bool has_request_job, uint64 request_job_id);
-    bool GBE_HandleDotaSpectateFriendGameRequest(const std::string &request_body, const gbe::gc::GcDeliveryContext &delivery, bool has_request_job, uint64 request_job_id);
-    bool GBE_HandleDotaWatchGameRequest(const std::string &request_body, const gbe::gc::GcDeliveryContext &delivery, bool has_request_job, uint64 request_job_id);
-    bool GBE_DispatchUnifiedDotaGcRoute(const gbe::gc::GcDecodedPacket &packet);
-    bool GBE_HandleDotaDirectPostLoginRequest(uint32 unMsgType, const void *pubData, uint32 cubData);
-    bool GBE_HandleDotaWrappedPostLoginRequest(const void *pubData, uint32 cubData);
-    bool handle_dota_client_message(uint32 unMsgType, const void *pubData, uint32 cubData);
 
     void callback_client_welcome();
     void callback_server_welcome();
@@ -288,7 +132,7 @@ public ISteamGameCoordinator
     void callback_items_removed(CSteamID steam_id);
     void callback_item_updated(CSteamID steam_id, const Econ_Item &item);
     void callback_item_deleted(CSteamID steam_id, uint64 item_id);
-    void callback_respawn_request(CSteamID steam_id);
+    void callback_respawn_request(CSteamID steam_id, double delay = 0.1);
 
     void network_callback_inventory_request(Common_Message *msg);
     void network_callback_inventory_response(Common_Message *msg);
@@ -307,29 +151,41 @@ public:
 
     void initialize_gc();
     void shutdown_gc();
-    void GBE_MaybePrimeDotaServerWelcomeFromCache(const char *reason);
+    void on_gc_interface_requested();
 
-    // Returns true if the server GC has an active lobby matching the given lobby_id.
-    // Used by client GC to detect HOST scenario and avoid running PLAYER PostGame cleanup.
-    bool GBE_HasActiveServerLobby(uint64 lobby_id) const {
-        // Must be active, same lobby, AND this server GC must be the lobby owner.
-        // On a PLAYER machine, the server GC may sync the same lobby_id from generic
-        // lobby metadata, but it is NOT the owner -- only the HOST's server GC is.
-        if (!GBE_local_lobby.active || GBE_local_lobby.lobby_id != lobby_id) return false;
-        uint64 local_sid = settings ? settings->get_local_steam_id().ConvertToUint64() : 0;
-        return local_sid != 0 && GBE_local_lobby.owner_steam_id == local_sid;
-    }
+    bool is_server_gc() const noexcept { return is_server; }
+    bool is_gc_initialized() const noexcept { return gc_initialized; }
+    bool has_welcome_received() const noexcept { return welcome_received; }
 
-    const std::vector<Econ_Item> &get_items() { return items; }
-    const std::map<CSteamID, std::vector<Econ_Item>> &get_all_user_items() { return all_user_items; }
-    const bool has_items_for_user(CSteamID steam_id) { return (all_user_items.count(steam_id) != 0); }
-    const std::vector<Econ_Item> &get_items_for_user(CSteamID steam_id) { return all_user_items.at(steam_id); }
+    gbe::dota::DotaGcCoordinator *dota_coordinator() noexcept { return dota_gc_.get(); }
+    const gbe::dota::DotaGcCoordinator *dota_coordinator() const noexcept { return dota_gc_.get(); }
 
-    // Public accessor for cross-GC item serialization (server GC reads client GC items)
+    void request_wearable_respawn(CSteamID steam_id, double delay = 0.1) { callback_respawn_request(steam_id, delay); }
+    void notify_item_updated(CSteamID steam_id, const Econ_Item &item) { callback_item_updated(steam_id, item); }
+    std::string build_gc_protomsg_header(uint32 msg_type) { return build_protomsg_header(msg_type); }
+
+    const std::vector<Econ_Item> &get_items() const { return items; }
+    std::vector<Econ_Item> &mutable_items() { return items; }
+    const std::map<CSteamID, std::vector<Econ_Item>> &get_all_user_items() const { return all_user_items; }
+    bool has_items_for_user(CSteamID steam_id) const { return (all_user_items.count(steam_id) != 0); }
+    const std::vector<Econ_Item> &get_items_for_user(CSteamID steam_id) const { return all_user_items.at(steam_id); }
+
+    // Public accessor for cross-GC item serialization
     std::string serialize_item_to_gcprotobuf(const Econ_Item &item, CSteamID steam_id) { return item_to_gcprotobuf(item, steam_id); }
 
-    // Public accessor for cross-GC message injection (client GC pushes to server GC)
+    // Public queue management hooks for modular per-game GC coordinators
     void push_incoming_message(uint32 msg_type, const std::string &message) { push_incoming_now(msg_type, message); }
+    void push_incoming_immediate(uint32 msg_type, const std::string &message, bool apply_lobby_state = false, uint32 lobby_state = 0, uint32 lobby_game_state = 0) {
+        push_incoming_now(msg_type, message, apply_lobby_state, lobby_state, lobby_game_state);
+    }
+    void push_incoming_delayed(uint32 msg_type, const std::string &message, double delay = 0.1, bool apply_lobby_state = false, uint32 lobby_state = 0, uint32 lobby_game_state = 0) {
+        push_incoming(msg_type, message, delay, apply_lobby_state, lobby_state, lobby_game_state);
+    }
+    void clear_message_queues();
+    std::pair<size_t, size_t> discard_queued_messages_if(const std::function<bool(uint32 masked_emsg)> &pred);
+    bool has_queued_incoming_emsg(uint32 masked_emsg) const;
+    bool peek_front_incoming_message(uint32 *out_masked_emsg, uint32 *out_size) const;
+    std::pair<size_t, size_t> message_queue_counts() const noexcept { return {pending_messages.size(), incoming_messages.size()}; }
 
     const std::vector<Econ_Item> &load_items_from_file();
     void save_items_to_file();
@@ -350,9 +206,7 @@ public:
     bool IsMessageAvailable( uint32 *pcubMsgSize );
 
     // fills the provided buffer with the first message in the queue and returns k_EGCResultOK or 
-    // returns k_EGCResultNoMessage if there is no message waiting. pcubMsgSize is filled with the message size.
-    // If the provided buffer is not large enough to fit the entire message, k_EGCResultBufferTooSmall is returned
-    // and the message remains at the head of the queue.
+    // returns k_EGCResultNoMessage if there is no message waiting.
     EGCResults RetrieveMessage( uint32 *punMsgType, void *pubDest, uint32 cubDest, uint32 *pcubMsgSize );
 
 };

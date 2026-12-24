@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -42,6 +43,7 @@ struct LoggerState {
     std::atomic<bool> has_scope_rules{false};
     FILE *file{nullptr};
     std::string active_path;
+    std::string run_id;
     std::vector<ScopeRule> allow_rules;
     std::vector<ScopeRule> deny_rules;
     std::chrono::steady_clock::time_point start_time{std::chrono::steady_clock::now()};
@@ -112,6 +114,46 @@ uint64_t CurrentThreadShortId() noexcept {
 #endif
 }
 
+uint64_t CurrentProcessId() noexcept {
+#ifdef __WINDOWS__
+    return static_cast<uint64_t>(GetCurrentProcessId());
+#else
+    return static_cast<uint64_t>(getpid());
+#endif
+}
+
+uint64_t SplitMix64(uint64_t x) noexcept {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+uint32_t GenerateRunNumber(const void *salt_ptr) noexcept {
+    static std::atomic<uint64_t> s_seq{0};
+    const uint64_t t_steady = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const uint64_t t_sys = static_cast<uint64_t>(
+        std::chrono::system_clock::now().time_since_epoch().count());
+    const uint64_t pid = CurrentProcessId();
+    const uint64_t tid = CurrentThreadShortId();
+    const uint64_t addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(salt_ptr));
+    const uint64_t seq = s_seq.fetch_add(1, std::memory_order_relaxed) + 1ULL;
+
+    uint64_t mix = SplitMix64(t_steady ^ SplitMix64(t_sys));
+    mix = SplitMix64(mix ^ (pid << 16) ^ tid);
+    mix = SplitMix64(mix ^ addr ^ (seq * 0xD6E8FEB86659FD93ULL));
+    return static_cast<uint32_t>(10000000ULL + (mix % 90000000ULL));
+}
+
+void EnsureRunIdLocked(LoggerState &st) {
+    if (!st.run_id.empty())
+        return;
+    char buf[16]{};
+    std::snprintf(buf, sizeof(buf), "%08u", GenerateRunNumber(&st));
+    st.run_id = buf;
+}
+
 void ParseFilterRulesLocked(LoggerState &st, const char *filter_env) {
     st.allow_rules.clear();
     st.deny_rules.clear();
@@ -166,8 +208,15 @@ void ParseFilterRulesLocked(LoggerState &st, const char *filter_env) {
     st.has_scope_rules.store(!st.allow_rules.empty() || !st.deny_rules.empty(), std::memory_order_release);
 }
 
+bool CheckScopeAllowedLocked(const LoggerState &st, const char *scope) noexcept;
+
 void OpenLogFileLocked(LoggerState &st) {
     if (st.file) return;
+
+    EnsureRunIdLocked(st);
+    char default_name_buf[64]{};
+    FormatDefaultLogFileName(st.run_id.c_str(), default_name_buf, sizeof(default_name_buf));
+    const std::string default_filename(default_name_buf);
 
     std::vector<std::string> candidates;
     if (const char *custom_path = std::getenv("GBE_LOG_PATH"); custom_path && *custom_path) {
@@ -175,14 +224,14 @@ void OpenLogFileLocked(LoggerState &st) {
     }
 
 #ifdef __WINDOWS__
-    candidates.emplace_back("C:\\Users\\Public\\gbe_gc_debug.log");
-    candidates.emplace_back("gbe_gc_debug.log");
+    candidates.emplace_back("C:\\Users\\Public\\" + default_filename);
+    candidates.emplace_back(default_filename);
 #else
     if (const char *xdg = std::getenv("XDG_RUNTIME_DIR"); xdg && *xdg) {
-        candidates.emplace_back(std::string(xdg) + "/gbe_gc_debug.log");
+        candidates.emplace_back(std::string(xdg) + "/" + default_filename);
     }
-    candidates.emplace_back("/tmp/gbe_gc_debug.log");
-    candidates.emplace_back("gbe_gc_debug.log");
+    candidates.emplace_back("/tmp/" + default_filename);
+    candidates.emplace_back(default_filename);
 #endif
 
     for (const std::string &path : candidates) {
@@ -191,6 +240,19 @@ void OpenLogFileLocked(LoggerState &st) {
             std::setvbuf(f, nullptr, _IOLBF, 4096);
             st.file = f;
             st.active_path = path;
+            if (static_cast<int>(Level::Info) <= st.max_level.load(std::memory_order_relaxed) &&
+                CheckScopeAllowedLocked(st, "DIAG_INIT")) {
+                const double elapsed_sec = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - st.start_time).count();
+                std::fprintf(
+                    f,
+                    "[+%09.3fs][t:%llu][INF][DIAG_INIT] log_opened run_id=%s pid=%llu path=%s\n",
+                    elapsed_sec,
+                    static_cast<unsigned long long>(CurrentThreadShortId()),
+                    st.run_id.c_str(),
+                    static_cast<unsigned long long>(CurrentProcessId()),
+                    st.active_path.c_str());
+            }
             return;
         }
     }
@@ -205,6 +267,7 @@ void EnsureInitialized() noexcept {
     if (st.initialized.load(std::memory_order_relaxed))
         return;
 
+    EnsureRunIdLocked(st);
     const Level env_level = ParseLevelString(std::getenv("GBE_LOG"), Level::Debug);
     st.max_level.store(static_cast<int>(env_level), std::memory_order_relaxed);
     ParseFilterRulesLocked(st, std::getenv("GBE_LOG_FILTER"));
@@ -272,6 +335,42 @@ const char *GetActiveLogPath() noexcept {
     LoggerState &st = GetState();
     std::lock_guard<std::mutex> lock(st.mtx);
     return st.active_path.c_str();
+}
+
+const char *GetLogRunId() noexcept {
+    EnsureInitialized();
+    LoggerState &st = GetState();
+    std::lock_guard<std::mutex> lock(st.mtx);
+    return st.run_id.c_str();
+}
+
+void FormatDefaultLogFileName(const char *run_id, char *out_buf, size_t out_buf_size) noexcept {
+    if (!out_buf || out_buf_size == 0)
+        return;
+    const char *effective_id = (run_id && *run_id) ? run_id : GetLogRunId();
+    if (effective_id && *effective_id) {
+        std::snprintf(out_buf, out_buf_size, "gbe_gc_debug_%s.log", effective_id);
+    } else {
+        std::snprintf(out_buf, out_buf_size, "gbe_gc_debug.log");
+    }
+}
+
+void ResetForTesting() noexcept {
+    LoggerState &st = GetState();
+    std::lock_guard<std::mutex> lock(st.mtx);
+    if (st.file) {
+        std::fflush(st.file);
+        std::fclose(st.file);
+        st.file = nullptr;
+    }
+    st.active_path.clear();
+    st.run_id.clear();
+    st.allow_rules.clear();
+    st.deny_rules.clear();
+    st.has_scope_rules.store(false, std::memory_order_relaxed);
+    st.max_level.store(static_cast<int>(Level::Debug), std::memory_order_relaxed);
+    st.start_time = std::chrono::steady_clock::now();
+    st.initialized.store(false, std::memory_order_release);
 }
 
 void Flush() noexcept {

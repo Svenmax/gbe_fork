@@ -1,10 +1,13 @@
 #ifndef GBE_DOTA_SO_PROTO_BUILDERS_H
 #define GBE_DOTA_SO_PROTO_BUILDERS_H
 
+#include "dll/econ_item.h"
 #include "dota2/dota_gc_types.h"
 #include <steammessages.pb.h>
 #include <tf2/gcsdk_gcmessages.pb.h>
 #include <dota/dota_gcmessages.pb.h>
+
+class Steam_Game_Coordinator;
 
 // Low-level Dota 2 protobuf wire utilities, donor capture rewriters, ID generators,
 // and Shared Object (SO 2004 / 2011 / 2014 / 2015 / 2016 / 24 / 25 / 26) payload builders.
@@ -55,7 +58,11 @@ bool GBE_EncodeVarUint64WithExpectedSize(uint64 value, size_t expected_size, std
 bool GBE_BuildDotaLobbyAdditionalStartupAccountDataPayload(uint32 account_id, std::string &payload);
 bool GBE_AppendDotaLobbyAdditionalStartupAccountMessage(std::string &object_2015, uint32 account_id);
 std::string GBE_BuildDotaLobbyTeamDetailsPayload(bool is_home_team);
-void GBE_BuildDotaStaticLobbyObject2014(const std::string &player_name, const std::vector<GBE_DotaLobbyMemberState> &members, std::string &object_2014);
+void GBE_BuildDotaStaticLobbyObject2014(
+    const std::string &player_name,
+    const std::vector<GBE_DotaLobbyMemberState> &members,
+    std::string &object_2014,
+    uint64 owner_steam_id = 0ull);
 bool GBE_BuildDotaServerLobbyObject2015(size_t member_count, uint32 extra_startup_account_id, std::string &object_2015);
 void GBE_AppendDotaLobbyEventPeriodicResource(
     std::string &account_points,
@@ -445,6 +452,12 @@ bool GBE_PushDotaPlayerEquippedItemsCacheToGC(
     const CSteamID &player_steam_id,
     const std::vector<Econ_Item> &source_items,
     bool unsubscribe_first,
+    const char *reason);
+bool GBE_PushDotaHeroEquippedItemUpdatesToClientGC(
+    Steam_Game_Coordinator *client_gc,
+    const CSteamID &player_steam_id,
+    uint32 hero_id,
+    const std::vector<Econ_Item> &source_items,
     const char *reason);
 bool GBE_BuildDotaRemoveLobbyInvitePayload(uint64 lobby_id, uint64 owner_steam_id, std::string &message);
 bool GBE_BuildDotaLobbyCacheSubscribedUpToDatePayload(uint64 lobby_id, std::string &message);

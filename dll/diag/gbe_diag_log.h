@@ -22,12 +22,15 @@ bool IsEnabled(Level level, const char *scope = nullptr) noexcept;
 
 // Configure at runtime (optional; otherwise initialized lazily from env vars:
 //   GBE_LOG        = off|0|error|warn|info|debug|trace|1  (default: debug)
-//   GBE_LOG_PATH   = explicit log file path
+//   GBE_LOG_PATH   = explicit log file path (default: gbe_gc_debug_<random_id>.log)
 //   GBE_LOG_FILTER = comma-separated allowlist or '-SCOPE' denylist
 // )
 void SetLevel(Level level) noexcept;
 Level GetLevel() noexcept;
 const char *GetActiveLogPath() noexcept;
+const char *GetLogRunId() noexcept;
+void FormatDefaultLogFileName(const char *run_id, char *out_buf, size_t out_buf_size) noexcept;
+void ResetForTesting() noexcept;
 void Flush() noexcept;
 
 // Core logging entry points (thread-safe, persistent file handle, cross-platform paths).

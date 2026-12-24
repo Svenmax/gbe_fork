@@ -1,5 +1,7 @@
 #include "gc_common/gc_wire_envelope.h"
 
+#include <cctype>
+#include <cstdio>
 #include <cstring>
 
 namespace gbe {
@@ -149,6 +151,104 @@ void AppendProtoBytes(std::string &buf, uint32_t field_number, const void *data,
     if (data && size > 0) {
         buf.append(static_cast<const char *>(data), size);
     }
+}
+
+std::string FormatHex(const uint8_t *data, size_t size) {
+    if (!data || size == 0)
+        return {};
+
+    static constexpr char kHexDigits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(size * 2u);
+    for (size_t i = 0; i < size; ++i) {
+        const uint8_t b = data[i];
+        out.push_back(kHexDigits[(b >> 4) & 0x0Fu]);
+        out.push_back(kHexDigits[b & 0x0Fu]);
+    }
+    return out;
+}
+
+bool DecodeHexString(const char *hex, std::string &decoded) {
+    decoded.clear();
+    if (!hex)
+        return false;
+
+    auto hex_nibble = [](unsigned char ch, uint8_t &out) noexcept -> bool {
+        if (ch >= '0' && ch <= '9') {
+            out = static_cast<uint8_t>(ch - '0');
+            return true;
+        }
+        if (ch >= 'a' && ch <= 'f') {
+            out = static_cast<uint8_t>(10 + (ch - 'a'));
+            return true;
+        }
+        if (ch >= 'A' && ch <= 'F') {
+            out = static_cast<uint8_t>(10 + (ch - 'A'));
+            return true;
+        }
+        return false;
+    };
+
+    uint8_t high_nibble = 0;
+    bool have_high = false;
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(hex); *p != '\0'; ++p) {
+        if (std::isspace(*p) != 0)
+            continue;
+        uint8_t nib = 0;
+        if (!hex_nibble(*p, nib)) {
+            decoded.clear();
+            return false;
+        }
+        if (!have_high) {
+            high_nibble = nib;
+            have_high = true;
+        } else {
+            decoded.push_back(static_cast<char>((high_nibble << 4) | nib));
+            have_high = false;
+        }
+    }
+    if (have_high) {
+        decoded.clear();
+        return false;
+    }
+    return true;
+}
+
+bool ExtractWrappedClientFromGcPayload(
+    const std::string &wrapped_message,
+    uint32_t expected_inner_emsg,
+    std::string &out_inner_payload) {
+    out_inner_payload.clear();
+    if (wrapped_message.size() < 8u)
+        return false;
+
+    const auto *bytes = reinterpret_cast<const uint8_t *>(wrapped_message.data());
+    uint32_t outer_raw_emsg = 0;
+    uint32_t outer_hdr_len = 0;
+    std::memcpy(&outer_raw_emsg, bytes, 4);
+    std::memcpy(&outer_hdr_len, bytes + 4, 4);
+    if (MaskEMsg(outer_raw_emsg) != kEMsgClientFromGC)
+        return false;
+
+    const size_t outer_body_offset = 8u + static_cast<size_t>(outer_hdr_len);
+    if (outer_body_offset > wrapped_message.size())
+        return false;
+
+    const uint8_t *outer_body = bytes + outer_body_offset;
+    const size_t outer_body_size = wrapped_message.size() - outer_body_offset;
+
+    const ProtoFieldSpan payload_span = FindProtoField(outer_body, outer_body_size, 3u);
+    if (!payload_span.found || payload_span.wire_type != 2u || payload_span.value_size < 8u)
+        return false;
+
+    const uint8_t *inner_frame = outer_body + payload_span.value_offset;
+    uint32_t inner_raw_emsg = 0;
+    std::memcpy(&inner_raw_emsg, inner_frame, 4);
+    if (expected_inner_emsg != 0u && MaskEMsg(inner_raw_emsg) != MaskEMsg(expected_inner_emsg))
+        return false;
+
+    out_inner_payload.assign(reinterpret_cast<const char *>(inner_frame), payload_span.value_size);
+    return true;
 }
 
 bool DecodeDirectGcPacket(
@@ -304,7 +404,7 @@ bool WrapOutboundGcPayload(
         return true;
     }
 
-    if (inner_payload.size() < sizeof(uint32_t))
+    if (delivery.outer_session_field_raw.empty() || inner_payload.size() < sizeof(uint32_t))
         return false;
 
     uint32_t inner_emsg_flagged = 0;

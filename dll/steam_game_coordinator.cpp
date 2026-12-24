@@ -17,49 +17,130 @@
 
 #include "dll/steam_game_coordinator.h"
 #include "dll/dll.h"
-#include "dll/gbe_dota_reconnect_shared.h"
-#include "dota2/econ_unlock_items.h"
 #include "diag/gbe_diag_log.h"
 #include "diag/gc_packet_recorder.h"
-#include "gc_common/gc_message_router.h"
-#include <atomic>
+#include "gc_common/gc_msg_headers.h"
+#include "gc_common/gc_wire_envelope.h"
+#include "dota2/dota_gc_coordinator.h"
+#include "dota2/econ_item_persistence_policy.h"
+#include "gc_csgo/csgo_gc_coordinator.h"
+
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <cstdarg>
-#include <cstdlib>
 #include <cstdio>
-#include <ctime>
+#include <cstdlib>
 #include <cstring>
-#include <sstream>
-#include <iomanip>
-#include <random>
 #include <string>
 #include <vector>
+
 #include <steammessages.pb.h>
 #include <tf2/base_gcmessages.pb.h>
 #include <tf2/econ_gcmessages.pb.h>
 #include <tf2/gcsdk_gcmessages.pb.h>
 #include <tf2/gcsystemmsgs.pb.h>
 #include <tf2/tf_gcmessages.pb.h>
-#include <dota/dota_gcmessages.pb.h>
-#include <csgo/csgo_gcmessages.pb.h>
 
 using namespace gamecoordinator::tf2;
 
-#include "dota2/dota_gc_types.h"
-#include "dota2/dota_capture_templates.h"
-#include "dota2/dota_so_proto_builders.h"
+namespace {
 
-#include "dota2/dota_session_hub.h"
-#include "gc_csgo/csgo_gc_coordinator.h"
+constexpr uint32 kAppIdDota2 = 570u;
+constexpr uint32 kAppIdCsgo  = 730u;
+
+void GcDebugLog(const char *scope, const char *fmt, ...)
+{
+    const char *log_scope = scope ? scope : "GC";
+    if (!::gbe::diag::IsEnabled(::gbe::diag::Level::Debug, log_scope))
+        return;
+
+    va_list args;
+    va_start(args, fmt);
+    ::gbe::diag::LogV(::gbe::diag::Level::Debug, nullptr, nullptr, log_scope, fmt, args);
+    va_end(args);
+}
+
+void PostGcMessageAvailableCallback(SteamCallBacks *primary_callbacks, bool is_server_gc, uint32 message_size)
+{
+    GCMessageAvailable_t data{};
+    data.m_nMessageSize = message_size;
+    if (primary_callbacks) {
+        primary_callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), 0.0);
+    }
+
+    // Source / Source 2 `gcsdk::CGCClient` constructs `m_CallbackGCMessageAvailable` via `STEAM_CALLBACK`
+    // (`bGameserver = false`) before `CGCClient::BInit` sets `k_ECallbackFlagsGameServer`, so Listen Server
+    // `server.dll`'s `OnGCMessageAvailable` listener resides in `callbacks_client` rather than `callbacks_server`.
+    // Mirroring server GC notifications to `callbacks_client` (deduplicated per frame) wakes `server.dll`
+    // immediately instead of stalling 10-15s in `DOTA_GAMERULES_STATE_INIT` (`bIsPreloading=1`).
+    if (is_server_gc) {
+        Steam_Client *sc = get_steam_client();
+        if (sc && sc->callbacks_client && sc->callbacks_client != primary_callbacks && sc->IsUserLogIn()) {
+            sc->callbacks_client->addCBResult(data.k_iCallback, &data, sizeof(data), 0.0, true);
+        }
+    }
+}
+
+bool ShouldTraceGcProtoBoundary(uint32 masked_emsg) noexcept
+{
+    switch (masked_emsg) {
+        case 24u:
+        case 4005u:
+        case 4511u:
+        case 7034u:
+        case 7450u:
+        case 7451u:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void LogGcProtoBoundary(const char *scope, const char *direction, const void *self, bool is_server, uint32 masked_emsg, const void *data, uint32 size)
+{
+    if (!scope || !direction || !data || size < sizeof(ProtoBufMsgHeader_t) || !ShouldTraceGcProtoBoundary(masked_emsg))
+        return;
+
+    if (!::gbe::diag::IsEnabled(::gbe::diag::Level::Debug, scope))
+        return;
+
+    const auto *bytes = static_cast<const uint8 *>(data);
+    ProtoBufMsgHeader_t hdr{};
+    std::memcpy(&hdr, bytes, sizeof(hdr));
+    const size_t body_offset = sizeof(hdr) + hdr.m_cubProtoBufExtHdr;
+    CMsgProtoBufHeader protohdr;
+    if (body_offset > size || !protohdr.ParseFromArray(bytes + sizeof(hdr), static_cast<int>(hdr.m_cubProtoBufExtHdr))) {
+        GcDebugLog(scope, "%s this=%p is_server=%u emsg=%u size=%u parse=0", direction, self, is_server ? 1u : 0u, masked_emsg, size);
+        return;
+    }
+
+    GcDebugLog(
+        scope,
+        "%s this=%p is_server=%u emsg=%u size=%u ext=%u body=%zu has_job_src=%u job_src=%llu has_job_tgt=%u job_tgt=%llu client_steam_id=%llu session=%d app_id=%u",
+        direction,
+        self,
+        is_server ? 1u : 0u,
+        masked_emsg,
+        size,
+        hdr.m_cubProtoBufExtHdr,
+        static_cast<size_t>(size - body_offset),
+        protohdr.has_job_id_source() ? 1u : 0u,
+        static_cast<unsigned long long>(protohdr.has_job_id_source() ? protohdr.job_id_source() : 0ull),
+        protohdr.has_job_id_target() ? 1u : 0u,
+        static_cast<unsigned long long>(protohdr.has_job_id_target() ? protohdr.job_id_target() : 0ull),
+        static_cast<unsigned long long>(protohdr.has_client_steam_id() ? protohdr.client_steam_id() : 0ull),
+        protohdr.has_client_session_id() ? protohdr.client_session_id() : 0,
+        protohdr.has_source_app_id() ? protohdr.source_app_id() : 0u);
+}
+
+} // namespace
 
 bool Steam_Game_Coordinator::gc_enabled()
 {
     if (gc_profile == GC_PROFILE_DOTA2)
-        return settings && settings->get_local_game_id().AppID() == GBE_kDotaAppId;
+        return settings && settings->get_local_game_id().AppID() == kAppIdDota2;
     if (gc_profile == GC_PROFILE_CSGO)
-        return settings && settings->get_local_game_id().AppID() == GBE_kCsgoAppId;
+        return settings && settings->get_local_game_id().AppID() == kAppIdCsgo;
 
     return (gc_version >= GC_MIN_VERSION && gc_profile != GC_PROFILE_INVALID);
 }
@@ -83,12 +164,12 @@ void Steam_Game_Coordinator::parse_gc_config()
     nlohmann::json gc_json;
     if (!local_storage->load_json(file_path, gc_json)) {
         const uint32 app_id = settings->get_local_game_id().AppID();
-        if (app_id == GBE_kDotaAppId) {
+        if (app_id == kAppIdDota2) {
             gc_profile = GC_PROFILE_DOTA2;
-            GBE_GC_DebugLog("GC_CONFIG", "auto-enabled Dota2 GC profile for app %u", app_id);
-        } else if (app_id == GBE_kCsgoAppId) {
+            GcDebugLog("GC_CONFIG", "auto-enabled Dota2 GC profile for app %u", app_id);
+        } else if (app_id == kAppIdCsgo) {
             gc_profile = GC_PROFILE_CSGO;
-            GBE_GC_DebugLog("GC_CONFIG", "auto-enabled CSGO GC profile for app %u", app_id);
+            GcDebugLog("GC_CONFIG", "auto-enabled CSGO GC profile for app %u", app_id);
         }
         return;
     }
@@ -104,9 +185,6 @@ void Steam_Game_Coordinator::parse_gc_config()
         } else if (gc_profile_name == "csgo" || gc_profile_name == "cs2") {
             gc_profile = GC_PROFILE_CSGO;
         } else if (gc_profile_name == "portal2") {
-            // Portal 2 is pretty much entirely compatible with TF2 protobuf structs so we can just
-            // make it an alias for TF2 profile.
-            //gc_profile = GC_PROFILE_PORTAL2;
             gc_profile = GC_PROFILE_TF2;
             is_portal2 = true;
         } else {
@@ -123,12 +201,12 @@ void Steam_Game_Coordinator::parse_gc_config()
 
     if (gc_profile == GC_PROFILE_INVALID) {
         const uint32 app_id = settings->get_local_game_id().AppID();
-        if (app_id == GBE_kDotaAppId) {
+        if (app_id == kAppIdDota2) {
             gc_profile = GC_PROFILE_DOTA2;
-            GBE_GC_DebugLog("GC_CONFIG", "fell back to Dota2 GC profile for app %u", app_id);
-        } else if (app_id == GBE_kCsgoAppId) {
+            GcDebugLog("GC_CONFIG", "fell back to Dota2 GC profile for app %u", app_id);
+        } else if (app_id == kAppIdCsgo) {
             gc_profile = GC_PROFILE_CSGO;
-            GBE_GC_DebugLog("GC_CONFIG", "fell back to CSGO GC profile for app %u", app_id);
+            GcDebugLog("GC_CONFIG", "fell back to CSGO GC profile for app %u", app_id);
         }
     }
 }
@@ -136,8 +214,17 @@ void Steam_Game_Coordinator::parse_gc_config()
 bool Steam_Game_Coordinator::is_welcome_message(const GC_Message &message)
 {
     uint32 msg_type = message.msg_type & (~protobuf_mask);
-    return (msg_type == 4004 ||
-        msg_type == 4005);
+    return (msg_type == 4004 || msg_type == 4005);
+}
+
+void Steam_Game_Coordinator::apply_queued_lobby_state(const GC_Message &message)
+{
+    if (!message.apply_lobby_state)
+        return;
+
+    if (dota_gc_) {
+        dota_gc_->OnQueuedLobbyStateApplied(message.msg_type, message.lobby_state, message.lobby_game_state);
+    }
 }
 
 void Steam_Game_Coordinator::push_incoming(uint32 msg_type, const std::string &message, double delay, bool apply_lobby_state, uint32 lobby_state, uint32 lobby_game_state)
@@ -155,10 +242,10 @@ void Steam_Game_Coordinator::push_incoming(uint32 msg_type, const std::string &m
     new_item.lobby_game_state = lobby_game_state;
     pending_messages.push_back(new_item);
 
-    GBE_GC_DebugLog(
+    GcDebugLog(
         "GC_CALLBACK",
         "queued delayed msg=%u this=%p delay=%.3f pending_size=%zu incoming_size=%zu apply_state=%u lobby_state=%u game_state=%u",
-        GBE_GC_MaskedEMsg(msg_type),
+        gbe::gc::MaskEMsg(msg_type),
         static_cast<void *>(this),
         delay,
         pending_messages.size(),
@@ -180,17 +267,15 @@ void Steam_Game_Coordinator::push_incoming_now(uint32 msg_type, const std::strin
     new_item.apply_lobby_state = apply_lobby_state;
     new_item.lobby_state = lobby_state;
     new_item.lobby_game_state = lobby_game_state;
-    GBE_ApplyQueuedLobbyState(new_item);
+    apply_queued_lobby_state(new_item);
     incoming_messages.push(new_item);
 
-    GCMessageAvailable_t data{};
-    data.m_nMessageSize = static_cast<uint32>(message.size());
-    callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), 0.0);
+    PostGcMessageAvailableCallback(callbacks, is_server, static_cast<uint32>(message.size()));
 
-    GBE_GC_DebugLog(
+    GcDebugLog(
         "GC_CALLBACK",
         "queued msg=%u this=%p size=%u queue_size=%zu pending_size=%zu apply_state=%u lobby_state=%u game_state=%u and posted GCMessageAvailable_t",
-        GBE_GC_MaskedEMsg(msg_type),
+        gbe::gc::MaskEMsg(msg_type),
         static_cast<void *>(this),
         static_cast<uint32>(message.size()),
         incoming_messages.size(),
@@ -199,6 +284,64 @@ void Steam_Game_Coordinator::push_incoming_now(uint32 msg_type, const std::strin
         lobby_state,
         lobby_game_state
     );
+}
+
+void Steam_Game_Coordinator::clear_message_queues()
+{
+    pending_messages.clear();
+    std::queue<GC_Message> empty_messages;
+    incoming_messages.swap(empty_messages);
+    pending_message_sequence = 0;
+}
+
+std::pair<size_t, size_t> Steam_Game_Coordinator::discard_queued_messages_if(const std::function<bool(uint32 masked_emsg)> &pred)
+{
+    size_t removed_pending = 0;
+    for (auto it = pending_messages.begin(); it != pending_messages.end();) {
+        if (pred(gbe::gc::MaskEMsg(it->msg_type))) {
+            it = pending_messages.erase(it);
+            ++removed_pending;
+        } else {
+            ++it;
+        }
+    }
+
+    size_t removed_incoming = 0;
+    std::queue<GC_Message> filtered_incoming;
+    while (!incoming_messages.empty()) {
+        GC_Message queued = std::move(incoming_messages.front());
+        incoming_messages.pop();
+        if (pred(gbe::gc::MaskEMsg(queued.msg_type))) {
+            ++removed_incoming;
+            continue;
+        }
+        filtered_incoming.push(std::move(queued));
+    }
+    incoming_messages.swap(filtered_incoming);
+
+    return {removed_pending, removed_incoming};
+}
+
+bool Steam_Game_Coordinator::has_queued_incoming_emsg(uint32 masked_emsg) const
+{
+    std::queue<GC_Message> copy = incoming_messages;
+    while (!copy.empty()) {
+        if (gbe::gc::MaskEMsg(copy.front().msg_type) == masked_emsg)
+            return true;
+        copy.pop();
+    }
+    return false;
+}
+
+bool Steam_Game_Coordinator::peek_front_incoming_message(uint32 *out_masked_emsg, uint32 *out_size) const
+{
+    if (incoming_messages.empty())
+        return false;
+    if (out_masked_emsg)
+        *out_masked_emsg = gbe::gc::MaskEMsg(incoming_messages.front().msg_type);
+    if (out_size)
+        *out_size = static_cast<uint32>(incoming_messages.front().msg_body.size());
+    return true;
 }
 
 std::string Steam_Game_Coordinator::build_msg_header(JobID_t target_job, JobID_t source_job)
@@ -274,15 +417,12 @@ uint64 Steam_Game_Coordinator::item_id_local_to_network(uint64 item_id)
     if (item_id == 0)
         return 0;
 
-    // Add SteamID to item ID to avoid ID collisions in multiplayer games.
     uint32 account_id = settings->get_local_steam_id().GetAccountID();
 
     if (settings->use_32bit_inventory_item_ids) {
-        // 32-bit mode
         item_id <<= 20ull;
         item_id |= static_cast<uint64>(account_id) & 0x000FFFFFull;
     } else {
-        // 64-bit mode
         item_id <<= 32ull;
         item_id |= static_cast<uint64>(account_id);
     }
@@ -293,10 +433,8 @@ uint64 Steam_Game_Coordinator::item_id_local_to_network(uint64 item_id)
 uint64 Steam_Game_Coordinator::item_id_network_to_local(uint64 item_id)
 {
     if (settings->use_32bit_inventory_item_ids) {
-        // 32-bit mode
         item_id >>= 20ull;
     } else {
-        // 64-bit mode
         item_id >>= 32ull;
     }
 
@@ -316,7 +454,6 @@ std::string Steam_Game_Coordinator::item_to_gcstruct(const Econ_Item &item, CSte
     ser_var<uint32>(message, item.quantity);
 
     if (gc_version >= 20100428) {
-        // Strings are passed as UTF-8 which is good for us since we can just copy std::string as is.
         ser_varstring(message, item.custom_name);
 
         if (gc_version >= 20100930) {
@@ -367,15 +504,8 @@ std::string Steam_Game_Coordinator::item_to_gcprotobuf(const Econ_Item &item, CS
     proto_item.set_style(item.style);
     proto_item.set_original_id(item.original_id);
 
-    // Only declare equipped_state presence when the item actually has equip
-    // data.  Setting contains_equipped_state=true on items with an empty
-    // equipped_state list causes the engine to "lock in" the item as
-    // unequipped in the SO cache established by the login CacheSubscribed.
-    // Subsequent emsg=26 (UpdateMultiple) cannot override this because the
-    // shared SO cache is already marked [in cache].  By omitting the flag
-    // for items without equip_states, the engine treats their equip status
-    // as unknown, allowing later updates to take effect.
-    if (!item.equip_states.empty()) {
+    // Official Dota 2 CSOEconItem wire never emits TF2 contains_equipped_state / _v2 (fields 17/19).
+    if (gc_profile != GC_PROFILE_DOTA2 && !item.equip_states.empty()) {
         proto_item.set_contains_equipped_state(true);
         proto_item.set_contains_equipped_state_v2(true);
     }
@@ -386,12 +516,12 @@ std::string Steam_Game_Coordinator::item_to_gcprotobuf(const Econ_Item &item, CS
         proto_equip->set_new_slot(slot_id);
     }
 
-    // Serialize all item attributes (including attr=400 for style unlock)
     for (const Econ_Item_Attribute &attr : item.attributes) {
         auto proto_attr = proto_item.add_attribute();
         proto_attr->set_def_index(attr.def);
-        if (gc_version < 20130319 || is_portal2) {
-            // Derp.
+        if (!is_portal2 && !attr.value_bytes.empty()) {
+            proto_attr->set_value_bytes(attr.value_bytes);
+        } else if (gc_version < 20130319 || is_portal2) {
             uint32 value;
             memcpy(&value, &attr.value, sizeof(uint32));
             proto_attr->set_value(value);
@@ -486,7 +616,6 @@ void Steam_Game_Coordinator::handle_set_item_style(const void *input, uint32 inp
         item.style = style;
         save_items_to_file();
 
-        // Let the others know, too.
         auto inventory_msg = new GameServer_Items_Messages::ItemUpdate();
         inventory_msg->set_id(item_id);
         inventory_msg->set_style(style);
@@ -522,10 +651,8 @@ void Steam_Game_Coordinator::handle_adjust_equip_state(const void *input, uint32
 
     for (Econ_Item &item : items) {
         if (item_id != UINT64_MAX && item.id == item_id) {
-            // Equip the item into this slot.
             item.equip_states.insert_or_assign(new_class_id, new_slot_id);
         } else {
-            // Unequip whatever else we had in this slot.
             auto it = item.equip_states.find(new_class_id);
             if (it == item.equip_states.end() || it->second != new_slot_id)
                 continue;
@@ -533,7 +660,6 @@ void Steam_Game_Coordinator::handle_adjust_equip_state(const void *input, uint32
             item.equip_states.erase(it);
         }
 
-        // Let the others know, too.
         auto inventory_msg = new GameServer_Items_Messages::ItemUpdate();
         inventory_msg->set_id(item.id);
         inventory_msg->set_has_equip_states(true);
@@ -616,79 +742,8 @@ void Steam_Game_Coordinator::callback_items_received(CSteamID steam_id, const st
     if (!gc_initialized)
         return;
 
-    if (is_server && gc_profile == GC_PROFILE_DOTA2) {
-        GBE_RestoreSharedDotaLobbyState("callback_items_received");
-
-        if (GBE_local_lobby.active &&
-            GBE_local_lobby.lobby_id != 0 &&
-            steam_id.BIndividualAccount() &&
-            steam_id.ConvertToUint64() == GBE_GetDotaLobbyOwnerSteamId()) {
-            // Skip the full generic CacheSubscribed (too large, e.g. 27k items / 706KB)
-            // but still push equipped-only items so the server engine creates wearables.
-            // Push to server GC for remote players
-            if (GBE_PushDotaPlayerEquippedItemsCacheToGC(this, steam_id, items, false, "callback_items_received_owner_skip_server")) {
-                size_t equipped_count = 0;
-                for (const Econ_Item &item : items) {
-                    if (!item.equip_states.empty())
-                        ++equipped_count;
-                }
-                GBE_GC_DebugLog(
-                    "GC_DOTA_SYNC",
-                    "pushed owner equipped-only CacheSubscribed for server (skipped full generic): steam_id=%llu lobby_id=%llu state=%u game_state=%u equipped=%zu total=%zu",
-                    static_cast<unsigned long long>(steam_id.ConvertToUint64()),
-                    static_cast<unsigned long long>(GBE_local_lobby.lobby_id),
-                    GBE_local_lobby.state,
-                    GBE_local_lobby.game_state,
-                    equipped_count,
-                    items.size()
-                );
-            } else {
-                GBE_GC_DebugLog(
-                    "GC_DOTA_SYNC",
-                    "skipping generic CacheSubscribed for active dota owner (no equipped items): steam_id=%llu lobby_id=%llu state=%u game_state=%u items=%zu",
-                    static_cast<unsigned long long>(steam_id.ConvertToUint64()),
-                    static_cast<unsigned long long>(GBE_local_lobby.lobby_id),
-                    GBE_local_lobby.state,
-                    GBE_local_lobby.game_state,
-                    items.size()
-                );
-            }
-            return;
-        }
-
-        // [FIX] In a listen server, never push the host's full generic
-        // CacheSubscribed (706KB / 27k items) to the server engine.  The
-        // shared SO cache already has these items from the login
-        // CacheSubscribed.  Pushing them again with no equipped_state
-        // pollutes the server engine's item cache and prevents the later
-        // equip-forward CacheSubscribed (with equipped items) from creating
-        // wearable entities.  Just skip entirely -- the equip-forward path
-        // will push the correct equipped-only CacheSubscribed when needed.
-        //
-        // Detection: check if steam_id matches client GC's local ID, OR if
-        // the item count matches the client GC's full inventory (covers the
-        // case where source_id is the game-server steam ID instead of the
-        // player's personal ID).
-        Steam_Client *steam_client = get_steam_client();
-        Steam_Game_Coordinator *client_gc = steam_client ? steam_client->steam_game_coordinator : nullptr;
-        if (client_gc) {
-            const bool is_host_by_id = (steam_id.ConvertToUint64() == client_gc->settings->get_local_steam_id().ConvertToUint64());
-            const bool is_host_by_inventory = (!items.empty() && items.size() == client_gc->get_items().size());
-            if (is_host_by_id || is_host_by_inventory) {
-                GBE_GC_DebugLog(
-                    "GC_DOTA_SYNC",
-                    "skipping generic CacheSubscribed for host (fallback): steam_id=%llu lobby_active=%d lobby_id=%llu items=%zu match_by_id=%d match_by_inv=%d",
-                    static_cast<unsigned long long>(steam_id.ConvertToUint64()),
-                    GBE_local_lobby.active ? 1 : 0,
-                    static_cast<unsigned long long>(GBE_local_lobby.lobby_id),
-                    items.size(),
-                    is_host_by_id ? 1 : 0,
-                    is_host_by_inventory ? 1 : 0
-                );
-                return;
-            }
-        }
-    }
+    if (dota_gc_ && dota_gc_->OnItemsReceived(steam_id, items))
+        return;
 
     if (gc_version < 20110414) {
         uint32 msg_type = ESOMsg::k_ESOMsg_CacheSubscribed;
@@ -700,7 +755,6 @@ void Steam_Game_Coordinator::callback_items_received(CSteamID steam_id, const st
         ser_var<uint64>(message, owner_id);
         ser_var<uint16>(message, num_types);
 
-        // econ items (1)
         uint32 object_type = 1;
         uint16 num_objects = static_cast<uint16>(items.size());
 
@@ -735,24 +789,8 @@ void Steam_Game_Coordinator::callback_items_removed(CSteamID steam_id)
     if (!gc_initialized)
         return;
 
-    if (gc_profile == GC_PROFILE_DOTA2 &&
-        GBE_local_lobby.active &&
-        GBE_local_lobby.lobby_id != 0 &&
-        GBE_local_lobby.state < 3u &&
-        steam_id.BIndividualAccount() &&
-        steam_id.ConvertToUint64() == GBE_GetDotaLobbyOwnerSteamId()) {
-        GBE_GC_DebugLog(
-            "GC_DOTA_SYNC",
-            "skipping generic CacheUnsubscribed for active dota owner steam_id=%llu lobby_id=%llu state=%u game_state=%u launch_phase=%s is_server=%u",
-            static_cast<unsigned long long>(steam_id.ConvertToUint64()),
-            static_cast<unsigned long long>(GBE_local_lobby.lobby_id),
-            GBE_local_lobby.state,
-            GBE_local_lobby.game_state,
-            GBE_DescribeDotaLaunchPhase(GBE_local_lobby.launch_phase),
-            is_server ? 1u : 0u
-        );
+    if (dota_gc_ && dota_gc_->ShouldSuppressItemsRemoved(steam_id))
         return;
-    }
 
     if (gc_version < 20110414) {
         uint32 msg_type = ESOMsg::k_ESOMsg_CacheUnsubscribed;
@@ -847,7 +885,7 @@ void Steam_Game_Coordinator::callback_item_deleted(CSteamID steam_id, uint64 ite
     }
 }
 
-void Steam_Game_Coordinator::callback_respawn_request(CSteamID steam_id)
+void Steam_Game_Coordinator::callback_respawn_request(CSteamID steam_id, double delay)
 {
     if (!gc_initialized)
         return;
@@ -856,22 +894,18 @@ void Steam_Game_Coordinator::callback_respawn_request(CSteamID steam_id)
     std::string message = build_msg_header();
     ser_var<uint64>(message, steam_id.ConvertToUint64());
 
-    push_incoming(msg_type, message);
+    push_incoming(msg_type, message, delay);
 }
 
 void Steam_Game_Coordinator::steam_network_callback(void *object, Common_Message *msg)
 {
-    //PRINT_DEBUG_ENTRY();
-
-    auto inst = (Steam_Game_Coordinator *)object;
+    auto inst = static_cast<Steam_Game_Coordinator *>(object);
     inst->network_callback(msg);
 }
 
 void Steam_Game_Coordinator::steam_run_every_runcb(void *object)
 {
-    // PRINT_DEBUG_ENTRY();
-
-    Steam_Game_Coordinator *steam_gamecoordinator = (Steam_Game_Coordinator *)object;
+    auto *steam_gamecoordinator = static_cast<Steam_Game_Coordinator *>(object);
     steam_gamecoordinator->RunCallbacks();
 }
 
@@ -893,7 +927,8 @@ Steam_Game_Coordinator::Steam_Game_Coordinator(class Settings *settings, class N
     parse_gc_config();
 
     if (gc_profile == GC_PROFILE_DOTA2) {
-        GBE_GC_DebugLog(
+        dota_gc_ = std::make_unique<gbe::dota::DotaGcCoordinator>(*this, settings, network, callbacks, is_server);
+        GcDebugLog(
             "GC_INIT",
             "eagerly initializing Dota2 GC from constructor this=%p is_server=%u",
             static_cast<void *>(this),
@@ -901,20 +936,6 @@ Steam_Game_Coordinator::Steam_Game_Coordinator(class Settings *settings, class N
         );
         initialize_gc();
     }
-
-    GBE_GC_DebugLog(
-        "GC_DOTA_SYNC",
-        "coordinator init this=%p is_server=%u shared_lobby=%p shared_valid=%u active=%u lobby_id=%llu match_id=%llu state=%u game_state=%u",
-        static_cast<void *>(this),
-        this->is_server ? 1u : 0u,
-        static_cast<const void *>(&gbe::dota::GetDotaSessionHub().shared_lobby()),
-        gbe::dota::GetDotaSessionHub().shared_lobby().valid ? 1u : 0u,
-        gbe::dota::GetDotaSessionHub().shared_lobby().active ? 1u : 0u,
-        static_cast<unsigned long long>(gbe::dota::GetDotaSessionHub().shared_lobby().lobby_id),
-        static_cast<unsigned long long>(gbe::dota::GetDotaSessionHub().shared_lobby().match_id),
-        gbe::dota::GetDotaSessionHub().shared_lobby().state,
-        gbe::dota::GetDotaSessionHub().shared_lobby().game_state
-    );
 }
 
 Steam_Game_Coordinator::~Steam_Game_Coordinator()
@@ -934,14 +955,16 @@ void Steam_Game_Coordinator::initialize_gc()
     gc_initialized = true;
 
     if (gc_profile == GC_PROFILE_DOTA2) {
-        GBE_RestoreSharedDotaLobbyState("initialize_gc");
-        GBE_MaybeReplayCurrentDotaPrivateLobbySnapshot("initialize_gc");
-        GBE_GC_DebugLog("GC_INIT", "initialized Dota2 GC profile for app %u", settings->get_local_game_id().AppID());
+        if (!dota_gc_) {
+            dota_gc_ = std::make_unique<gbe::dota::DotaGcCoordinator>(*this, settings, network, callbacks, is_server);
+        }
+        dota_gc_->OnInitialize();
+        GcDebugLog("GC_INIT", "initialized Dota2 GC profile for app %u", settings->get_local_game_id().AppID());
         return;
     }
 
     if (gc_profile == GC_PROFILE_CSGO) {
-        GBE_GC_DebugLog("GC_INIT", "initialized CSGO GC profile for app %u", settings->get_local_game_id().AppID());
+        GcDebugLog("GC_INIT", "initialized CSGO GC profile for app %u", settings->get_local_game_id().AppID());
         return;
     }
 
@@ -950,15 +973,10 @@ void Steam_Game_Coordinator::initialize_gc()
     } else {
         callback_client_welcome();
 
-        // Load user's items.
         const auto &items = load_items_from_file();
         callback_items_received(settings->get_local_steam_id(), items);
     }
 
-    // Wait a bit until after the game has received welcome message from us before posting anything else.
-    // This avoids a race condition that can cause the game to receive inventory before parsing item schema.
-    // For old versions of TF2, we can't do that because they instead have a different bug where receiving
-    // the inventory late causes erroneous "new items" notifications.
     if (gc_version >= 20110414) {
         delay_init = true;
     }
@@ -969,36 +987,38 @@ void Steam_Game_Coordinator::shutdown_gc()
     if (!gc_initialized)
         return;
 
-    GBE_GC_DebugLog(
+    GcDebugLog(
         "GC_INIT",
-        "shutdown GC this=%p is_server=%u profile=%u pending_size=%zu incoming_size=%zu active=%u lobby_id=%llu state=%u game_state=%u",
+        "shutdown GC this=%p is_server=%u profile=%u pending_size=%zu incoming_size=%zu",
         static_cast<void *>(this),
         is_server ? 1u : 0u,
         static_cast<uint32>(gc_profile),
         pending_messages.size(),
-        incoming_messages.size(),
-        GBE_local_lobby.active ? 1u : 0u,
-        static_cast<unsigned long long>(GBE_local_lobby.lobby_id),
-        GBE_local_lobby.state,
-        GBE_local_lobby.game_state
+        incoming_messages.size()
     );
 
     items_loaded = false;
     items.clear();
     all_user_items.clear();
     pending_items_requests.clear();
-    pending_messages.clear();
-    while (incoming_messages.size())
-        incoming_messages.pop();
+    clear_message_queues();
 
     welcome_received = false;
     delay_init = false;
-    GBE_dota_login_sync_sent = false;
-    GBE_dota_host_showcase_equip_pushed = false;
-    GBE_dota_private_lobby_snapshot_replayed = false;
-    GBE_last_dota_launch_state_pushed_game_state = 0;
-    GBE_last_lobby_poll_time = {};
+    if (dota_gc_) {
+        dota_gc_->OnShutdown();
+    }
     gc_initialized = false;
+}
+
+void Steam_Game_Coordinator::on_gc_interface_requested()
+{
+    if (gc_profile == GC_PROFILE_DOTA2) {
+        if (!dota_gc_) {
+            dota_gc_ = std::make_unique<gbe::dota::DotaGcCoordinator>(*this, settings, network, callbacks, is_server);
+        }
+        dota_gc_->MaybePrimeServerWelcomeFromCache("gc_interface_request");
+    }
 }
 
 const std::vector<Econ_Item> &Steam_Game_Coordinator::load_items_from_file()
@@ -1029,7 +1049,7 @@ const std::vector<Econ_Item> &Steam_Game_Coordinator::load_items_from_file()
             continue;
 
         try {
-            new_item.def = it->value("definition", 0u); // 0 is a valid item definition
+            new_item.def = it->value("definition", 0u);
             new_item.level = it->value("level", 1u);
             new_item.quality = static_cast<EItemQuality>(it->value("quality", 0));
             new_item.inv_pos = it->value("inventory_pos", 0u);
@@ -1046,7 +1066,6 @@ const std::vector<Econ_Item> &Steam_Game_Coordinator::load_items_from_file()
                 for (const auto &equip : it->at("equip_states")) {
                     uint32 class_id = equip.value("class", 0u);
                     uint32 slot_id = equip.value("slot", 0u);
-
                     new_item.equip_states.insert({ class_id, slot_id });
                 }
             }
@@ -1055,7 +1074,7 @@ const std::vector<Econ_Item> &Steam_Game_Coordinator::load_items_from_file()
                 for (const auto &attr : it->at("attributes")) {
                     Econ_Item_Attribute new_attr{};
                     new_attr.def = attr.value("definition", 0u);
-                    if (new_attr.def == 0) // 0 is not a valid attribute definition, however
+                    if (new_attr.def == 0)
                         continue;
 
                     if (attr.contains("value")) {
@@ -1081,7 +1100,7 @@ const std::vector<Econ_Item> &Steam_Game_Coordinator::load_items_from_file()
                     } else if (attr.contains("value_bytes_hex")) {
                         new_attr.type = Econ_Item_Attribute::ATTR_TYPE_STRING;
                         std::string hex = attr.value("value_bytes_hex", std::string());
-                        if (!GBE_DecodeHexString(hex.c_str(), new_attr.value_bytes))
+                        if (!gbe::gc::DecodeHexString(hex.c_str(), new_attr.value_bytes))
                             continue;
                         new_attr.value = 0.0f;
                     } else {
@@ -1101,7 +1120,6 @@ const std::vector<Econ_Item> &Steam_Game_Coordinator::load_items_from_file()
         new_item.id = item_id_local_to_network(new_item.id);
         new_item.original_id = item_id_local_to_network(new_item.original_id);
 
-        // Check custom name and custom description limits.
         if (!check_econ_item_name(new_item.custom_name)) {
             new_item.custom_name.clear();
         }
@@ -1122,7 +1140,7 @@ const std::vector<Econ_Item> &Steam_Game_Coordinator::load_items_from_file()
     }
 
     if (skipped_untouched_vpk_items > 0) {
-        GBE_GC_DebugLog(
+        GcDebugLog(
             "GC_DOTA_ITEMS",
             "pruned %zu untouched legacy VPK items while loading items.json (kept %zu user/customized items)",
             skipped_untouched_vpk_items,
@@ -1200,7 +1218,7 @@ void Steam_Game_Coordinator::save_items_to_file()
                     if (printable_text) {
                         json_attr["value_string"] = attr.value_bytes.substr(0, text_size);
                     } else {
-                        json_attr["value_bytes_hex"] = GBE_FormatHex(reinterpret_cast<const uint8 *>(attr.value_bytes.data()), attr.value_bytes.size());
+                        json_attr["value_bytes_hex"] = gbe::gc::FormatHex(reinterpret_cast<const uint8 *>(attr.value_bytes.data()), attr.value_bytes.size());
                     }
                     break;
                 }
@@ -1226,7 +1244,6 @@ const Econ_Item *Steam_Game_Coordinator::set_item_pos(uint64 item_id, uint32 inv
             save_items_to_file();
         }
 
-        // Let the others know, too.
         auto inventory_msg = new GameServer_Items_Messages::ItemUpdate();
         inventory_msg->set_id(item_id);
         inventory_msg->set_inv_pos(inv_pos);
@@ -1256,7 +1273,6 @@ bool Steam_Game_Coordinator::delete_item(uint64 item_id, bool is_gc)
         items.erase(it);
         save_items_to_file();
 
-        // Let the others know, too.
         auto delete_msg = new GameServer_Items_Messages::ItemDeletion();
         delete_msg->set_item_id(item_id);
 
@@ -1319,7 +1335,6 @@ void Steam_Game_Coordinator::remove_user_items(CSteamID steam_id)
 {
     all_user_items.erase(steam_id);
 
-    // Clean up any pending requests we have.
     for (auto it = pending_items_requests.begin(); it != pending_items_requests.end();) {
         if (it->steam_id == steam_id) {
             it = pending_items_requests.erase(it);
@@ -1336,42 +1351,8 @@ void Steam_Game_Coordinator::on_client_connected(CSteamID steam_id)
     if (!steam_id.BIndividualAccount())
         return;
 
-    if (is_server && gc_profile == GC_PROFILE_DOTA2) {
-        GBE_RestoreSharedDotaLobbyState("on_client_connected");
-
-        const uint64 connected_steam_id = steam_id.ConvertToUint64();
-        const uint64 owner_steam_id = GBE_GetDotaLobbyOwnerSteamId();
-        if (gc_initialized && GBE_local_lobby.active && GBE_local_lobby.lobby_id != 0 && connected_steam_id != 0 && connected_steam_id == owner_steam_id) {
-            if (GBE_ShouldSuppressDotaAbandonedLobby(GBE_local_lobby.lobby_id)) {
-                GBE_GC_DebugLog(
-                    "GC_DOTA_SYNC",
-                    "ignoring owner reconnect for suppressed abandoned lobby steam_id=%llu lobby_id=%llu state=%u game_state=%u",
-                    static_cast<unsigned long long>(connected_steam_id),
-                    static_cast<unsigned long long>(GBE_local_lobby.lobby_id),
-                    GBE_local_lobby.state,
-                    GBE_local_lobby.game_state
-                );
-                return;
-            }
-            if (!GBE_local_lobby.owner_connected) {
-                GBE_local_lobby.owner_connected = true;
-                GBE_PublishSharedDotaLobbyState("owner_connected");
-            }
-        } else if (gc_initialized && GBE_local_lobby.active && GBE_local_lobby.lobby_id != 0 && connected_steam_id != 0) {
-            if (GBE_SetDotaLobbyMemberConnected(connected_steam_id, true)) {
-                GBE_PublishSharedDotaLobbyState("member_connected");
-                GBE_GC_DebugLog(
-                    "GC_DOTA_SYNC",
-                    "marked Dota lobby member connected steam_id=%llu lobby_id=%llu state=%u game_state=%u members=%zu",
-                    static_cast<unsigned long long>(connected_steam_id),
-                    static_cast<unsigned long long>(GBE_local_lobby.lobby_id),
-                    GBE_local_lobby.state,
-                    GBE_local_lobby.game_state,
-                    GBE_local_lobby.members.size()
-                );
-            }
-        }
-    }
+    if (dota_gc_ && !dota_gc_->OnClientConnected(steam_id, gc_initialized))
+        return;
 
     if (gc_initialized) {
         request_user_items(steam_id, generate_steam_api_call_id(), true);
@@ -1383,52 +1364,7 @@ void Steam_Game_Coordinator::on_client_disconnected(CSteamID steam_id)
     if (!steam_id.BIndividualAccount())
         return;
 
-    bool suppress_user_item_unsubscribe = false;
-    if (is_server && gc_profile == GC_PROFILE_DOTA2) {
-        const uint64 disconnected_steam_id = steam_id.ConvertToUint64();
-        const uint64 owner_steam_id = GBE_GetDotaLobbyOwnerSteamId();
-
-        // In PostGame (state >= 3), do NOT publish shared state for disconnect
-        // events.  The 7004 signout finalize path handles PostGame cleanup.
-        // Re-publishing state=3 here would race with finalize and leave stale
-        // shared state that causes an initialize_gc adopt loop.
-        const bool postgame_suppress_publish = GBE_local_lobby.state >= 3u;
-
-        if (GBE_local_lobby.active && GBE_local_lobby.lobby_id != 0 && disconnected_steam_id != 0 && disconnected_steam_id == owner_steam_id) {
-            GBE_local_lobby.owner_connected = false;
-            if (!postgame_suppress_publish)
-                GBE_PublishSharedDotaLobbyState("owner_disconnected");
-
-            suppress_user_item_unsubscribe = true;
-            GBE_GC_DebugLog(
-                "GC_DOTA_SYNC",
-                "preserving owner inventory cache across dota reconnect steam_id=%llu lobby_id=%llu state=%u game_state=%u launch_phase=%s abandon_postgame=%u postgame_suppress=%u",
-                static_cast<unsigned long long>(disconnected_steam_id),
-                static_cast<unsigned long long>(GBE_local_lobby.lobby_id),
-                GBE_local_lobby.state,
-                GBE_local_lobby.game_state,
-                GBE_DescribeDotaLaunchPhase(GBE_local_lobby.launch_phase),
-                GBE_local_lobby.abandon_postgame_active ? 1u : 0u,
-                postgame_suppress_publish ? 1u : 0u
-            );
-        } else if (GBE_local_lobby.active && GBE_local_lobby.lobby_id != 0 && disconnected_steam_id != 0) {
-            if (GBE_SetDotaLobbyMemberConnected(disconnected_steam_id, false)) {
-                if (!postgame_suppress_publish)
-                    GBE_PublishSharedDotaLobbyState("member_disconnected");
-                GBE_GC_DebugLog(
-                    "GC_DOTA_SYNC",
-                    "marked Dota lobby member disconnected steam_id=%llu lobby_id=%llu state=%u game_state=%u members=%zu postgame_suppress=%u",
-                    static_cast<unsigned long long>(disconnected_steam_id),
-                    static_cast<unsigned long long>(GBE_local_lobby.lobby_id),
-                    GBE_local_lobby.state,
-                    GBE_local_lobby.game_state,
-                    GBE_local_lobby.members.size(),
-                    postgame_suppress_publish ? 1u : 0u
-                );
-            }
-        }
-    }
-
+    const bool suppress_user_item_unsubscribe = dota_gc_ && dota_gc_->OnClientDisconnected(steam_id);
     if (!suppress_user_item_unsubscribe)
         remove_user_items(steam_id);
 }
@@ -1436,16 +1372,16 @@ void Steam_Game_Coordinator::on_client_disconnected(CSteamID steam_id)
 EGCResults Steam_Game_Coordinator::SendMessage_( uint32 unMsgType, const void *pubData, uint32 cubData )
 {
     PRINT_DEBUG("0x%08X %u len %u", unMsgType, (~protobuf_mask) & unMsgType, cubData);
-    GBE_GC_DebugLog("GC_SEND", "outer_emsg=%u len=%u", GBE_GC_MaskedEMsg(unMsgType), cubData);
+    GcDebugLog("GC_SEND", "outer_emsg=%u len=%u", gbe::gc::MaskEMsg(unMsgType), cubData);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
     if ((unMsgType & protobuf_mask) != 0) {
-        GBE_LogGCProtoBoundary(
+        LogGcProtoBoundary(
             "GC_SEND_HEADER",
             "send",
-            static_cast<void *>(this),
+            static_cast<const void *>(this),
             is_server,
-            GBE_GC_MaskedEMsg(unMsgType),
+            gbe::gc::MaskEMsg(unMsgType),
             pubData,
             cubData
         );
@@ -1454,7 +1390,7 @@ EGCResults Steam_Game_Coordinator::SendMessage_( uint32 unMsgType, const void *p
             const uint32 app_id = settings->get_local_game_id().AppID();
             const uint64 local_sid = settings->get_local_steam_id().ConvertToUint64();
             gbe::gc::GcDecodedPacket tap_pkt{};
-            if (GBE_GC_MaskedEMsg(unMsgType) == GBE_kEMsgClientToGC &&
+            if (gbe::gc::MaskEMsg(unMsgType) == gbe::gc::kEMsgClientToGC &&
                 gbe::gc::DecodeWrappedClientToGcPacket(app_id, local_sid, pubData, cubData, tap_pkt)) {
                 gbe::diag::RecordGcPacket(
                     gbe::diag::PacketDir::SendToGc, is_server, static_cast<const void *>(this),
@@ -1472,17 +1408,17 @@ EGCResults Steam_Game_Coordinator::SendMessage_( uint32 unMsgType, const void *p
     }
 
     if (!gc_initialized && (gc_profile == GC_PROFILE_DOTA2 || gc_profile == GC_PROFILE_CSGO)) {
-        GBE_GC_DebugLog("GC_SEND", "initializing GC lazily for profile=%u", static_cast<uint32>(gc_profile));
+        GcDebugLog("GC_SEND", "initializing GC lazily for profile=%u", static_cast<uint32>(gc_profile));
         initialize_gc();
     }
 
     if (!gc_initialized) {
-        GBE_GC_DebugLog("GC_SEND", "gc not initialized, swallowing msg=%u", GBE_GC_MaskedEMsg(unMsgType));
+        GcDebugLog("GC_SEND", "gc not initialized, swallowing msg=%u", gbe::gc::MaskEMsg(unMsgType));
         return k_EGCResultOK;
     }
 
-    if (gc_profile == GC_PROFILE_DOTA2 && handle_dota_client_message(unMsgType, pubData, cubData)) {
-        GBE_GC_DebugLog("GC_SEND", "handled by Dota2 replay path msg=%u", GBE_GC_MaskedEMsg(unMsgType));
+    if (dota_gc_ && dota_gc_->HandleMessage(unMsgType, pubData, cubData)) {
+        GcDebugLog("GC_SEND", "handled by Dota2 GC coordinator msg=%u", gbe::gc::MaskEMsg(unMsgType));
         return k_EGCResultOK;
     }
 
@@ -1490,7 +1426,7 @@ EGCResults Steam_Game_Coordinator::SendMessage_( uint32 unMsgType, const void *p
         gbe::csgo::HandleCsgoClientMessage(
             *this, is_server, settings->get_local_game_id().AppID(),
             settings->get_local_steam_id(), unMsgType, pubData, cubData)) {
-        GBE_GC_DebugLog("GC_SEND", "handled by CSGO GC router msg=%u", GBE_GC_MaskedEMsg(unMsgType));
+        GcDebugLog("GC_SEND", "handled by CSGO GC router msg=%u", gbe::gc::MaskEMsg(unMsgType));
         return k_EGCResultOK;
     }
 
@@ -1530,14 +1466,13 @@ EGCResults Steam_Game_Coordinator::SendMessage_( uint32 unMsgType, const void *p
     return k_EGCResultOK;
 }
 
-// returns true if there is a message waiting from the game coordinator
 bool Steam_Game_Coordinator::IsMessageAvailable( uint32 *pcubMsgSize )
 {
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
     if (!gc_initialized || incoming_messages.empty()) {
-        GBE_GC_DebugLog(
+        GcDebugLog(
             "GC_CALLBACK",
             "IsMessageAvailable this=%p gc_initialized=%u queue_size=%zu returning=0",
             static_cast<void *>(this),
@@ -1551,30 +1486,26 @@ bool Steam_Game_Coordinator::IsMessageAvailable( uint32 *pcubMsgSize )
     GC_Message &message = incoming_messages.front();
     *pcubMsgSize = static_cast<uint32>(message.msg_body.size());
 
-    GBE_GC_DebugLog(
+    GcDebugLog(
         "GC_CALLBACK",
         "IsMessageAvailable this=%p gc_initialized=%u queue_size=%zu front_emsg=%u size=%u returning=1",
         static_cast<void *>(this),
         gc_initialized ? 1u : 0u,
         incoming_messages.size(),
-        GBE_GC_MaskedEMsg(message.msg_type),
+        gbe::gc::MaskEMsg(message.msg_type),
         *pcubMsgSize
     );
 
     return true;
 }
 
-// fills the provided buffer with the first message in the queue and returns k_EGCResultOK or 
-// returns k_EGCResultNoMessage if there is no message waiting. pcubMsgSize is filled with the message size.
-// If the provided buffer is not large enough to fit the entire message, k_EGCResultBufferTooSmall is returned
-// and the message remains at the head of the queue.
 EGCResults Steam_Game_Coordinator::RetrieveMessage( uint32 *punMsgType, void *pubDest, uint32 cubDest, uint32 *pcubMsgSize )
 {
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
-    const uint32 queued_emsg = incoming_messages.empty() ? 0u : GBE_GC_MaskedEMsg(incoming_messages.front().msg_type);
-    GBE_GC_DebugLog(
+    const uint32 queued_emsg = incoming_messages.empty() ? 0u : gbe::gc::MaskEMsg(incoming_messages.front().msg_type);
+    GcDebugLog(
         "GC_RETRIEVE",
         "queued_emsg=%u this=%p queue_size=%zu pending_size=%zu cubDest=%u",
         queued_emsg,
@@ -1589,40 +1520,30 @@ EGCResults Steam_Game_Coordinator::RetrieveMessage( uint32 *punMsgType, void *pu
         return k_EGCResultNoMessage;
     }
 
-    GC_Message &message = incoming_messages.front();
+    GC_Message &front_message = incoming_messages.front();
 
-    uint32 outsize = static_cast<uint32>(message.msg_body.size());
+    uint32 outsize = static_cast<uint32>(front_message.msg_body.size());
     if (outsize > cubDest) {
         return k_EGCResultBufferTooSmall;
     }
 
-    if (is_welcome_message(message)) {
+    if (is_welcome_message(front_message)) {
         welcome_received = true;
         welcome_time = std::chrono::high_resolution_clock::now();
     }
 
-    *punMsgType = message.msg_type;
+    *punMsgType = front_message.msg_type;
     *pcubMsgSize = outsize;
-    message.msg_body.copy(reinterpret_cast<char *>(pubDest), cubDest);
+    front_message.msg_body.copy(reinterpret_cast<char *>(pubDest), cubDest);
 
-    const bool should_finalize_dota_abandon_after_7014 =
-        gc_profile == GC_PROFILE_DOTA2 &&
-        GBE_pending_dota_abandon_finalize_after_7014 &&
-        GBE_GC_MaskedEMsg(*punMsgType) == GBE_kDotaOtherLeftChannel &&
-        GBE_IsDotaOtherLeftChannelPayloadForChannel(message.msg_body, GBE_local_lobby.abandon_pre_postgame_chat_channel_id);
-    const bool should_finalize_dota_normal_signout_after_25 =
-        gc_profile == GC_PROFILE_DOTA2 &&
-        gbe::dota::GetDotaSessionHub().IsNormalSignoutPendingAfter25() &&
-        GBE_GC_MaskedEMsg(*punMsgType) == GBE_kDotaCacheUnsubscribed;
-
-    if ((message.msg_type & protobuf_mask) != 0) {
-        GBE_LogGCProtoBoundary(
+    if ((front_message.msg_type & protobuf_mask) != 0) {
+        LogGcProtoBoundary(
             "GC_RETRIEVE_HEADER",
             "recv",
-            static_cast<void *>(this),
+            static_cast<const void *>(this),
             is_server,
-            GBE_GC_MaskedEMsg(message.msg_type),
-            message.msg_body.data(),
+            gbe::gc::MaskEMsg(front_message.msg_type),
+            front_message.msg_body.data(),
             outsize
         );
 
@@ -1630,8 +1551,8 @@ EGCResults Steam_Game_Coordinator::RetrieveMessage( uint32 *punMsgType, void *pu
             const uint32 app_id = settings->get_local_game_id().AppID();
             const uint64 local_sid = settings->get_local_steam_id().ConvertToUint64();
             std::string inner_frame;
-            if (GBE_GC_MaskedEMsg(message.msg_type) == GBE_kEMsgClientFromGC &&
-                GBE_ExtractWrappedClientFromGCPayload(message.msg_body, 0u, inner_frame) &&
+            if (gbe::gc::MaskEMsg(front_message.msg_type) == gbe::gc::kEMsgClientFromGC &&
+                gbe::gc::ExtractWrappedClientFromGcPayload(front_message.msg_body, 0u, inner_frame) &&
                 inner_frame.size() >= 8u) {
                 uint32 inner_raw_emsg = 0;
                 std::memcpy(&inner_raw_emsg, inner_frame.data(), sizeof(inner_raw_emsg));
@@ -1646,8 +1567,8 @@ EGCResults Steam_Game_Coordinator::RetrieveMessage( uint32 *punMsgType, void *pu
                 }
             } else {
                 gbe::gc::GcDecodedPacket tap_pkt{};
-                if (gbe::gc::DecodeDirectGcPacket(app_id, local_sid, message.msg_type,
-                                                  message.msg_body.data(), outsize, tap_pkt)) {
+                if (gbe::gc::DecodeDirectGcPacket(app_id, local_sid, front_message.msg_type,
+                                                  front_message.msg_body.data(), outsize, tap_pkt)) {
                     gbe::diag::RecordGcPacket(
                         gbe::diag::PacketDir::RecvFromGc, is_server, static_cast<const void *>(this),
                         app_id, tap_pkt.inner_emsg, false,
@@ -1658,68 +1579,32 @@ EGCResults Steam_Game_Coordinator::RetrieveMessage( uint32 *punMsgType, void *pu
         }
     }
 
-    // Pop AFTER all reads of `message` so `message.msg_body` is never accessed after destruction!
+    GC_Message delivered = std::move(incoming_messages.front());
     incoming_messages.pop();
 
     if (!incoming_messages.empty()) {
-        GCMessageAvailable_t data{};
-        data.m_nMessageSize = static_cast<uint32>(incoming_messages.front().msg_body.size());
-        callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), 0.0);
-        GBE_GC_DebugLog(
+        const uint32 next_size = static_cast<uint32>(incoming_messages.front().msg_body.size());
+        PostGcMessageAvailableCallback(callbacks, is_server, next_size);
+        GcDebugLog(
             "GC_CALLBACK",
             "reposted GCMessageAvailable_t after retrieving msg=%u this=%p next_emsg=%u remaining_queue=%zu pending_size=%zu size=%u",
-            GBE_GC_MaskedEMsg(*punMsgType),
+            gbe::gc::MaskEMsg(*punMsgType),
             static_cast<void *>(this),
-            GBE_GC_MaskedEMsg(incoming_messages.front().msg_type),
+            gbe::gc::MaskEMsg(incoming_messages.front().msg_type),
             incoming_messages.size(),
             pending_messages.size(),
-            data.m_nMessageSize
+            next_size
         );
     }
 
-    if (should_finalize_dota_abandon_after_7014) {
-        const uint64 finalize_lobby_id = GBE_pending_dota_abandon_finalize_lobby_id;
-        GBE_pending_dota_abandon_finalize_after_7014 = false;
-        GBE_pending_dota_abandon_finalize_lobby_id = 0;
-        GBE_GC_DebugLog(
-            "GC_DOTA_LOBBY",
-            "[LOBBY] Consumed pending 7014; finalizing abandon teardown LobbyID=%llu channel=%llu",
-            static_cast<unsigned long long>(finalize_lobby_id),
-            static_cast<unsigned long long>(GBE_local_lobby.abandon_pre_postgame_chat_channel_id)
-        );
-        GBE_FinalizeDotaAbandonAfterOtherLeftChannel(finalize_lobby_id, "7014_pre_postgame_retrieved");
+    if (dota_gc_) {
+        dota_gc_->OnMessageRetrieved(delivered.msg_type, delivered.msg_body);
     }
 
-    if (should_finalize_dota_normal_signout_after_25) {
-        uint64 finalize_lobby_id = 0;
-        (void)gbe::dota::GetDotaSessionHub().ConsumeNormalSignoutAfter25(
-            &finalize_lobby_id, "7004_signout_after_25_retrieved", is_server, static_cast<const void *>(this));
-        GBE_GC_DebugLog(
-            "GC_DOTA_LOBBY",
-            "[LOBBY] Consumed normal signout 25; finalizing postgame teardown LobbyID=%llu",
-            static_cast<unsigned long long>(finalize_lobby_id)
-        );
-        GBE_FinalizeDotaNormalSignoutAfterCacheUnsubscribed(finalize_lobby_id, "7004_signout_after_25_retrieved");
-    }
-
-    if (gc_profile == GC_PROFILE_DOTA2 &&
-        GBE_pending_reset_after_cache_unsubscribed &&
-        GBE_GC_MaskedEMsg(*punMsgType) == GBE_kDotaCacheUnsubscribed) {
-        const uint64 pending_lobby_id = GBE_pending_reset_after_cache_unsubscribed_lobby_id;
-        GBE_pending_reset_after_cache_unsubscribed = false;
-        GBE_pending_reset_after_cache_unsubscribed_lobby_id = 0;
-        GBE_GC_DebugLog(
-            "GC_DOTA_LOBBY",
-            "[LOBBY] Consumed pending 25; applying deferred current-game reset for LobbyID=%llu",
-            static_cast<unsigned long long>(pending_lobby_id)
-        );
-        ResetGCMemory("7035_disconnect_current_game_after_25", true, true);
-    }
-
-    GBE_GC_DebugLog(
+    GcDebugLog(
         "GC_RETRIEVE",
         "returned_emsg=%u this=%p size=%u remaining_queue=%zu pending_size=%zu",
-        GBE_GC_MaskedEMsg(*punMsgType),
+        gbe::gc::MaskEMsg(*punMsgType),
         static_cast<void *>(this),
         outsize,
         incoming_messages.size(),
@@ -1729,10 +1614,8 @@ EGCResults Steam_Game_Coordinator::RetrieveMessage( uint32 *punMsgType, void *pu
     return k_EGCResultOK;
 }
 
-// server requested our inventory
 void Steam_Game_Coordinator::network_callback_inventory_request(Common_Message *msg)
 {
-    // Server instance should never receive this.
     if (is_server)
         return;
 
@@ -1750,7 +1633,7 @@ void Steam_Game_Coordinator::network_callback_inventory_request(Common_Message *
 
     size_t sent_count = 0;
     for (const Econ_Item &item : items) {
-        if (gc_profile == GC_PROFILE_DOTA2 && item.vpk_auto_injected && item.equip_states.empty())
+        if (item.vpk_auto_injected && item.equip_states.empty())
             continue;
         ++sent_count;
         auto new_item = response_msg->add_items();
@@ -1796,7 +1679,6 @@ void Steam_Game_Coordinator::network_callback_inventory_request(Common_Message *
     PRINT_DEBUG("server requested inventory, sent %u / %u items", static_cast<uint32>(sent_count), static_cast<uint32>(items.size()));
 }
 
-// user sent their inventory
 void Steam_Game_Coordinator::network_callback_inventory_response(Common_Message *msg)
 {
     uint64 user_steamid = msg->source_id();
@@ -1811,12 +1693,9 @@ void Steam_Game_Coordinator::network_callback_inventory_response(Common_Message 
     const auto &response_msg = msg->gameserver_items_messages().inventory_response();
     SteamAPICall_t api_call = response_msg.steam_api_call();
 
-    // For unsolicited pushes (api_call == 0, e.g. from Dota 2 equip broadcast),
-    // skip the pending request check.
     bool is_unsolicited = (api_call == 0);
 
     if (!is_unsolicited) {
-        // Find this pending request.
         auto it = std::find_if(
             pending_items_requests.begin(), pending_items_requests.end(),
             [=](const RequestInventory &item) {
@@ -1867,7 +1746,6 @@ void Steam_Game_Coordinator::network_callback_inventory_response(Common_Message 
             new_item.attributes.push_back(new_attr);
         }
 
-        // Check custom name and custom description limits.
         if (!check_econ_item_name(new_item.custom_name)) {
             new_item.custom_name.clear();
         }
@@ -1887,40 +1765,11 @@ void Steam_Game_Coordinator::network_callback_inventory_response(Common_Message 
 
     PRINT_DEBUG("got player inventory: %u items", response_msg.items_size());
 
-    // [Dota 2 LAN] When the server GC receives a remote player's inventory,
-    // build and inject a player item CacheSubscribed so the dedicated server
-    // knows that player's equipped cosmetics for wearable loading.
-    if (is_server && gc_profile == GC_PROFILE_DOTA2 && GBE_local_lobby.active && GBE_local_lobby.lobby_id != 0) {
-        std::vector<const Econ_Item *> equipped_items;
-        for (const Econ_Item &item : items) {
-            if (!item.equip_states.empty())
-                equipped_items.push_back(&item);
-        }
-
-        if (!equipped_items.empty()) {
-            const CSteamID player_steam_id(user_steamid);
-
-            // For the lobby owner (host), push CacheUnsubscribed first to
-            // force the engine to re-evaluate equipped items and spawn
-            // wearables for an already-spawned hero.
-            const bool is_owner = (user_steamid == GBE_GetDotaLobbyOwnerSteamId());
-            // Push to server GC so remote players see cosmetics
-            GBE_PushDotaPlayerEquippedItemsCacheToGC(this, player_steam_id, items, is_owner, is_owner ? "inventory_response_owner_resubscribe_server" : "inventory_response_remote_subscribe");
-
-            GBE_GC_DebugLog(
-                "GC_DOTA_DIRECT",
-                "pushed %s player item CacheSubscribed for server after inventory response: steam64=%llu equipped_items=%zu total_items=%zu unsub_first=%d",
-                is_owner ? "owner" : "remote",
-                static_cast<unsigned long long>(user_steamid),
-                equipped_items.size(),
-                items.size(),
-                is_owner ? 1 : 0
-            );
-        }
+    if (dota_gc_) {
+        dota_gc_->OnInventoryResponseReceived(user_steamid, items);
     }
 }
 
-// user updated an item
 void Steam_Game_Coordinator::network_callback_item_update(Common_Message *msg)
 {
     uint64 user_steamid = msg->source_id();
@@ -1976,7 +1825,6 @@ void Steam_Game_Coordinator::network_callback_item_update(Common_Message *msg)
     PRINT_DEBUG("error item %llu not found", item_id);
 }
 
-// user deleted an item
 void Steam_Game_Coordinator::network_callback_item_deletion(Common_Message *msg)
 {
     uint64 user_steamid = msg->source_id();
@@ -2017,7 +1865,6 @@ void Steam_Game_Coordinator::network_callback_item_deletion(Common_Message *msg)
     PRINT_DEBUG("error item %llu not found", item_id);
 }
 
-// user wants to respawn after loadout change
 void Steam_Game_Coordinator::network_callback_respawn_request(Common_Message *msg)
 {
     if (!is_server)
@@ -2030,49 +1877,37 @@ void Steam_Game_Coordinator::network_callback_respawn_request(Common_Message *ms
     callback_respawn_request(user_steamid);
 }
 
-// only triggered when we have a message
 void Steam_Game_Coordinator::network_callback(Common_Message *msg)
 {
-    if (msg->source_id() == settings->get_local_steam_id().ConvertToUint64()) return;
+    if (msg->source_id() == settings->get_local_steam_id().ConvertToUint64())
+        return;
 
     if (msg->has_gameserver_items_messages()) {
         switch (msg->gameserver_items_messages().type()) {
-        // server requested our inventory
-        case GameServer_Items_Messages::Request_Inventory:
-            network_callback_inventory_request(msg);
-        break;
-
-        // user sent their inventory
-        case GameServer_Items_Messages::Response_Inventory:
-            network_callback_inventory_response(msg);
-        break;
-
-        // user updated an item
-        case GameServer_Items_Messages::Request_UpdateItem:
-            network_callback_item_update(msg);
-        break;
-
-        // user deleted an item
-        case GameServer_Items_Messages::Request_DeleteItem:
-            network_callback_item_deletion(msg);
-        break;
-
-        // user wants to respawn after loadout change
-        case GameServer_Items_Messages::Request_Respawn:
-            network_callback_respawn_request(msg);
-        break;
-
-        default:
-            PRINT_DEBUG("unhandled type %i", (int)msg->gameserver_items_messages().type());
-        break;
+            case GameServer_Items_Messages::Request_Inventory:
+                network_callback_inventory_request(msg);
+                break;
+            case GameServer_Items_Messages::Response_Inventory:
+                network_callback_inventory_response(msg);
+                break;
+            case GameServer_Items_Messages::Request_UpdateItem:
+                network_callback_item_update(msg);
+                break;
+            case GameServer_Items_Messages::Request_DeleteItem:
+                network_callback_item_deletion(msg);
+                break;
+            case GameServer_Items_Messages::Request_Respawn:
+                network_callback_respawn_request(msg);
+                break;
+            default:
+                PRINT_DEBUG("unhandled type %i", (int)msg->gameserver_items_messages().type());
+                break;
         }
     } else if (msg->has_friend_messages()) {
-        if (GBE_HandleDotaFriendLobbyInviteMessage(msg))
+        if (dota_gc_ && gc_initialized && dota_gc_->HandleFriendMessage(msg))
             return;
     } else if (msg->has_steam_messages()) {
-        if (GBE_HandleDotaNetworkLobbyInviteMessage(msg))
-            return;
-        if (GBE_HandleDotaNetworkChatMessage(msg))
+        if (dota_gc_ && gc_initialized && dota_gc_->HandleSteamMessage(msg))
             return;
     } else if (msg->has_low_level()) {
         if (!is_server && gc_initialized) {
@@ -2080,24 +1915,16 @@ void Steam_Game_Coordinator::network_callback(Common_Message *msg)
             user_steamid.SetFromUint64(msg->source_id());
 
             if (user_steamid.BIndividualAccount()) {
-                // Client needs to know other players' inventories as well since the game uses them to
-                // validate cosmetic items.
                 switch (msg->low_level().type()) {
-                case Low_Level::CONNECT:
-                    request_user_items(user_steamid, generate_steam_api_call_id(), true);
-                break;
-
-                case Low_Level::DISCONNECT:
-                    remove_user_items(user_steamid);
-                    if (gc_profile == GC_PROFILE_DOTA2) {
-                        Steam_Client *steam_client = get_steam_client();
-                        if (steam_client && steam_client->steam_matchmaking)
-                            steam_client->steam_matchmaking->RefreshLobbyCallbacksForDota();
-                        if (GBE_MaybeHandleDotaPracticeLobbyKicked("network_low_level_disconnect"))
-                            break;
-                        GBE_MaybeNotifyDotaPracticeLobbyMembersChanged("network_low_level_disconnect");
-                    }
-                break;
+                    case Low_Level::CONNECT:
+                        request_user_items(user_steamid, generate_steam_api_call_id(), true);
+                        break;
+                    case Low_Level::DISCONNECT:
+                        remove_user_items(user_steamid);
+                        if (dota_gc_) {
+                            dota_gc_->OnPeerLowLevelDisconnect();
+                        }
+                        break;
                 }
             }
         }
@@ -2113,91 +1940,8 @@ void Steam_Game_Coordinator::RunCallbacks()
         delay_init = false;
     }
 
-    // [Dota 2 LAN] Throttle lobby state polling during an active LAN match to
-    // reduce mutex contention with the engine's networking thread.  Lobby state
-    // changes (player disconnect, game_state advance, PostGame transition) are
-    // second-granularity events; 500ms latency is imperceptible.
-    {
-        bool skip_lobby_poll = false;
-        if (!is_server && gc_profile == GC_PROFILE_DOTA2 &&
-            GBE_local_lobby.active && GBE_local_lobby.lan &&
-            GBE_local_lobby.state == 2u && GBE_local_lobby.match_id != 0ull) {
-            if (!check_timedout(GBE_last_lobby_poll_time, 0.5))
-                skip_lobby_poll = true;
-            else
-                GBE_last_lobby_poll_time = std::chrono::high_resolution_clock::now();
-        }
-        if (!skip_lobby_poll) {
-            if (!GBE_MaybeHandleDotaPracticeLobbyKicked("run_callbacks_generic_lobby_members_changed"))
-                GBE_MaybeNotifyDotaPracticeLobbyMembersChanged("run_callbacks_generic_lobby_members_changed");
-        }
-    }
-
-    // [Dota 2 LAN] Once per match, when the client detects an active lobby with
-    // a server, broadcast equipped items to the gameserver so it can build
-    // CacheSubscribed for this player.  This handles items equipped in the armory
-    // before the game starts (when no gameserver existed yet to receive them).
-    if (!is_server && gc_profile == GC_PROFILE_DOTA2 &&
-        GBE_local_lobby.active && GBE_local_lobby.server_id != 0 && GBE_local_lobby.state >= 1u) {
-        if (gbe::dota::GetDotaSessionHub().TryMarkMatchEquippedBroadcastSent(GBE_local_lobby.match_id)) {
-
-            std::vector<const Econ_Item *> equipped_items;
-            for (const auto &item : items) {
-                if (!item.equip_states.empty())
-                    equipped_items.push_back(&item);
-            }
-
-            if (!equipped_items.empty()) {
-                auto response_msg = new GameServer_Items_Messages::InventoryResponse();
-                response_msg->set_steam_api_call(0);  // unsolicited push
-
-                for (const Econ_Item *ep : equipped_items) {
-                    auto new_item = response_msg->add_items();
-                    new_item->set_id(ep->id);
-                    new_item->set_def(ep->def);
-                    new_item->set_level(ep->level);
-                    new_item->set_quality(static_cast<int32>(ep->quality));
-                    new_item->set_inv_pos(ep->inv_pos);
-                    new_item->set_quantity(ep->quantity);
-                    new_item->set_flags(ep->flags);
-                    new_item->set_origin(ep->origin);
-                    new_item->set_original_id(ep->original_id);
-                    new_item->set_in_use(ep->in_use);
-                    new_item->set_style(ep->style);
-
-                    for (const auto &[class_id, slot_id] : ep->equip_states) {
-                        auto new_state = new_item->add_equip_states();
-                        new_state->set_class_id(class_id);
-                        new_state->set_slot_id(slot_id);
-                    }
-
-                    for (const Econ_Item_Attribute &attr : ep->attributes) {
-                        auto new_attr = new_item->add_attributes();
-                        new_attr->set_def(attr.def);
-                        new_attr->set_value(attr.value);
-                        new_attr->set_value_bytes(attr.value_bytes);
-                    }
-                }
-
-                auto gameserver_items_msg = new GameServer_Items_Messages();
-                gameserver_items_msg->set_type(GameServer_Items_Messages::Response_Inventory);
-                gameserver_items_msg->set_is_gc(true);
-                gameserver_items_msg->set_allocated_inventory_response(response_msg);
-
-                Common_Message msg{};
-                msg.set_allocated_gameserver_items_messages(gameserver_items_msg);
-                msg.set_source_id(settings->get_local_steam_id().ConvertToUint64());
-                network->sendToAllGameservers(&msg, true);
-
-                GBE_GC_DebugLog(
-                    "GC_DOTA_DIRECT",
-                    "broadcast initial equipped items to gameservers: steam64=%llu equipped_items=%zu match_id=%llu",
-                    static_cast<unsigned long long>(settings->get_local_steam_id().ConvertToUint64()),
-                    equipped_items.size(),
-                    static_cast<unsigned long long>(GBE_local_lobby.match_id)
-                );
-            }
-        }
+    if (dota_gc_) {
+        dota_gc_->OnRunCallbacks();
     }
 
     auto due_time = [](const GC_Message &message) {
@@ -2223,21 +1967,20 @@ void Steam_Game_Coordinator::RunCallbacks()
         }
 
         if (check_timedout(it->created, it->post_in)) {
-            GBE_ApplyQueuedLobbyState(*it);
+            apply_queued_lobby_state(*it);
             incoming_messages.push(*it);
 
-            GCMessageAvailable_t data{};
-            data.m_nMessageSize = static_cast<uint32>(it->msg_body.size());
-            callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), 0.0);
+            const uint32 ready_size = static_cast<uint32>(it->msg_body.size());
+            PostGcMessageAvailableCallback(callbacks, is_server, ready_size);
 
-            GBE_GC_DebugLog(
+            GcDebugLog(
                 "GC_CALLBACK",
                 "moved pending msg=%u this=%p to incoming queue_size=%zu pending_size_before_erase=%zu size=%u and posted GCMessageAvailable_t",
-                GBE_GC_MaskedEMsg(it->msg_type),
+                gbe::gc::MaskEMsg(it->msg_type),
                 static_cast<void *>(this),
                 incoming_messages.size(),
                 pending_messages.size(),
-                data.m_nMessageSize
+                ready_size
             );
 
             it = pending_messages.erase(it);
