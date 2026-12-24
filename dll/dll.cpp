@@ -20,6 +20,8 @@
 #include "dll/settings_parser.h"
 #include "dll/client_known_interfaces.h"
 #include "dll/capicmcallback.h"
+#include "diag/gbe_diag_log.h"
+#include "patches/binary_patch_engine.h"
 #include <cstdarg>
 #include <cstdio>
 
@@ -34,25 +36,18 @@ struct ContextInitData {
     CSteamAPIContext ctx{};
 };
 
-static constexpr const char *GBE_kGcDebugLogPath = "C:\\Users\\Public\\gbe_gc_debug.log";
-
 extern bool GBE_GetSteamClientLocalIPBinding(uint32 *ip, uint16 *port);
 
 static void GBE_GC_DebugLog(const char *scope, const char *fmt, ...)
 {
-    FILE *file = std::fopen(GBE_kGcDebugLogPath, "a");
-    if (!file)
+    const char *log_scope = scope ? scope : "GC";
+    if (!::gbe::diag::IsEnabled(::gbe::diag::Level::Debug, log_scope))
         return;
-
-    std::fprintf(file, "[%s] ", scope ? scope : "GC");
 
     va_list args;
     va_start(args, fmt);
-    std::vfprintf(file, fmt, args);
+    ::gbe::diag::LogV(::gbe::diag::Level::Debug, nullptr, nullptr, log_scope, fmt, args);
     va_end(args);
-
-    std::fprintf(file, "\n");
-    std::fclose(file);
 }
 
 static bool GBE_IsAnyOrLoopbackIPv4(uint32 ip)
@@ -278,6 +273,8 @@ STEAMAPI_API ISteamClient *g_pSteamClientGameServer;
 ISteamClient *g_pSteamClientGameServer{};
 
 static Steam_Client *steamclient_instance{};
+static std::atomic_bool steamclient_shutdown_complete{false};
+
 Steam_Client *get_steam_client()
 {
     if (!steamclient_instance) {
@@ -286,6 +283,10 @@ Steam_Client *get_steam_client()
         if (!steamclient_instance) {
             load_old_steam_interfaces();
             steamclient_instance = new Steam_Client();
+            const uint32_t active_app_id = steamclient_instance->settings_client
+                ? steamclient_instance->settings_client->get_local_game_id().AppID()
+                : 0u;
+            gbe::patches::ScheduleRuntimePatches(active_app_id);
 
             int friends_ver = get_old_interface_ver(old_friends);
             if (friends_ver != 0 && friends_ver <= 4) {
@@ -299,11 +300,13 @@ Steam_Client *get_steam_client()
 
 void destroy_client()
 {
+    gbe::patches::ShutdownRuntimePatches(false);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (steamclient_instance) {
         delete steamclient_instance;
         steamclient_instance = nullptr;
     }
+    steamclient_shutdown_complete.store(true);
 }
 
 Steam_Client *get_steam_client_old()
@@ -393,6 +396,10 @@ static void *create_client_interface(const char *ver)
 STEAMAPI_API void * S_CALLTYPE SteamInternal_CreateInterface( const char *ver )
 {
     PRINT_DEBUG("%s", ver);
+    if (!steamclient_instance) {
+        GBE_GC_DebugLog("CREATE_INTERFACE", "rejecting ver=%s before client instance exists", ver ? ver : "<null>");
+        return NULL;
+    }
     const bool user_logged_in = get_steam_client()->IsUserLogIn();
     const bool server_initialized = get_steam_client()->IsServerInit();
     GBE_GC_DebugLog(
@@ -489,12 +496,8 @@ static HSteamPipe user_steam_pipe = 0;
 STEAMAPI_API steam_bool S_CALLTYPE SteamAPI_Init()
 {
     PRINT_DEBUG_ENTRY();
-    FILE *bootstrap_log = std::fopen(GBE_kGcDebugLogPath, "a");
-    if (bootstrap_log) {
-        std::fprintf(bootstrap_log, "DLL LOADED SUCCESSFULLY\n");
-        std::fclose(bootstrap_log);
-    }
-    GBE_GC_DebugLog("STEAMAPI_INIT", "entered SteamAPI_Init");
+    GBE_DIAG_INFO("STEAMAPI_INIT", "entered SteamAPI_Init");
+    steamclient_shutdown_complete.store(false);
     if (user_steam_pipe) return true;
     
     // call this first since it loads old interfaces
@@ -660,6 +663,7 @@ STEAMAPI_API void S_CALLTYPE SteamAPI_SetMiniDumpComment( const char *pchMsg )
 STEAMAPI_API void S_CALLTYPE SteamAPI_RunCallbacks()
 {
     // PRINT_DEBUG_ENTRY();
+    if (!steamclient_instance) return;
     get_steam_client()->RunCallbacks(true, false);
     //std::this_thread::sleep_for(std::chrono::microseconds(1)); //fixes resident evil revelations lagging. (Seems to work fine without this right now, commenting out)
 }
@@ -683,6 +687,7 @@ STEAMAPI_API void S_CALLTYPE SteamAPI_RegisterCallback( class CCallbackBase *pCa
 {
     PRINT_DEBUG("%p %u funct:%u", pCallback, iCallback, pCallback->GetICallback());
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (!steamclient_instance && steamclient_shutdown_complete.load()) return;
     get_steam_client()->RegisterCallback(pCallback, iCallback);
 }
 
@@ -701,6 +706,8 @@ STEAMAPI_API void S_CALLTYPE SteamAPI_RegisterCallResult( class CCallbackBase *p
     if (!hAPICall)
         return;
 
+    std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (!steamclient_instance && steamclient_shutdown_complete.load()) return;
     get_steam_client()->RegisterCallResult(pCallback, hAPICall);
 }
 
@@ -717,12 +724,14 @@ STEAMAPI_API void S_CALLTYPE SteamAPI_UnregisterCallResult( class CCallbackBase 
 STEAMAPI_API void *S_CALLTYPE SteamInternal_FindOrCreateUserInterface( HSteamUser hSteamUser, const char *pszVersion )
 {
     PRINT_DEBUG("%i %s", hSteamUser, pszVersion);
+    if (!steamclient_instance) return nullptr;
     return get_steam_client()->GetISteamGenericInterface(hSteamUser, SteamAPI_GetHSteamPipe(), pszVersion);
 }
 
 STEAMAPI_API void *S_CALLTYPE SteamInternal_FindOrCreateGameServerInterface( HSteamUser hSteamUser, const char *pszVersion )
 {
     PRINT_DEBUG("%i %s", hSteamUser, pszVersion);
+    if (!steamclient_instance) return nullptr;
     return get_steam_client()->GetISteamGenericInterface(hSteamUser, SteamGameServer_GetHSteamPipe(), pszVersion);
 }
 
@@ -1061,6 +1070,7 @@ STEAMAPI_API ISteamClient *SteamGameServerClient();
 STEAMAPI_API steam_bool SteamGameServer_Init( void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7, void *a8, void *a9 )
 {
     PRINT_DEBUG_ENTRY();
+    steamclient_shutdown_complete.store(false);
 
     // call this first since it loads old interfaces
     Steam_Client *client = get_steam_client();
@@ -1213,6 +1223,7 @@ STEAMAPI_API steam_bool SteamGameServer_Init( void *a1, void *a2, void *a3, void
 STEAMAPI_API steam_bool S_CALLTYPE SteamGameServer_InitSafe( void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7, void *a8 )
 {
     PRINT_DEBUG_ENTRY();
+    steamclient_shutdown_complete.store(false);
 
     // call this first since it loads old interfaces
     Steam_Client *client = get_steam_client();
@@ -1241,6 +1252,7 @@ STEAMAPI_API steam_bool S_CALLTYPE SteamGameServer_InitSafe( void *a1, void *a2,
 STEAMAPI_API steam_bool S_CALLTYPE SteamInternal_GameServer_Init( uint32 unIP, uint16 usPort, uint16 usGamePort, uint16 usQueryPort, EServerMode eServerMode, const char *pchVersionString )
 {
     PRINT_DEBUG("%X %hu %hu %hu %u %s", unIP, usPort, usGamePort, usQueryPort, eServerMode, pchVersionString);
+    steamclient_shutdown_complete.store(false);
     // call this first since it loads old interfaces
     Steam_Client* client = get_steam_client();
     if (!server_steam_pipe) {
@@ -1319,6 +1331,7 @@ STEAMAPI_API void SteamGameServer_Shutdown()
 STEAMAPI_API void SteamGameServer_RunCallbacks()
 {
     // PRINT_DEBUG_ENTRY();
+    if (!steamclient_instance) return;
     get_steam_client()->RunCallbacks(false, !is_nosteam_server);
 }
 
@@ -1668,6 +1681,7 @@ STEAMCLIENT_API steam_bool Steam_GetAPICallResult( HSteamPipe hSteamPipe, SteamA
 STEAMCLIENT_API void* CreateInterface( const char *pName, int *pReturnCode )
 {
     PRINT_DEBUG("%s %p", pName, pReturnCode);
+    steamclient_shutdown_complete.store(false);
     auto ptr = create_client_interface(pName);
     if (pReturnCode) {
         // https://github.com/ValveSoftware/source-sdk-2013/blob/57a8b644af418c691f1fba45791019cf2367dedd/src/public/tier1/interface.h#L156-L160

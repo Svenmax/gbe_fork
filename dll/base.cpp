@@ -16,10 +16,9 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/base.h"
-#include "dll/networking_patch.h"
+#include "patches/binary_patch_engine.h"
+#include "diag/gbe_diag_log.h"
 #include "dll/settings_parser.h"
-
-#include <cstdio>
 
 #ifndef EMU_RELEASE_BUILD
 #include "dbg_log/dbg_log.hpp"
@@ -40,13 +39,37 @@ dbg_log dbg_logger(get_full_program_path() + "STEAM_LOG_" + std::to_string(commo
 
 static void GBE_LogDllBootstrap(const char *message)
 {
-    FILE *file = std::fopen("C:\\Users\\Public\\gbe_gc_debug.log", "a");
-    if (!file)
-        return;
-
-    std::fprintf(file, "%s\n", message ? message : "DLL LOADED SUCCESSFULLY");
-    std::fclose(file);
+    GBE_DIAG_INFO("DLL_BOOTSTRAP", "%s", message ? message : "DLL LOADED SUCCESSFULLY");
 }
+
+#ifndef EMU_RELEASE_BUILD
+static void GBE_WriteLoaderSafeBootstrapTrace(const char *line)
+{
+    if (!line || !line[0]) return;
+    const DWORD saved_err = ::GetLastError();
+    HANDLE hFile = ::CreateFileW(
+        L"C:\\Users\\Public\\gbe_dll_load.log",
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (hFile != INVALID_HANDLE_VALUE) {
+        DWORD len = 0;
+        while (line[len] != '\0') {
+            ++len;
+        }
+        DWORD written = 0;
+        (void)::WriteFile(hFile, line, len, &written, nullptr);
+        ::CloseHandle(hFile);
+    }
+    ::SetLastError(saved_err);
+}
+#else
+#define GBE_WriteLoaderSafeBootstrapTrace(line) ((void)0)
+#endif
 
 void randombytes(char *buf, size_t size)
 {
@@ -680,30 +703,14 @@ HINTERNET WINAPI Mine_WinHttpOpenRequest(
 
 
 static bool network_functions_attached = false;
-BOOL WINAPI DllMain( HINSTANCE, DWORD dwReason, LPVOID )
+BOOL WINAPI DllMain( HINSTANCE, DWORD dwReason, LPVOID lpvReserved )
 {
     switch ( dwReason ) {
         case DLL_PROCESS_ATTACH:
-            GBE_LogDllBootstrap("DLL LOADED SUCCESSFULLY");
+            GBE_WriteLoaderSafeBootstrapTrace("experimental DLL_PROCESS_ATTACH\r\n");
             PRINT_DEBUG("experimental DLL_PROCESS_ATTACH");
-            
-            // 测试：创建一个简单的标记文件，确认代码被执行
-            {
-                FILE* test = std::fopen("gbe_patch_called.txt", "w");
-                if (test) {
-                    std::fprintf(test, "NetworkingPatch::ApplyAll() is about to be called\n");
-                    std::fclose(test);
-                }
-            }
-            
-            // Apply Dota 2 LAN patch for steamnetworkingsockets (cross-platform)
-            NetworkingPatch::ApplyAll();
-            
-            // Apply VAC secure flag patch for client.dll (fixes lobby invite decline)
-            NetworkingPatch::ApplyVACPatch();
-
-            // Apply HLTV relay password bypass for LAN spectating
-            NetworkingPatch::ApplyHLTVPatch();
+            // NOTE: Never spawn std::thread inside DllMain (Windows Loader Lock hazard).
+            // Runtime memory patches are scheduled safely in get_steam_client() once Steam API initializes.
             
             if (!settings_disable_lan_only()) {
                 PRINT_DEBUG("Hooking lan only functions");
@@ -730,6 +737,7 @@ BOOL WINAPI DllMain( HINSTANCE, DWORD dwReason, LPVOID )
 
         case DLL_PROCESS_DETACH:
             PRINT_DEBUG("experimental DLL_PROCESS_DETACH");
+            gbe::patches::ShutdownRuntimePatches(lpvReserved != nullptr);
             if (network_functions_attached) {
                 DetourTransactionBegin();
                 DetourUpdateThread( GetCurrentThread() );
@@ -761,22 +769,13 @@ struct CppRuntimeTrick {
     CppRuntimeTrick()
     {
         PRINT_DEBUG_ENTRY();
-        
-        // Apply Dota 2 LAN patch for steamnetworkingsockets (cross-platform)
-        NetworkingPatch::ApplyAll();
-        
-        // Apply VAC secure flag patch for client.dll (fixes lobby invite decline)
-        NetworkingPatch::ApplyVACPatch();
-
-        // Apply HLTV relay password bypass for LAN spectating
-        NetworkingPatch::ApplyHLTVPatch();
-        
         load_dlls();
     }
 
     ~CppRuntimeTrick()
     {
         PRINT_DEBUG_ENTRY();
+        gbe::patches::ShutdownRuntimePatches(false);
         unload_dlls();
     }
 } static g_cpp_rt{};
@@ -790,6 +789,30 @@ void set_whitelist_ips(uint32_t *from, uint32_t *to, unsigned num_ips)
 #endif // __WINDOWS__
 
 #else
+
+#if defined(__WINDOWS__) && !defined(LOBBY_CONNECT)
+BOOL WINAPI DllMain( HINSTANCE, DWORD dwReason, LPVOID lpvReserved )
+{
+    switch ( dwReason ) {
+        case DLL_PROCESS_ATTACH:
+            GBE_WriteLoaderSafeBootstrapTrace("regular DLL_PROCESS_ATTACH\r\n");
+        break;
+
+        case DLL_PROCESS_DETACH:
+            gbe::patches::ShutdownRuntimePatches(lpvReserved != nullptr);
+        break;
+    }
+
+    return TRUE;
+}
+#else
+struct RegularRuntimeCleanup {
+    ~RegularRuntimeCleanup()
+    {
+        gbe::patches::ShutdownRuntimePatches(false);
+    }
+} static g_regular_rt_cleanup{};
+#endif // __WINDOWS__
 
 void set_whitelist_ips(uint32_t *from, uint32_t *to, unsigned num_ips)
 {

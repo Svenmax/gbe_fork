@@ -22,6 +22,10 @@ void dbg_log::open()
 		const auto fsp = std::filesystem::u8path(filepath);
 #if defined(__WINDOWS__)
 		out_file = _wfopen(fsp.c_str(), L"at");
+		if (!out_file) {
+			const auto fallback = std::filesystem::path(L"C:\\Users\\Public") / fsp.filename();
+			out_file = _wfopen(fallback.c_str(), L"at");
+		}
 #else
 		out_file = std::fopen(fsp.c_str(), "a");
 #endif

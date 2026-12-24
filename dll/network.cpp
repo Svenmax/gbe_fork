@@ -30,6 +30,25 @@ static uint32_t upper_range_ips[MAX_BROADCASTS];
 
 #define MAX_UDP_SIZE 16384
 
+#include "dll/lan_ip_filter.h"
+
+static inline bool is_poison_lan_announce_ipv4(uint32 host_order_ip) noexcept
+{
+    return ::gbe::net::IsPoisonLanAnnounceIPv4(host_order_ip);
+}
+
+namespace {
+
+struct PeerOwnIpTrackerState {
+    bool own_ip_remote_verified = false;
+    std::map<uint64, std::vector<uint32>> peer_reported_own_ips;
+};
+
+std::mutex g_peer_own_ip_mutex;
+std::map<const Networking *, PeerOwnIpTrackerState> g_peer_own_ip_states;
+
+} // namespace
+
 #if defined(STEAM_WIN32)
 
 static void get_broadcast_info(uint16 port)
@@ -62,6 +81,9 @@ static void get_broadcast_info(uint16 port)
                 pAdapter->FirstUnicastAddress->OnLinkPrefixLength <= 32) {
                 sockaddr_in *addr_ptr = (sockaddr_in *)(pAdapter->FirstUnicastAddress->Address.lpSockaddr);
                 uint32 iface_ip = ntohl(addr_ptr->sin_addr.s_addr);
+                if (is_poison_lan_announce_ipv4(iface_ip)) {
+                    continue;
+                }
 
                 ULONG prefix = pAdapter->FirstUnicastAddress->OnLinkPrefixLength;
                 uint32 subnet_mask = (prefix == 0) ? 0 : (0xFFFFFFFFu << (32 - prefix));
@@ -119,15 +141,38 @@ static void get_broadcast_info(uint16 port)
     int i, count = ifconf.ifc_len / sizeof(struct ifreq);
 
     for (i = 0; i < count; i++) {
-        /* there are interfaces with are incapable of broadcast */
-        if (ioctl(sock, SIOCGIFBRDADDR, &i_faces[i]) < 0)
+        struct ifreq addr_req = i_faces[i];
+        if (ioctl(sock, SIOCGIFADDR, &addr_req) != 0 || addr_req.ifr_addr.sa_family != AF_INET) {
             continue;
-
-        /* moot check: only AF_INET returned (backwards compat.) */
-        if (i_faces[i].ifr_broadaddr.sa_family != AF_INET)
+        }
+        const auto *unicast4 = reinterpret_cast<const struct sockaddr_in *>(&addr_req.ifr_addr);
+        const uint32 iface_ip = ntohl(unicast4->sin_addr.s_addr);
+        if (is_poison_lan_announce_ipv4(iface_ip)) {
             continue;
+        }
 
-        struct sockaddr_in *sock4 = (struct sockaddr_in *)&i_faces[i].ifr_broadaddr;
+        uint32 mask_host = 0xFFFFFF00u;
+        struct ifreq mask_req = i_faces[i];
+        if (ioctl(sock, SIOCGIFNETMASK, &mask_req) == 0 && mask_req.ifr_netmask.sa_family == AF_INET) {
+            const auto *mask4 = reinterpret_cast<const struct sockaddr_in *>(&mask_req.ifr_netmask);
+            if (mask4->sin_addr.s_addr != 0) {
+                mask_host = ntohl(mask4->sin_addr.s_addr);
+            }
+        }
+
+        uint32 bcast_net = 0;
+        if (ioctl(sock, SIOCGIFBRDADDR, &i_faces[i]) == 0 && i_faces[i].ifr_broadaddr.sa_family == AF_INET) {
+            const auto *sock4 = reinterpret_cast<const struct sockaddr_in *>(&i_faces[i].ifr_broadaddr);
+            bcast_net = sock4->sin_addr.s_addr;
+        }
+        // Layer-3 TUN virtual interfaces (EasyTier, WireGuard, Tailscale, n2n) are IFF_POINTOPOINT
+        // and return 0 (or unicast) for SIOCGIFBRDADDR; compute subnet broadcast (iface_ip | ~mask) like Windows.
+        if ((bcast_net == 0 || ntohl(bcast_net) == iface_ip) && mask_host != 0xFFFFFFFFu) {
+            bcast_net = htonl(iface_ip | ~mask_host);
+        }
+        if (bcast_net == 0) {
+            continue;
+        }
 
         if (number_broadcasts >= MAX_BROADCASTS) {
             close(sock);
@@ -135,13 +180,10 @@ static void get_broadcast_info(uint16 port)
         }
 
         IP_PORT *ip_port = &broadcasts[number_broadcasts];
-        ip_port->ip = sock4->sin_addr.s_addr;
-
-        if (ip_port->ip == 0) {
-            continue;
-        }
-
+        ip_port->ip = bcast_net;
         ip_port->port = port;
+        lower_range_ips[number_broadcasts] = htonl(iface_ip & mask_host);
+        upper_range_ips[number_broadcasts] = bcast_net;
         number_broadcasts++;
     }
 
@@ -309,7 +351,7 @@ static bool send_broadcasts(sock_t sock, uint16 port, char *data, unsigned long 
     main_broadcast.port = port;
     int ret = send_packet_to(sock, main_broadcast, data, length);
 
-    if (!number_broadcasts)
+    if (number_broadcasts <= 0 && (!custom_broadcasts || custom_broadcasts->empty()))
         return false;
 
     for (int i = 0; i < number_broadcasts; i++) {
@@ -660,19 +702,57 @@ bool Networking::handle_announce(Common_Message *msg, IP_PORT ip_port)
     }
 
     PRINT_DEBUG("Handle Announce: %u, " "%" PRIu64 ", %u, %u", conn->appid, msg->source_id(), msg->announce().appid(), msg->announce().type());
-    conn->tcp_ip_port = ip_port;
-    conn->tcp_ip_port.port = htons(msg->announce().tcp_port());
+    if (!conn->connected || conn->tcp_ip_port.ip == 0 || conn->tcp_ip_port.ip == ip_port.ip) {
+        conn->tcp_ip_port = ip_port;
+        conn->tcp_ip_port.port = htons(msg->announce().tcp_port());
+    }
     conn->appid = msg->announce().appid();
 
     for (int i = 0; i < msg->announce().ids_size(); ++i) {
         add_id_connection(conn, (uint64) msg->announce().ids(i));
     }
 
+    const CSteamID sender_steam_id((uint64)msg->source_id());
+    const bool is_self_announce = (std::find(ids.begin(), ids.end(), sender_steam_id) != ids.end());
+
     for (int i = 0; i < msg->announce().peers_size(); ++i) {
         CSteamID search_id((uint64)msg->announce().peers(i).id());
         auto id_temp = std::find(ids.begin(), ids.end(), search_id);
         if (id_temp != ids.end()) {
-            own_ip = ntohl(msg->announce().peers(i).ip());
+            const uint32 candidate_ip = ntohl(msg->announce().peers(i).ip());
+            if (!is_poison_lan_announce_ipv4(candidate_ip)) {
+                bool remote_verified_now = false;
+                {
+                    std::lock_guard<std::mutex> tracker_lock(g_peer_own_ip_mutex);
+                    PeerOwnIpTrackerState &tracker = g_peer_own_ip_states[this];
+                    if (!is_self_announce) {
+                        std::vector<uint32> &per_peer = tracker.peer_reported_own_ips[sender_steam_id.ConvertToUint64()];
+                        if (std::find(per_peer.begin(), per_peer.end(), candidate_ip) == per_peer.end()) {
+                            per_peer.push_back(candidate_ip);
+                        }
+                        if (!tracker.own_ip_remote_verified || is_poison_lan_announce_ipv4(own_ip)) {
+                            own_ip = candidate_ip;
+                            tracker.own_ip_remote_verified = true;
+                        } else if (own_ip != candidate_ip && candidate_ip == getPrimaryLocalIPv4()) {
+                            own_ip = candidate_ip;
+                        }
+                        remote_verified_now = true;
+                    } else if (!tracker.own_ip_remote_verified) {
+                        if (is_poison_lan_announce_ipv4(own_ip)) {
+                            own_ip = candidate_ip;
+                        } else if (own_ip != candidate_ip && candidate_ip == getPrimaryLocalIPv4()) {
+                            own_ip = candidate_ip;
+                        }
+                    }
+                }
+                if (remote_verified_now) {
+                    std::lock_guard<std::recursive_mutex> lock(mutex);
+                    if (std::find(peer_verified_own_ips.begin(), peer_verified_own_ips.end(), candidate_ip) ==
+                        peer_verified_own_ips.end()) {
+                        peer_verified_own_ips.push_back(candidate_ip);
+                    }
+                }
+            }
         }
 
         Connection *conn = find_connection((uint64)msg->announce().peers(i).id(), msg->announce().peers(i).appid());
@@ -711,7 +791,9 @@ bool Networking::handle_announce(Common_Message *msg, IP_PORT ip_port)
             delete[] buffer;
         }
     } else if (msg->announce().type() == Announce::PONG) {
-        conn->udp_ip_port = ip_port;
+        if (!conn->udp_pinged || !conn->connected || conn->udp_ip_port.ip == 0 || conn->udp_ip_port.ip == ip_port.ip) {
+            conn->udp_ip_port = ip_port;
+        }
         conn->udp_pinged = true;
     }
 
@@ -843,6 +925,11 @@ Networking::Networking(CSteamID id, uint32 appid, uint16 port, std::set<IP_PORT>
 
 Networking::~Networking()
 {
+    {
+        std::lock_guard<std::mutex> tracker_lock(g_peer_own_ip_mutex);
+        g_peer_own_ip_states.erase(this);
+    }
+
     for (auto &c : connections) {
         kill_tcp_socket(c.tcp_socket_incoming);
         kill_tcp_socket(c.tcp_socket_outgoing);
@@ -867,6 +954,9 @@ Common_Message Networking::create_announce(bool request)
     } else {
         announce->set_type(Announce::PONG);
         for (auto &conn: connections) {
+            if (conn.ids.empty() || std::find(ids.begin(), ids.end(), conn.ids[0]) != ids.end()) {
+                continue;
+            }
             PRINT_DEBUG("Connection %u %llu %u", conn.udp_pinged, conn.ids[0].ConvertToUint64(), conn.appid);
             if (conn.udp_pinged) {
                 Announce_Other_Peers *peer = announce->add_peers();
@@ -1191,6 +1281,9 @@ bool Networking::sendToIPPort(Common_Message *msg, uint32 ip, uint16 port, bool 
 uint32 Networking::getIP(CSteamID id)
 {
     Connection *conn = find_connection(id, this->appid);
+    if (!conn) {
+        conn = find_connection(id, 0);
+    }
     if (conn) {
         return ntohl(conn->tcp_ip_port.ip);
     }
@@ -1355,6 +1448,114 @@ void Networking::rmCallback(Callback_Ids id, CSteamID steam_id, void (*message_c
 uint32 Networking::getOwnIP()
 {
     return own_ip;
+}
+
+std::vector<uint32> Networking::getPeerVerifiedOwnIPs()
+{
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    return peer_verified_own_ips;
+}
+
+uint32 Networking::getPrimaryLocalIPv4()
+{
+    run_at_startup();
+    char host_buf[256]{};
+    if (gethostname(host_buf, sizeof(host_buf) - 1) != 0 || host_buf[0] == '\0')
+        return 0u;
+
+    struct addrinfo hints{};
+    hints.ai_family = AF_INET;
+    struct addrinfo *result = nullptr;
+    uint32 primary_ip = 0u;
+    if (getaddrinfo(host_buf, nullptr, &hints, &result) == 0 && result) {
+        for (struct addrinfo *res = result; res != nullptr; res = res->ai_next) {
+            if (res->ai_family == AF_INET && res->ai_addr) {
+                const auto *ipv4 = reinterpret_cast<const struct sockaddr_in *>(res->ai_addr);
+                uint32 raw_ip = 0;
+                std::memcpy(&raw_ip, &ipv4->sin_addr, sizeof(raw_ip));
+                const uint32 host_ip = ntohl(raw_ip);
+                if (!is_poison_lan_announce_ipv4(host_ip)) {
+                    primary_ip = host_ip;
+                    break;
+                }
+            }
+        }
+        freeaddrinfo(result);
+    }
+    return primary_ip;
+}
+
+uint32 GBE_GetLocalIPv4ForRemoteAddress(uint32 remote_host_order_ip)
+{
+    if (is_poison_lan_announce_ipv4(remote_host_order_ip))
+        return 0u;
+
+    run_at_startup();
+    sock_t sock = static_cast<sock_t>(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+    if (!is_socket_valid(sock)) {
+        reset_last_error();
+        return 0u;
+    }
+
+    struct sockaddr_in remote_addr{};
+    remote_addr.sin_family = AF_INET;
+    remote_addr.sin_addr.s_addr = htonl(remote_host_order_ip);
+    remote_addr.sin_port = htons(27015u);
+
+    uint32 local_ip = 0u;
+    if (connect(sock, reinterpret_cast<const struct sockaddr *>(&remote_addr), sizeof(remote_addr)) == 0) {
+        struct sockaddr_in local_addr{};
+#if defined(STEAM_WIN32)
+        int addrlen = static_cast<int>(sizeof(local_addr));
+#else
+        socklen_t addrlen = static_cast<socklen_t>(sizeof(local_addr));
+#endif
+        if (getsockname(sock, reinterpret_cast<struct sockaddr *>(&local_addr), &addrlen) == 0 &&
+            local_addr.sin_family == AF_INET) {
+            const uint32 candidate = ntohl(local_addr.sin_addr.s_addr);
+            if (!is_poison_lan_announce_ipv4(candidate)) {
+                local_ip = candidate;
+            }
+        }
+    }
+
+    kill_socket(sock);
+    reset_last_error();
+    return local_ip;
+}
+
+std::vector<uint32> GBE_GetLocalIPv4CandidatesForPeer(Networking *network, uint64 peer_steam_id)
+{
+    std::vector<uint32> result;
+    if (!network || peer_steam_id == 0ull)
+        return result;
+
+    {
+        std::lock_guard<std::mutex> tracker_lock(g_peer_own_ip_mutex);
+        auto net_it = g_peer_own_ip_states.find(network);
+        if (net_it != g_peer_own_ip_states.end()) {
+            auto peer_it = net_it->second.peer_reported_own_ips.find(peer_steam_id);
+            if (peer_it != net_it->second.peer_reported_own_ips.end()) {
+                for (uint32 ip : peer_it->second) {
+                    if (!is_poison_lan_announce_ipv4(ip) &&
+                        std::find(result.begin(), result.end(), ip) == result.end()) {
+                        result.push_back(ip);
+                    }
+                }
+            }
+        }
+    }
+
+    const uint32 remote_ip = network->getIP(CSteamID((uint64)peer_steam_id));
+    if (!is_poison_lan_announce_ipv4(remote_ip)) {
+        const uint32 routed_local_ip = GBE_GetLocalIPv4ForRemoteAddress(remote_ip);
+        if (!is_poison_lan_announce_ipv4(routed_local_ip) &&
+            std::find(result.begin(), result.end(), routed_local_ip) == result.end()) {
+            result.push_back(routed_local_ip);
+        }
+    }
+
+    return result;
 }
 
 void Networking::startQuery(IP_PORT ip_port)

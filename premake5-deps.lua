@@ -210,7 +210,8 @@ end
 ---------
 local deps_dir = _OPTIONS["deps-dir"]
 local third_party_dir = path.getabsolute('third-party')
-local third_party_deps_dir = path.join(third_party_dir, 'deps', os_iden)
+local host_iden = (os.host() == 'windows') and 'win' or 'linux'
+local third_party_deps_dir = path.join(third_party_dir, 'deps', host_iden)
 local third_party_common_dir = path.join(third_party_dir, 'deps', 'common')
 local extractor = os.realpath(path.join(third_party_deps_dir, '7za', '7za'))
 local mycmake = os.realpath(path.join(third_party_deps_dir, 'cmake', 'bin', 'cmake'))
@@ -295,7 +296,7 @@ local function cmake_build(dep_folder, is_32, extra_cmd_defs, c_flags_init, cxx_
 
     -- c/cxx init flags based on arch/action
     if string.match(_ACTION, 'gmake.*') then
-        if is_32 then
+        if is_32 and not (os.host() == 'linux' and os.target() == 'windows') then
             table.insert(all_cflags_init, '-m32')
             table.insert(all_cxxflags_init, '-m32')
         end
@@ -339,6 +340,54 @@ local function cmake_build(dep_folder, is_32, extra_cmd_defs, c_flags_init, cxx_
             table.insert(all_cxxflags_init, cval)
         end
     end
+    -- write toolchain file
+    local toolchain_file_content = ''
+    if _OPTIONS["cmake-toolchain"] then
+        toolchain_file_content = 'include(' .. _OPTIONS["cmake-toolchain"] .. ')\n\n'
+    elseif os.host() == 'linux' and os.target() == 'windows' and string.match(_ACTION, 'gmake.*') then
+        local shim_dir = path.getabsolute(path.join('build', 'deps', 'win', 'mingw_case_shims'), _MAIN_SCRIPT_DIR)
+        os.mkdir(path.join(shim_dir, 'GL'))
+        local case_shims = {
+            ['Windows.h']           = 'windows.h',
+            ['Winsock2.h']          = 'winsock2.h',
+            ['WinSock2.h']          = 'winsock2.h',
+            ['WS2tcpip.h']          = 'ws2tcpip.h',
+            ['TlHelp32.h']          = 'tlhelp32.h',
+            ['Psapi.h']             = 'psapi.h',
+            ['DbgHelp.h']           = 'dbghelp.h',
+            ['ShlObj.h']            = 'shlobj.h',
+            ['Shlwapi.h']           = 'shlwapi.h',
+            ['Iphlpapi.h']          = 'iphlpapi.h',
+            ['Bcrypt.h']            = 'bcrypt.h',
+            ['BCrypt.h']            = 'bcrypt.h',
+            ['WinHttp.h']           = 'winhttp.h',
+            ['D3D11.h']             = 'd3d11.h',
+            ['DXGI.h']              = 'dxgi.h',
+            ['AudioSessionTypes.h'] = 'audiosessiontypes.h',
+            ['GL/GL.h']             = 'GL/gl.h',
+        }
+        for mixed_name, lower_name in pairs(case_shims) do
+            io.writefile(path.join(shim_dir, mixed_name), '#include <' .. lower_name .. '>\n')
+        end
+        table.insert(all_cflags_init, '-idirafter ' .. shim_dir)
+        table.insert(all_cxxflags_init, '-idirafter ' .. shim_dir)
+
+        local mingw_triple = is_32 and 'i686-w64-mingw32' or 'x86_64-w64-mingw32'
+        local mingw_proc = is_32 and 'i686' or 'x86_64'
+        toolchain_file_content = table.concat({
+            'set(CMAKE_SYSTEM_NAME Windows)',
+            'set(CMAKE_SYSTEM_PROCESSOR ' .. mingw_proc .. ')',
+            'set(CMAKE_C_COMPILER ' .. mingw_triple .. '-gcc)',
+            'set(CMAKE_CXX_COMPILER ' .. mingw_triple .. '-g++)',
+            'set(CMAKE_RC_COMPILER ' .. mingw_triple .. '-windres)',
+            'set(CMAKE_FIND_ROOT_PATH /usr/' .. mingw_triple .. ')',
+            'set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)',
+            'set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)',
+            'set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)',
+            '',
+        }, '\n') .. '\n'
+    end
+
     -- convert to space-delimited str
     local cflags_init_str = ''
     if #all_cflags_init > 0 then
@@ -348,17 +397,11 @@ local function cmake_build(dep_folder, is_32, extra_cmd_defs, c_flags_init, cxx_
     if #all_cxxflags_init > 0 then
         cxxflags_init_str = table.concat(all_cxxflags_init, " ")
     end
-
-    -- write toolchain file
-    local toolchain_file_content = ''
-    if _OPTIONS["cmake-toolchain"] then
-        toolchain_file_content = 'include(' .. _OPTIONS["cmake-toolchain"] .. ')\n\n'
-    end
     if #cflags_init_str > 0 then
-        toolchain_file_content = toolchain_file_content .. 'set(CMAKE_C_FLAGS_INIT "' .. cflags_init_str .. '" )\n'
+        toolchain_file_content = toolchain_file_content .. 'set(CMAKE_C_FLAGS_INIT "${CMAKE_C_FLAGS_INIT} ' .. cflags_init_str .. '" )\n'
     end
     if #cxxflags_init_str > 0 then
-        toolchain_file_content = toolchain_file_content .. 'set(CMAKE_CXX_FLAGS_INIT "' .. cxxflags_init_str .. '" )\n'
+        toolchain_file_content = toolchain_file_content .. 'set(CMAKE_CXX_FLAGS_INIT "${CMAKE_CXX_FLAGS_INIT} ' .. cxxflags_init_str .. '" )\n'
     end
     if string.match(_ACTION, 'vs.+') then -- because libssq doesn't care about CMAKE_C/XX_FLAGS_INIT
         toolchain_file_content = toolchain_file_content .. 'set(CMAKE_C_FLAGS_RELEASE  "${CMAKE_C_FLAGS_RELEASE} /MT /D_MT" ) \n'
@@ -549,6 +592,8 @@ end
 if _OPTIONS["build-zlib"] or _OPTIONS["all-build"] then
     local zlib_common_defs = {
         "ZLIB_BUILD_EXAMPLES=OFF",
+        "ZLIB_BUILD_TESTING=OFF",
+        "ZLIB_BUILD_SHARED=OFF",
     }
     if _OPTIONS["32-build"] then
         cmake_build('zlib', true, zlib_common_defs)
@@ -716,11 +761,12 @@ if _OPTIONS["build-curl"] or _OPTIONS["all-build"] then
 end
 
 if _OPTIONS["build-protobuf"] or _OPTIONS["all-build"] then
+    local is_linux_to_win_cross = (os.host() == 'linux' and os.target() == 'windows')
     local proto_common_defs = {
         "ABSL_PROPAGATE_CXX_STD=ON",
         "protobuf_BUILD_PROTOBUF_BINARIES=ON",
-        "protobuf_BUILD_PROTOC_BINARIES=ON",
-        "protobuf_BUILD_LIBPROTOC=ON",
+        "protobuf_BUILD_PROTOC_BINARIES=" .. (is_linux_to_win_cross and "OFF" or "ON"),
+        "protobuf_BUILD_LIBPROTOC=" .. (is_linux_to_win_cross and "OFF" or "ON"),
         "protobuf_BUILD_LIBUPB=ON",
         "protobuf_BUILD_TESTS=OFF",
         "protobuf_BUILD_EXAMPLES=OFF",
@@ -760,8 +806,13 @@ if _OPTIONS["build-ingame_overlay"] or _OPTIONS["all-build"] then
         'INGAMEOVERLAY_DYNAMIC_RUNTIME=OFF',
         --'USE_MSVC_RUNTIME_LIBRARY_DLL=OFF', -- Should we?
     }
-    -- fix missing standard include/header file for gcc/clang
+    -- fix missing standard include/header file for gcc/clang/msvc
     local ingame_overlay_fixes = {}
+    if string.match(_ACTION, 'vs.+') then
+        table.insert(ingame_overlay_fixes, '/FIcstdint')
+    else
+        table.insert(ingame_overlay_fixes, '-include cstdint')
+    end
     if string.match(_ACTION, 'gmake.*') then
         -- MinGW fixes
         if os.target() == 'windows' then

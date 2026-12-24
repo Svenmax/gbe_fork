@@ -45,18 +45,18 @@ chmod 777 "$premake_exe"
 # build deps
 if [[ $BUILD_DEPS = 1 ]]; then
   export CMAKE_GENERATOR="Unix Makefiles"
-  "$premake_exe" --file="premake5-deps.lua" --all-ext --all-build --64-build --32-build --verbose --clean --j=$build_threads --os=linux gmake2 || {
+  "$premake_exe" --file="premake5-deps.lua" --all-ext --all-build --64-build --32-build --verbose --clean --j=$build_threads --os=linux gmake || {
     exit 1;
   }
 fi
 
 if [[ $GEN_PROJECT = 1 ]]; then
-  "$premake_exe" --genproto --os=linux gmake2 || {
+  "$premake_exe" --genproto --os=linux gmake || {
     exit 1;
   }
 fi
 
-pushd ./"build/project/gmake2/linux"
+pushd ./"build/project/gmake/linux"
 
 # you can select individual or all
 

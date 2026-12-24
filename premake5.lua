@@ -162,9 +162,29 @@ local function genproto()
 
     local out_dir = 'proto_gen/' .. os_iden
     local out_dir_tf2 = out_dir .. "/tf2"
+    local out_dir_dota = out_dir .. "/dota"
+    local out_dir_csgo = out_dir .. "/csgo"
 
+    local use_native_linux_protoc = false
     if os.target() == "windows" then
-        protoc_exe = protoc_exe .. '.exe'
+        if os.host() == "linux" then
+            local host_protoc_64 = path.getabsolute('build/deps/linux/gmake/protobuf/install64/bin/protoc', _MAIN_SCRIPT_DIR)
+            local host_protoc_32 = path.getabsolute('build/deps/linux/gmake/protobuf/install32/bin/protoc', _MAIN_SCRIPT_DIR)
+            if os.isfile(host_protoc_64) then
+                protoc_exe = host_protoc_64
+                use_native_linux_protoc = true
+            elseif os.isfile(host_protoc_32) then
+                protoc_exe = host_protoc_32
+                use_native_linux_protoc = true
+            elseif os.isfile('/usr/bin/protoc') then
+                protoc_exe = '/usr/bin/protoc'
+                use_native_linux_protoc = true
+            else
+                protoc_exe = protoc_exe .. '.exe'
+            end
+        else
+            protoc_exe = protoc_exe .. '.exe'
+        end
     end
 
     if not os.isfile(protoc_exe) then
@@ -173,19 +193,15 @@ local function genproto()
     end
 
     print("Generating from .proto file!")
-    local ok_mk, err_mk = os.mkdir(out_dir)
-    if not ok_mk then
-        error("Error: " .. err_mk)
-        return
+    for _, dir_to_make in ipairs({out_dir, out_dir_tf2, out_dir_dota, out_dir_csgo}) do
+        local ok_mk, err_mk = os.mkdir(dir_to_make)
+        if not ok_mk then
+            error("Error: " .. err_mk)
+            return
+        end
     end
 
-    local ok_mk, err_mk = os.mkdir(out_dir_tf2)
-    if not ok_mk then
-        error("Error: " .. err_mk)
-        return
-    end
-
-    if os.target() == "linux" then
+    if os.target() == "linux" or use_native_linux_protoc then
         local ok_chmod, err_chmod = os.chmod(protoc_exe, "777")
         if not ok_chmod then
             error("Error: " .. err_chmod)
@@ -193,7 +209,7 @@ local function genproto()
         end
     end
 
-    if (os.host() == "linux" and os.target() == "windows") then
+    if (os.host() == "linux" and os.target() == "windows" and not use_native_linux_protoc) then
         protoc_exe = 'wine ' .. protoc_exe
     end
 
@@ -201,6 +217,12 @@ local function genproto()
         return
     end
     if not os.execute(protoc_exe .. ' dll/gc_tf2/*.proto -I./dll/gc_steam -I./dll/gc_tf2 --cpp_out=' .. out_dir_tf2 ) then
+        return
+    end
+    if not os.execute(protoc_exe .. ' dll/gc_dota/*.proto -I./dll/gc_dota --cpp_out=' .. out_dir_dota ) then
+        return
+    end
+    if not os.execute(protoc_exe .. ' dll/gc_csgo/*.proto -I./dll/gc_csgo --cpp_out=' .. out_dir_csgo ) then
         return
     end
     return os.execute(protoc_exe .. ' dll/net.proto -I./dll/ --cpp_out=' .. out_dir)
@@ -306,7 +328,7 @@ if os.target() == 'windows' then
 end
 
 local sdl_name = 'SDL3'
-if os.target() == 'windows' then
+if os.target() == 'windows' and not (_ACTION and string.match(_ACTION, 'gmake.*')) then
     sdl_name = 'SDL3-static'
 end
 
@@ -417,20 +439,28 @@ table_append(deps_link, {
 })
 
 local common_link_win = {
-    -- os specific
-    "Ws2_32"   .. static_postfix,
-    "Iphlpapi" .. static_postfix,
-    "Wldap32"  .. static_postfix,
-    "Winmm"    .. static_postfix,
-    "Bcrypt"   .. static_postfix,
-    "Dbghelp"  .. static_postfix,
+    -- os specific (lowercase for Linux MinGW-w64 case-sensitive filesystem compatibility)
+    "ws2_32"   .. static_postfix,
+    "iphlpapi" .. static_postfix,
+    "wldap32"  .. static_postfix,
+    "winmm"    .. static_postfix,
+    "bcrypt"   .. static_postfix,
+    "dbghelp"  .. static_postfix,
     "ntdll"    .. static_postfix,
+    "ole32"    .. static_postfix,
+    "oleaut32" .. static_postfix,
+    "uuid"     .. static_postfix,
+    "setupapi" .. static_postfix,
+    "imm32"    .. static_postfix,
+    "version"  .. static_postfix,
+    "winhttp"  .. static_postfix,
+    "crypt32"  .. static_postfix,
     -- gamepad
-    "Xinput"   .. static_postfix,
+    "xinput"   .. static_postfix,
     -- imgui / overlay
-    "Gdi32"    .. static_postfix,
-    "Dwmapi"   .. static_postfix,
-    "OpenGL32" .. static_postfix,
+    "gdi32"    .. static_postfix,
+    "dwmapi"   .. static_postfix,
+    "opengl32" .. static_postfix,
 }
 -- add deps to win
 table_append(common_link_win, deps_link)
@@ -652,6 +682,16 @@ filter {} -- reset the filter and remove all active keywords
 -- MinGw on Windows
 -- common compiler/linker options: source: https://gcc.gnu.org/onlinedocs/gcc/Cygwin-and-MinGW-Options.html
 ---------
+if os.host() == "linux" then
+    local win_shim_dir = path.getabsolute(path.join('build', 'deps', 'win', 'mingw_case_shims'), _MAIN_SCRIPT_DIR)
+    filter { "system:windows", "action:gmake*" }
+        buildoptions { "-idirafter " .. win_shim_dir }
+    filter { "system:windows", "action:gmake*", "platforms:x64" }
+        gccprefix "x86_64-w64-mingw32-"
+    filter { "system:windows", "action:gmake*", "platforms:x86" }
+        gccprefix "i686-w64-mingw32-"
+    filter {}
+end
 filter { "system:windows", "action:gmake*", }
     -- MinGw on Windows common defines
     -- MinGw on Windows doesn't have a definition for '_S_IFDIR' which is microsoft specific: https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/stat-functions
@@ -1158,7 +1198,7 @@ project "tool_lobby_connect"
     filter { "system:windows", }
         links {
             common_link_win,
-            'Comdlg32',
+            'comdlg32',
         }
 
     -- Linux libs to link
@@ -1280,6 +1320,51 @@ project "lib_game_overlay_renderer"
             "resources/win/game_overlay_renderer/64/resources.rc"
         }
 -- End lib_game_overlay_renderer
+
+
+-- Project test_gc_refactor
+---------
+project "test_gc_refactor"
+    kind "ConsoleApp"
+    location "%{wks.location}/%{prj.name}"
+    targetdir(path.join(build_dir, os_iden, _ACTION, "%{cfg.buildcfg}/tests/gc_refactor"))
+    targetname "test_gc_refactor_%{cfg.platform}"
+
+    filter {} -- reset the filter and remove all active keywords
+    defines {
+        "GBE_NO_PROTOBUF",
+    }
+    includedirs {
+        "dll",
+        "sdk",
+    }
+    files {
+        "dll/diag/gbe_diag_log.cpp",
+        "dll/diag/gbe_diag_log.h",
+        "dll/diag/gc_packet_recorder.cpp",
+        "dll/diag/gc_packet_recorder.h",
+        "dll/gc_common/gc_wire_envelope.cpp",
+        "dll/gc_common/gc_wire_envelope.h",
+        "dll/gc_common/gc_message_router.h",
+        "dll/gc_common/vpk_vdf_reader.cpp",
+        "dll/gc_common/vpk_vdf_reader.h",
+        "dll/dota2/econ_unlock_items.cpp",
+        "dll/dota2/econ_unlock_items.h",
+        "dll/dota2/dota_session_state.h",
+        "dll/dota2/dota_session_hub.cpp",
+        "dll/dota2/dota_session_hub.h",
+        "dll/patches/binary_patch_engine.cpp",
+        "dll/patches/binary_patch_engine.h",
+        "dll/game_profiles/app_profile_policy.cpp",
+        "dll/game_profiles/app_profile_policy.h",
+        "tests/gc_refactor/test_gc_refactor.cpp",
+    }
+    filter { "system:windows" }
+        links { "psapi" }
+    filter { "system:linux" }
+        links { "pthread", "dl" }
+    filter {}
+-- End test_gc_refactor
 
 
 
@@ -1416,7 +1501,7 @@ project "lib_steam_old"
     -- Windows libs to link
     filter {} -- reset the filter and remove all active keywords
     links {
-        'Ws2_32',
+        'ws2_32',
     }
 -- End lib_steam_old
 
@@ -1524,16 +1609,18 @@ project "test_crash_printer"
     filter {} -- reset the filter and remove all active keywords
     -- Windows libs
     links {
-        'Dbghelp',
+        'dbghelp',
     }
 
 
     -- post build
     ---------
     filter {} -- reset the filter and remove all active keywords
-    postbuildcommands {
-        '%[%{!cfg.buildtarget.abspath}]',
-    }
+    if os.host() == "windows" then
+        postbuildcommands {
+            '%[%{!cfg.buildtarget.abspath}]',
+        }
+    end
 -- End test_crash_printer
 
 end

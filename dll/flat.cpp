@@ -19,25 +19,18 @@
 #define STEAM_API_FUNCTIONS_IMPL
 #include "dll/dll.h"
 #include "steam/steam_api_flat.h"
-
-#include <cstdio>
+#include "diag/gbe_diag_log.h"
 
 static void GBE_LogFlatNetworkingUtilsTrace(const char *scope, ISteamNetworkingUtils *self, int value, int scope_type, int data)
 {
-    FILE *file = std::fopen("C:\\Users\\Public\\gbe_gc_debug.log", "a");
-    if (!file)
-        return;
-
-    std::fprintf(
-        file,
-        "[%s] self=%p value=%d scope=%d data=%d\n",
+    GBE_DIAG_TRACE(
         scope ? scope : "FLAT_NETUTILS",
-        self,
+        "self=%p value=%d scope=%d data=%d",
+        static_cast<const void *>(self),
         value,
         scope_type,
         data
     );
-    std::fclose(file);
 }
 
 STEAMAPI_API HSteamPipe SteamAPI_ISteamClient_CreateSteamPipe( ISteamClient* self )

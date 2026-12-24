@@ -159,7 +159,7 @@ static inline void reset_LastError()
 #define AS_STR(x) #x
 #define EXPAND_AS_STR(x) AS_STR(x)
 
-#if defined(__LINUX__) || defined(GNUC) || defined(__MINGW32__) || defined(__MINGW64__) // MinGw
+#if defined(__LINUX__) || defined(GNUC) || defined(__clang__) || defined(__MINGW32__) || defined(__MINGW64__)
     #define EMU_FUNC_NAME __PRETTY_FUNCTION__
 #else
     #define EMU_FUNC_NAME __FUNCTION__##"()"
