@@ -135,7 +135,7 @@ jobs:
         shell: "cmd"
         working-directory: "${{ github.workspace }}"
         run: |
-          "build\win\${{ env.PREMAKE_ACTION }}\${{ matrix.cfg }}\tests\gc_refactor\${{ matrix.prj }}_${{ matrix.arch }}.exe"
+          "build\win\${{ env.PREMAKE_ACTION }}\${{ matrix.cfg }}\tests\gc_refactor\${{ matrix.prj }}_${{ matrix.arch == 'Win32' && 'x86' || matrix.arch }}.exe"
 
       # upload artifact/package to github Actions
       - name: "Upload target package"
