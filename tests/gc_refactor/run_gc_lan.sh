@@ -15,6 +15,9 @@ fi
 
 "${isolate[@]}" "$work" "${LAN_ROUNDS:-1}" <<'LAN'
 set -euo pipefail
+# On hosted runners sudo resets the environment before dropping privileges.
+export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}"
+export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1}"
 unset GseSavePath
 export SteamAppId=570 SteamGameId=570
 cd "$1"

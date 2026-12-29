@@ -1335,6 +1335,34 @@ project "lib_game_overlay_renderer"
 -- End lib_game_overlay_renderer
 
 
+-- Native Windows CI builds the integration binary from the same regular sources.
+-- Linux and the Windows cross-build already reuse the production object files.
+if os.target() == "windows" then
+    project "test_gc_integration"
+        kind "ConsoleApp"
+        location "%{wks.location}/%{prj.name}"
+        targetdir(path.join(build_dir, os_iden, _ACTION, "%{cfg.buildcfg}/tests/gc_refactor"))
+        targetname "test_gc_integration_%{cfg.platform}"
+        files { common_files, "tests/gc_refactor/test_gc_integration.cpp" }
+        removefiles { detours_files, "dll/wrap.cpp" }
+        links { common_link_win }
+        filter { "platforms:x64" }
+            includedirs { x64_deps_include }
+            libdirs { x64_deps_libdir }
+        filter { "platforms:x86" }
+            includedirs { x32_deps_include }
+            libdirs { x32_deps_libdir }
+        filter {}
+
+    project "test_gc_library"
+        kind "ConsoleApp"
+        location "%{wks.location}/%{prj.name}"
+        targetdir(path.join(build_dir, os_iden, _ACTION, "%{cfg.buildcfg}/tests/gc_refactor"))
+        targetname "test_gc_library_%{cfg.platform}"
+        includedirs { "sdk" }
+        files { "tests/gc_refactor/test_gc_library.cpp" }
+end
+
 -- Project test_gc_refactor
 ---------
 project "test_gc_refactor"

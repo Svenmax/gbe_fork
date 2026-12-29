@@ -24,6 +24,18 @@ run_profiles() {
     done
 }
 
+if [[ ${1:-} == --native-windows ]]; then
+    # Run under Git Bash on the Windows runner. Only the SDK smoke test
+    # should see the DLL, so keep it out of the integration executable's path.
+    cp "$2/tests/gc_refactor/test_gc_integration_x64.exe" "$work/"
+    cp "$2/tests/gc_refactor/test_gc_library_x64.exe" "$2/regular/x64/steam_api64.dll" "$work/"
+    cd "$work"
+    ./test_gc_library_x64.exe
+    rm steam_api64.dll
+    run_profiles ./test_gc_integration_x64.exe
+    exit
+fi
+
 if [[ ${1:-} == --library ]]; then
     source=tests/gc_refactor/test_gc_library.cpp
     case "${2:-}" in

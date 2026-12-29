@@ -64,7 +64,7 @@ jobs:
     needs: ["deps"]
     runs-on: "windows-2025-vs2026"
     if: ${{ !cancelled() }}
-    continue-on-error: ${{ inputs.allow_failure && !startsWith(matrix.prj, 'test_gc_') }}
+    continue-on-error: ${{ inputs.allow_failure && !startsWith(matrix.prj, 'test_gc_') && !(matrix.prj == 'api_regular' && matrix.cfg == 'release' && matrix.arch == 'x64') }}
 
     strategy:
       fail-fast: false
@@ -137,12 +137,31 @@ jobs:
         run: |
           "build\win\${{ env.PREMAKE_ACTION }}\${{ matrix.cfg }}\tests\gc_refactor\${{ matrix.prj }}_${{ matrix.arch == 'Win32' && 'x86' || matrix.arch }}.exe"
 
+      - name: "Build native SDK and GC integration tests"
+        if: ${{ matrix.prj == 'api_regular' && matrix.cfg == 'release' && matrix.arch == 'x64' }}
+        shell: cmd
+        working-directory: "${{ github.workspace }}/build/project/vs2026/win"
+        run: |
+          msbuild /nologo /target:test_gc_integration,test_gc_library /m:1 -p:CL_MPCount=${{ env.MAX_PARALLEL_JOBS }} /p:Configuration=release,Platform=x64 gbe.slnx
+
+      - name: "Check Windows exports, load the SDK and exercise all GC profiles"
+        if: ${{ matrix.prj == 'api_regular' && matrix.cfg == 'release' && matrix.arch == 'x64' }}
+        shell: bash
+        run: |
+          out="build/win/${{ env.PREMAKE_ACTION }}/release"
+          export PATH="$PATH:/c/Program Files/LLVM/bin"
+          bash tests/gc_refactor/check_gc_exports.sh "$out/regular/x64/steam_api64.dll"
+          bash tests/gc_refactor/run_gc_integration.sh --native-windows "$out"
+
       # upload artifact/package to github Actions
       - name: "Upload target package"
         uses: actions/upload-artifact@v7
         with:
           name: "emu-win-${{ matrix.prj }}-${{ matrix.cfg }}-${{ matrix.arch }}-${{ github.sha }}"
-          path: "build/win"
+          path: |
+            build/win
+            !build/win/**/tests/gc_refactor/test_gc_integration_*
+            !build/win/**/tests/gc_refactor/test_gc_library_*
           if-no-files-found: "error"
           compression-level: 9
           retention-days: 1

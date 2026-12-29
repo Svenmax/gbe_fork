@@ -1,0 +1,31 @@
+name: GC stability
+
+on:
+  schedule:
+    - cron: "17 19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    uses: ./.github/workflows/emu-build-all-linux.yml
+    with:
+      gc_only: true
+      stability: true
+
+  thread-sanitizer:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          ref: third-party/common/linux
+          path: third-party/common/linux
+      - name: Run concurrent GC snapshot tests
+        shell: bash
+        run: |
+          chmod +x third-party/common/linux/premake/premake5
+          ./third-party/common/linux/premake/premake5 --file=premake5.lua --os=linux gmake
+          bash tests/gc_refactor/run_gc_tsan.sh

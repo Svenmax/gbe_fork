@@ -78,15 +78,15 @@ void test_delivery(GC &gc) {
     gc.push_incoming_immediate(3002, "discard", {}, [&] { REQUIRE(false); });
     REQUIRE(ready == 1 && delivered == 0);
     REQUIRE(gc.peek_front_incoming_message(&type, &size) && type == 3001 && size == 7);
-    char small{};
-    REQUIRE(gc.RetrieveMessage(&type, &small, 1, &size) == k_EGCResultBufferTooSmall);
+    char short_buffer{};
+    REQUIRE(gc.RetrieveMessage(&type, &short_buffer, 1, &size) == k_EGCResultBufferTooSmall);
     REQUIRE(delivered == 0 && gc.message_queue_counts().second == 2);
     const auto removed = gc.discard_queued_messages_if([](uint32 id) { return id == 3002; });
     REQUIRE(removed.first == 0 && removed.second == 1);
     std::string bytes;
     REQUIRE(receive(gc, false, &bytes) == 3001 && bytes == "payload");
     REQUIRE(delivered == 1 && receive(gc, false, &bytes) == 3003 && bytes == "next");
-    REQUIRE(gc.RetrieveMessage(&type, &small, 1, &size) == k_EGCResultNoMessage && size == 0);
+    REQUIRE(gc.RetrieveMessage(&type, &short_buffer, 1, &size) == k_EGCResultNoMessage && size == 0);
 }
 
 void test_other_profiles(Steam_Client &sc, uint32 app) {

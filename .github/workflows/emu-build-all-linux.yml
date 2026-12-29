@@ -7,11 +7,15 @@ on:
         description: "Build just the x64 release API and GC protocol tests for pull requests"
         type: boolean
         default: false
+      stability:
+        description: "Run full API memory checks and repeated isolated LAN tests"
+        type: boolean
+        default: false
   workflow_dispatch:
     # allows manual trigger
 
 permissions:
-  contents: "write"
+  contents: "read"
 
 env:
   PREMAKE_ACTION: "gmake"
@@ -128,11 +132,21 @@ jobs:
         if: ${{ matrix.prj == 'api_regular' && matrix.cfg == 'release' && matrix.arch == 'x64' }}
         shell: bash
         run: |
+          bash tests/gc_refactor/check_gc_exports.sh build/linux/gmake/release/regular/x64/libsteam_api.so
           ldd -r build/linux/gmake/release/regular/x64/libsteam_api.so 2>&1 | tee "$RUNNER_TEMP/steam-api-ldd.log"
           if grep -E 'undefined symbol|not found' "$RUNNER_TEMP/steam-api-ldd.log"; then exit 1; fi
           bash tests/gc_refactor/run_gc_integration.sh --library build/linux/gmake/release/regular/x64/libsteam_api.so
           bash tests/gc_refactor/run_gc_integration.sh
           bash tests/gc_refactor/run_gc_integration.sh --lan
+
+      - name: "Full API ASan, UBSan and repeated LAN tests"
+        if: ${{ inputs.stability && matrix.prj == 'api_regular' && matrix.cfg == 'release' && matrix.arch == 'x64' }}
+        shell: bash
+        env:
+          JOBS: 2
+        run: |
+          bash tests/gc_refactor/run_gc_integration.sh --sanitize
+          LAN_ROUNDS=5 bash tests/gc_refactor/run_gc_integration.sh --sanitize --lan
 
       # upload artifact/package to github Actions
       - name: "Upload target package"

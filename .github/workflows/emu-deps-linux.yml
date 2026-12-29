@@ -7,7 +7,7 @@ on:
     # allows manual trigger
 
 permissions:
-  contents: "write"
+  contents: "read"
 
 env:
   PREMAKE_ACTION: "gmake"
