@@ -72,24 +72,13 @@ std::string DotaGcCoordinator::LocalPlayerName() const {
     return settings_ ? std::string(settings_->get_local_name()) : std::string("Player");
 }
 
-gc::GcDeliveryContext DotaGcCoordinator::DirectDelivery() const {
-    return gc::GcDeliveryContext::Direct(LocalAppId(), LocalSteamId64());
-}
-
-gc::GcDeliveryContext DotaGcCoordinator::ActiveClientDelivery() const {
-    if (!is_server_ && has_last_client_delivery_) {
-        return last_client_delivery_;
-    }
-    return DirectDelivery();
-}
-
 std::function<void()> DotaGcCoordinator::MakeLobbyStateApplyHook(uint32 msg_type, uint32 lobby_state, uint32 lobby_game_state) {
     return [this, msg_type, lobby_state, lobby_game_state]() {
         OnQueuedLobbyStateApplied(msg_type, lobby_state, lobby_game_state);
     };
 }
 
-void DotaGcCoordinator::BroadcastEquippedItemsToGameservers(const char *reason, uint64 match_id) {
+void DotaGcCoordinator::BroadcastEquippedItemsToGameservers(const char *reason, uint64 match_id, bool send_empty) {
     if (is_server_ || !network_)
         return;
 
@@ -98,7 +87,7 @@ void DotaGcCoordinator::BroadcastEquippedItemsToGameservers(const char *reason, 
         if (!item.equip_states.empty())
             equipped_items.push_back(&item);
     }
-    if (equipped_items.empty())
+    if (equipped_items.empty() && !send_empty)
         return;
 
     auto response_msg = new GameServer_Items_Messages::InventoryResponse();
@@ -262,7 +251,6 @@ void DotaGcCoordinator::SyncInstanceCursors(const char *reason, bool force) {
         SyncSettingsLobbyFromGenericLobby(lobby, reason ? reason : "sync_client_cursors");
         ReapplyPracticeLobbyLaunchRichPresence(reason ? reason : "sync_client_cursors");
         MaybeReplayCurrentPrivateLobbySnapshot(reason ? reason : "sync_client_cursors");
-        PushLoginSyncMessages();
         return;
     }
 
@@ -275,20 +263,23 @@ bool DotaGcCoordinator::SendGcPacket(
     const gc::GcDeliveryContext &delivery,
     uint32 inner_emsg,
     const std::string &inner_payload,
-    bool apply_lobby_state,
-    uint32 lobby_state,
-    uint32 lobby_game_state) {
+    std::function<void()> on_retrieved,
+    std::function<void()> on_ready) {
     uint32 wire_msg_type = 0;
     std::string wire_payload;
     if (!gc::WrapOutboundGcPayload(delivery, inner_emsg, inner_payload, wire_msg_type, wire_payload)) {
         GBE_GC_DebugLog("GC_DOTA_WIRE", "failed wrapping outbound emsg=%u wrapped=%d", inner_emsg, delivery.wrapped ? 1 : 0);
         return false;
     }
-    std::function<void()> ready_hook;
-    if (apply_lobby_state) {
-        ready_hook = MakeLobbyStateApplyHook(wire_msg_type, lobby_state, lobby_game_state);
+    // Bind teardown to this exact reply, independent of the outer 5453 envelope.
+    if (on_retrieved) {
+        const uint64 generation = GetDotaSessionHub().session_generation();
+        on_retrieved = [generation, action = std::move(on_retrieved)] {
+            if (generation == GetDotaSessionHub().session_generation())
+                action();
+        };
     }
-    host_.push_incoming_immediate(wire_msg_type, wire_payload, std::move(ready_hook));
+    host_.push_incoming_immediate(wire_msg_type, wire_payload, std::move(on_ready), std::move(on_retrieved));
     return true;
 }
 
@@ -298,8 +289,12 @@ void DotaGcCoordinator::OnInitialize() {
 }
 
 void DotaGcCoordinator::OnShutdown() {
-    has_last_client_delivery_ = false;
-    last_client_delivery_ = {};
+    client_welcome_queued_ = false;
+    strategy_fallback_due_ = {};
+    strategy_fallback_generation_ = 0;
+    UpdateGenericLobbyTrackingFlags(0);
+    last_launch_persona_signature_.clear();
+    last_direct_connect_callback_signature_.clear();
     synced_lobby_revision_ = 0;
     login_sync_sent_ = false;
     host_showcase_equip_pushed_ = false;
@@ -377,7 +372,7 @@ bool DotaGcCoordinator::ShouldSuppressItemsRemoved(CSteamID steam_id) const {
     return false;
 }
 
-void DotaGcCoordinator::OnInventoryResponseReceived(uint64 user_steamid, const std::vector<Econ_Item> &items) {
+void DotaGcCoordinator::OnInventoryResponseReceived(uint64 user_steamid, const std::vector<Econ_Item> &items, bool equipment_snapshot) {
     if (!is_server_)
         return;
 
@@ -391,8 +386,16 @@ void DotaGcCoordinator::OnInventoryResponseReceived(uint64 user_steamid, const s
             equipped_items.push_back(&item);
     }
 
-    if (!equipped_items.empty()) {
-        const CSteamID player_steam_id(user_steamid);
+    const CSteamID player_steam_id(user_steamid);
+    if (equipment_snapshot && items.empty() && player_steam_id.BIndividualAccount()) {
+        // An explicit empty broadcast removes the last wearable. Ordinary empty inventory replies do not.
+        std::string unsub;
+        if (GBE_BuildDotaSOOwnerCacheUnsubscribedPayload(1u, user_steamid, unsub)) {
+            host_.push_incoming_message(GBE_kDotaCacheUnsubscribed | GBE_kProtoMask, unsub);
+            host_.request_wearable_respawn(player_steam_id, 0.1);
+            host_.request_wearable_respawn(player_steam_id, 1.5);
+        }
+    } else if (!equipped_items.empty()) {
         const bool is_owner = (user_steamid == GetLobbyOwnerSteamId());
 
         GBE_PushDotaPlayerEquippedItemsCacheToGC(
@@ -540,51 +543,18 @@ void DotaGcCoordinator::OnPeerLowLevelDisconnect() {
     MaybeNotifyPracticeLobbyMembersChanged("network_low_level_disconnect");
 }
 
-void DotaGcCoordinator::OnMessageRetrieved(uint32 msg_type, const std::string &msg_body) {
-    const uint32 masked_emsg = GBE_GC_MaskedEMsg(msg_type);
-    const DotaLobbyState lobby = CurrentLobby();
-
-    if (pending_abandon_finalize_after_7014_ &&
-        masked_emsg == GBE_kDotaOtherLeftChannel &&
-        GBE_IsDotaOtherLeftChannelPayloadForChannel(msg_body, lobby.abandon_pre_postgame_chat_channel_id)) {
-        const uint64 finalize_lobby_id = pending_abandon_finalize_lobby_id_;
-        pending_abandon_finalize_after_7014_ = false;
-        pending_abandon_finalize_lobby_id_ = 0;
-        GBE_GC_DebugLog(
-            "GC_DOTA_LOBBY",
-            "[LOBBY] Consumed pending 7014; finalizing abandon teardown LobbyID=%llu channel=%llu",
-            static_cast<unsigned long long>(finalize_lobby_id),
-            static_cast<unsigned long long>(lobby.abandon_pre_postgame_chat_channel_id));
-        FinalizeAbandonAfterOtherLeftChannel(finalize_lobby_id, "7014_pre_postgame_retrieved");
-    }
-
-    if (GetDotaSessionHub().IsNormalSignoutPendingAfter25() &&
-        masked_emsg == GBE_kDotaCacheUnsubscribed) {
-        uint64 finalize_lobby_id = 0;
-        (void)GetDotaSessionHub().ConsumeNormalSignoutAfter25(
-            &finalize_lobby_id, "7004_signout_after_25_retrieved", is_server_, static_cast<const void *>(&host_));
-        GBE_GC_DebugLog(
-            "GC_DOTA_LOBBY",
-            "[LOBBY] Consumed normal signout 25; finalizing postgame teardown LobbyID=%llu",
-            static_cast<unsigned long long>(finalize_lobby_id));
-        FinalizeNormalSignoutAfterCacheUnsubscribed(finalize_lobby_id, "7004_signout_after_25_retrieved");
-    }
-
-    if (pending_reset_after_cache_unsubscribed_ &&
-        masked_emsg == GBE_kDotaCacheUnsubscribed) {
-        const uint64 pending_lobby_id = pending_reset_after_cache_unsubscribed_lobby_id_;
-        pending_reset_after_cache_unsubscribed_ = false;
-        pending_reset_after_cache_unsubscribed_lobby_id_ = 0;
-        GBE_GC_DebugLog(
-            "GC_DOTA_LOBBY",
-            "[LOBBY] Consumed pending 25; applying deferred current-game reset for LobbyID=%llu",
-            static_cast<unsigned long long>(pending_lobby_id));
-        ResetGcMemory("7035_disconnect_current_game_after_25", true, true);
-    }
-}
-
 void DotaGcCoordinator::OnRunCallbacks() {
-    const DotaLobbyState lobby = CurrentLobby();
+    DotaLobbyState lobby = CurrentLobby();
+    if (strategy_fallback_due_ != std::chrono::steady_clock::time_point{} &&
+        std::chrono::steady_clock::now() >= strategy_fallback_due_) {
+        strategy_fallback_due_ = {};
+        if (strategy_fallback_generation_ == GetDotaSessionHub().session_generation() &&
+            lobby.active && lobby.state == 2u && lobby.game_state == 2u && lobby.game_mode == 1u &&
+            !ShouldHoldLanLaunchForRemoteMembers(3u, nullptr, nullptr)) {
+            TryQueueRuntimeLobbyDetailsUpdate("AP strategy time fallback", 7034u, gc::kJobIdNil, 2u, 3u);
+            lobby = CurrentLobby();
+        }
+    }
 
     {
         bool skip_lobby_poll = false;

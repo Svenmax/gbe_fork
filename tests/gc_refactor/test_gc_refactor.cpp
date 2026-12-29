@@ -555,13 +555,17 @@ void TestDotaSessionHubFsmAndReconnect() {
     CHECK_EQ(hub.shared_lobby().game_state, 0u);
     CHECK_TRUE(!GBE_GetDotaReconnectContext(&rctx));
 
-    // 4. Normal signout deferred finalization lifecycle
-    hub.ArmNormalSignoutAfter25(29999999999999999ULL, "7004_signout", true, nullptr);
-    CHECK_TRUE(hub.IsNormalSignoutPendingAfter25());
-    uint64 consumed_id = 0;
-    CHECK_TRUE(hub.ConsumeNormalSignoutAfter25(&consumed_id, "25_retrieved", true, nullptr));
-    CHECK_EQ(consumed_id, 29999999999999999ULL);
-    CHECK_TRUE(!hub.IsNormalSignoutPendingAfter25());
+    // 4. Metadata updates preserve pending work, a different match or reused lobby must invalidate it.
+    const auto before = hub.session_generation();
+    hub.MutateLobby("metadata", true, nullptr, [](auto &l) { l.owner_name = "host"; });
+    CHECK_EQ(hub.session_generation(), before);
+    hub.MutateLobby("launch", true, nullptr, [](auto &l) { l.match_id = 1; });
+    CHECK_TRUE(hub.session_generation() != before);
+    const auto launched = hub.session_generation();
+    hub.ResetSharedLobby("reset");
+    new_lob.match_id = 1;
+    hub.PublishSharedLobby(new_lob, "reuse");
+    CHECK_TRUE(hub.session_generation() != launched);
 
     // 5. Strategy Time repeated set swaps (Set A -> B -> C -> D) on same hero MUST accumulate all touched item IDs
     //    so Showcase / Pre-Game SOUpdate(26) clears every earlier set, and reset on hero switch or lobby reset.

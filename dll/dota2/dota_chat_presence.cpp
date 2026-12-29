@@ -379,8 +379,6 @@ bool DotaGcCoordinator::HandleLeaveChatChannelRequest(
     }
 
     if (leaving_non_current_channel_during_abandon) {
-        pending_abandon_finalize_after_7014_ = true;
-        pending_abandon_finalize_lobby_id_ = lobby_id;
         GBE_GC_DebugLog(
             "GC_DOTA_LOBBY",
             "[LOBBY] Handling pre-postgame 7272 during abandon teardown (replying 7014, reset after retrieval). request_channel=%llu current_postgame_channel=%llu pre_postgame_channel=%llu matched_pre=%u lobby_id=%llu",
@@ -398,7 +396,13 @@ bool DotaGcCoordinator::HandleLeaveChatChannelRequest(
         return true;
     }
 
-    if (!SendGcPacket(delivery, GBE_kDotaOtherLeftChannel, response_7014))
+    std::function<void()> on_retrieved;
+    if (leaving_non_current_channel_during_abandon) {
+        on_retrieved = [this, lobby_id] {
+            FinalizeAbandonAfterOtherLeftChannel(lobby_id, "7014_pre_postgame_retrieved");
+        };
+    }
+    if (!SendGcPacket(delivery, GBE_kDotaOtherLeftChannel, response_7014, std::move(on_retrieved)))
         return true;
 
     if (leaving_postgame_channel) {

@@ -580,10 +580,11 @@ bool DotaGcCoordinator::HandleAbandonCurrentGameRequest(const gc::GcDeliveryCont
             if (!GBE_BuildDotaLobbyCacheUnsubscribedPayload(lobby_id, response_25))
                 return true;
 
-            pending_reset_after_cache_unsubscribed_ = true;
-            pending_reset_after_cache_unsubscribed_lobby_id_ = lobby_id;
-            MarkAbandonedLobbySuppressed(lobby_id, "7035_current_game_disconnect");
-            host_.push_incoming_immediate(GBE_kDotaCacheUnsubscribed | GBE_kProtoMask, response_25);
+            if (SendGcPacket(delivery, GBE_kDotaCacheUnsubscribed, response_25, [this] {
+                    ResetGcMemory("7035_disconnect_current_game_after_25", true, true);
+                })) {
+                MarkAbandonedLobbySuppressed(lobby_id, "7035_current_game_disconnect");
+            }
             return true;
         }
         return true;
@@ -659,9 +660,6 @@ bool DotaGcCoordinator::QueuePostGameTeardown(
     if (push_postgame_join && !SendGcPacket(delivery, GBE_kDotaJoinChatChannelResponse, response_7010_postgame))
         return false;
 
-    pending_reset_after_cache_unsubscribed_ = false;
-    pending_reset_after_cache_unsubscribed_lobby_id_ = lobby_id;
-
     UpdatePracticeLobbyLaunchRichPresence("#DOTA_RP_PRIVATE_LOBBY", "RUN", true, false);
     return true;
 }
@@ -701,9 +699,10 @@ bool DotaGcCoordinator::HandleGameMatchSignOutRequest(
         SendPracticeLobbyDetailsUpdate(delivery, "7004_signout_postgame_state");
 
         std::string response_25;
-        if (GBE_BuildDotaLobbyCacheUnsubscribedPayload(lobby_id, response_25) &&
-            SendGcPacket(delivery, GBE_kDotaCacheUnsubscribed, response_25)) {
-            GetDotaSessionHub().ArmNormalSignoutAfter25(lobby_id, "7004_signout", is_server_, static_cast<const void *>(&host_));
+        if (GBE_BuildDotaLobbyCacheUnsubscribedPayload(lobby_id, response_25)) {
+            SendGcPacket(delivery, GBE_kDotaCacheUnsubscribed, response_25, [this, lobby_id] {
+                FinalizeNormalSignoutAfterCacheUnsubscribed(lobby_id, "7004_signout_after_25_retrieved");
+            });
         }
     }
 
@@ -763,7 +762,8 @@ bool DotaGcCoordinator::HandlePracticeLobbyLaunchRequest(
     if (!BuildAuthoritativePracticeLobbyDetailsUpdate(launched, launched.owner_name, stage1_message, true))
         return true;
 
-    if (!SendGcPacket(delivery, GBE_kDotaPracticeLobbyDetailsUpdate, stage1_message, /*apply_lobby_state=*/true, 1u, 0u))
+    if (!SendGcPacket(delivery, GBE_kDotaPracticeLobbyDetailsUpdate, stage1_message, {},
+                      MakeLobbyStateApplyHook(GBE_kDotaPracticeLobbyDetailsUpdate, 1u, 0u)))
         return true;
 
     (void)has_request_job;
@@ -1223,7 +1223,9 @@ void DotaGcCoordinator::FinalizeNormalSignoutAfterCacheUnsubscribed(uint64 consu
         return;
 
     const DotaLobbyState pre_reset_lobby = CurrentLobby();
-    const uint64 lobby_id = consumed_lobby_id != 0 ? consumed_lobby_id : pre_reset_lobby.lobby_id;
+    if (!pre_reset_lobby.active || pre_reset_lobby.lobby_id != consumed_lobby_id || !pre_reset_lobby.abandon_postgame_active)
+        return;
+    const uint64 lobby_id = consumed_lobby_id;
 
     // Retain postgame chat channel metadata so Client GC's closing 7272 sequence
     // can still respond 7010/7014 and leave the generic lobby cleanly.

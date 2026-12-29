@@ -152,7 +152,7 @@ void DotaGcCoordinator::MaybePrimeServerWelcomeFromCache(const char *reason)
     }
 }
 
-void DotaGcCoordinator::PushLoginSyncMessages(const gc::GcDeliveryContext *explicit_delivery)
+void DotaGcCoordinator::PushLoginSyncMessages(const gc::GcDeliveryContext &delivery)
 {
     if (login_sync_sent_)
         return;
@@ -185,12 +185,10 @@ void DotaGcCoordinator::PushLoginSyncMessages(const gc::GcDeliveryContext *expli
                         static_cast<unsigned long long>(steam_id), account_id);
     }
 
-    const gc::GcDeliveryContext delivery = explicit_delivery ? *explicit_delivery : ActiveClientDelivery();
-    login_sync_sent_ = true;
     GBE_GC_DebugLog("GC_DOTA_SYNC", "queueing CacheSubscribed replay size=%zu steamid=%llu accountid=%u wrapped=%d",
                     cache_subscribed_message.size(), static_cast<unsigned long long>(steam_id), account_id,
                     delivery.wrapped ? 1 : 0);
-    SendGcPacket(delivery, 24u, cache_subscribed_message);
+    login_sync_sent_ = SendGcPacket(delivery, 24u, cache_subscribed_message);
 }
 
 std::string DotaGcCoordinator::ResolveAccountPersonaName(uint32 target_account_id) const
@@ -415,8 +413,13 @@ bool DotaGcCoordinator::HandleConnectedPlayersRequest(const gc::GcDecodedPacket 
             uint32 remote_count = 0u;
             uint32 connected_remote_count = 0u;
             if (!ShouldHoldLanLaunchForRemoteMembers(3u, &remote_count, &connected_remote_count)) {
-                (void)TryQueueRuntimeLobbyDetailsUpdate("runtime AP hero_selection fallback strategy_time", request_emsg, source_job, 2u, 3u, 1.0);
-                lobby = CurrentLobby();
+                // Rebuild the payload from live state when due. Repeated polls must not extend the deadline.
+                const uint64 generation = GetDotaSessionHub().session_generation();
+                if (strategy_fallback_due_ == std::chrono::steady_clock::time_point{} ||
+                    strategy_fallback_generation_ != generation) {
+                    strategy_fallback_generation_ = generation;
+                    strategy_fallback_due_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                }
             }
         }
 
@@ -1077,10 +1080,6 @@ const gc::GcMessageRouter<DotaGcCoordinator> &DotaGcCoordinator::UnifiedRouter()
 
 bool DotaGcCoordinator::DispatchUnifiedGcRoute(const gc::GcDecodedPacket &packet)
 {
-    if (!is_server_ && packet.valid) {
-        last_client_delivery_ = packet.delivery;
-        has_last_client_delivery_ = true;
-    }
     return UnifiedRouter().Dispatch(*this, packet);
 }
 
@@ -1167,10 +1166,6 @@ bool DotaGcCoordinator::HandleMessage(uint32 unMsgType, const void *pubData, uin
     const gc::GcDeliveryContext hello_delivery = direct_message
         ? gc::GcDeliveryContext::Direct(app_id, steam_id)
         : gc::GcDeliveryContext::Wrapped(app_id, steam_id, hello_context.outer_session_field_raw);
-    if (!is_server_) {
-        last_client_delivery_ = hello_delivery;
-        has_last_client_delivery_ = true;
-    }
 
     std::string welcome_message;
     const bool built = direct_message
@@ -1181,7 +1176,9 @@ bool DotaGcCoordinator::HandleMessage(uint32 unMsgType, const void *pubData, uin
         return true;
 
     host_.push_incoming_immediate((direct_message ? GBE_kEMsgGCClientWelcome : GBE_kEMsgClientFromGC) | GBE_kProtoMask, welcome_message);
-    PushLoginSyncMessages(&hello_delivery);
+    client_welcome_queued_ = true;
+    PushLoginSyncMessages(hello_delivery);
+    MaybeReplayCurrentPrivateLobbySnapshot("client_welcome");
     return true;
 }
 

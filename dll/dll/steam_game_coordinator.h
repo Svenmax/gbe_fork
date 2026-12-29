@@ -59,6 +59,8 @@ public ISteamGameCoordinator
         double post_in{};
         uint64 sequence{};
         std::function<void()> on_ready;
+        // Runs only after a successful copy and pop, never on discard or buffer retry.
+        std::function<void()> on_retrieved;
     };
 
     std::vector<GC_Message> pending_messages;
@@ -104,7 +106,8 @@ public ISteamGameCoordinator
     bool is_welcome_message(const GC_Message &message);
     void apply_ready_hook(GC_Message &message);
     void push_incoming(uint32 msg_type, const std::string &message, double delay = 0.1, std::function<void()> on_ready = {});
-    void push_incoming_now(uint32 msg_type, const std::string &message, std::function<void()> on_ready = {});
+    void push_incoming_now(uint32 msg_type, const std::string &message, std::function<void()> on_ready = {},
+                           std::function<void()> on_retrieved = {});
 
     std::string build_msg_header(JobID_t target_job = k_GIDNil, JobID_t source_job = k_GIDNil);
     GCMsgHdrEx_t parse_msg_header(const char *&p);
@@ -178,8 +181,9 @@ public:
 
     // Public queue management hooks for modular per-game GC coordinators
     void push_incoming_message(uint32 msg_type, const std::string &message) { push_incoming_now(msg_type, message); }
-    void push_incoming_immediate(uint32 msg_type, const std::string &message, std::function<void()> on_ready = {}) {
-        push_incoming_now(msg_type, message, std::move(on_ready));
+    void push_incoming_immediate(uint32 msg_type, const std::string &message, std::function<void()> on_ready = {},
+                                 std::function<void()> on_retrieved = {}) {
+        push_incoming_now(msg_type, message, std::move(on_ready), std::move(on_retrieved));
     }
     void push_incoming_delayed(uint32 msg_type, const std::string &message, double delay = 0.1, std::function<void()> on_ready = {}) {
         push_incoming(msg_type, message, delay, std::move(on_ready));

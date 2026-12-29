@@ -31,7 +31,7 @@ jobs:
     needs: ["deps"]
     runs-on: "ubuntu-24.04"
     if: ${{ !cancelled() }}
-    continue-on-error: ${{ !startsWith(matrix.prj, 'test_gc_') }}
+    continue-on-error: ${{ !startsWith(matrix.prj, 'test_gc_') && !(matrix.prj == 'api_regular' && matrix.cfg == 'release' && matrix.arch == 'x64') }}
 
     strategy:
       fail-fast: false
@@ -133,6 +133,13 @@ jobs:
         working-directory: "${{ github.workspace }}"
         run: |
           ./build/linux/${{ env.PREMAKE_ACTION }}/${{ matrix.cfg }}/tests/gc_refactor/${{ matrix.prj }}_${{ matrix.arch }}
+
+      - name: "Run GC lifecycle integration tests"
+        if: ${{ matrix.prj == 'api_regular' && matrix.cfg == 'release' && matrix.arch == 'x64' }}
+        shell: bash
+        run: |
+          sudo apt install -y libasound2t64
+          bash tests/gc_refactor/run_gc_integration.sh
 
       # upload artifact/package to github Actions
       - name: "Upload target package"

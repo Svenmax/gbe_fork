@@ -44,14 +44,13 @@ public:
     void OnRunCallbacks();
     bool HandleMessage(uint32 unMsgType, const void *pubData, uint32 cubData);
     void OnQueuedLobbyStateApplied(uint32 msg_type, uint32 lobby_state, uint32 lobby_game_state);
-    void OnMessageRetrieved(uint32 msg_type, const std::string &msg_body);
 
     // Player connection & inventory hooks
     bool OnClientConnected(CSteamID steam_id, bool gc_initialized);
     bool OnClientDisconnected(CSteamID steam_id);
     bool OnItemsReceived(CSteamID steam_id, const std::vector<Econ_Item> &items);
     bool ShouldSuppressItemsRemoved(CSteamID steam_id) const;
-    void OnInventoryResponseReceived(uint64 user_steamid, const std::vector<Econ_Item> &items);
+    void OnInventoryResponseReceived(uint64 user_steamid, const std::vector<Econ_Item> &items, bool equipment_snapshot);
 
     // Network message hooks
     bool HandleFriendMessage(Common_Message *msg);
@@ -76,10 +75,8 @@ private:
     uint64 LocalSteamId64() const noexcept;
     uint32 LocalAccountId() const noexcept;
     std::string LocalPlayerName() const;
-    gc::GcDeliveryContext DirectDelivery() const;
-    gc::GcDeliveryContext ActiveClientDelivery() const;
     std::function<void()> MakeLobbyStateApplyHook(uint32 msg_type, uint32 lobby_state, uint32 lobby_game_state);
-    void BroadcastEquippedItemsToGameservers(const char *reason, uint64 match_id = 0ull);
+    void BroadcastEquippedItemsToGameservers(const char *reason, uint64 match_id, bool send_empty = false);
     uint32 ResolvePreferredLanServerIp(uint32 explicit_private_ip = 0u, uint32 explicit_public_ip = 0u) const;
 
     // Authoritative DotaSessionHub accessors & cursor synchronization
@@ -113,12 +110,11 @@ private:
         const gc::GcDeliveryContext &delivery,
         uint32 inner_emsg,
         const std::string &inner_payload,
-        bool apply_lobby_state = false,
-        uint32 lobby_state = 0,
-        uint32 lobby_game_state = 0);
+        std::function<void()> on_retrieved = {},
+        std::function<void()> on_ready = {});
 
     // Post-login, Welcome & Unified Router (dota_postlogin_handlers.cpp)
-    void PushLoginSyncMessages(const gc::GcDeliveryContext *explicit_delivery = nullptr);
+    void PushLoginSyncMessages(const gc::GcDeliveryContext &delivery);
     bool DispatchUnifiedGcRoute(const gc::GcDecodedPacket &packet);
     bool HandleDirectPostLoginRequest(uint32 unMsgType, const void *pubData, uint32 cubData);
     bool HandleWrappedPostLoginRequest(const void *pubData, uint32 cubData);
@@ -215,7 +211,7 @@ private:
     bool BuildCurrentPracticeLobbyDetailsUpdate(const DotaLobbyState &lobby, const std::string &player_name, std::string &message);
     void PushLaunchStateToClientPeer(const char *reason);
     bool TryQueuePrelaunch021(const char *note, uint32 trigger_emsg, uint64 source_job);
-    bool TryQueueRuntimeLobbyDetailsUpdate(const char *note, uint32 trigger_emsg, uint64 source_job, uint32 next_state, uint32 next_game_state, double delay = 0.0);
+    bool TryQueueRuntimeLobbyDetailsUpdate(const char *note, uint32 trigger_emsg, uint64 source_job, uint32 next_state, uint32 next_game_state);
     bool HasLaunchServerSetupSync() const;
     bool HasLaunchServerSetupSync(const DotaLobbyState &lobby) const noexcept;
     void MarkLaunchPhase(uint32 phase, const char *reason);
@@ -258,18 +254,15 @@ private:
     bool is_server_{false};
 
     // Per-instance connection, delivery, and polling cursors ONLY:
-    bool has_last_client_delivery_{false};
-    gc::GcDeliveryContext last_client_delivery_{};
+    bool client_welcome_queued_{false};
+    uint64 strategy_fallback_generation_{0};
+    std::chrono::steady_clock::time_point strategy_fallback_due_{};
     uint64 synced_lobby_revision_{0};
     uint64 tracked_generic_lobby_id_{0};
     bool login_sync_sent_{false};
     bool host_showcase_equip_pushed_{false};
     bool private_lobby_snapshot_replayed_{false};
     uint32 last_launch_state_pushed_game_state_{0};
-    bool pending_reset_after_cache_unsubscribed_{false};
-    uint64 pending_reset_after_cache_unsubscribed_lobby_id_{0};
-    bool pending_abandon_finalize_after_7014_{false};
-    uint64 pending_abandon_finalize_lobby_id_{0};
     std::string last_launch_persona_signature_;
     std::string last_direct_connect_callback_signature_;
     std::chrono::high_resolution_clock::time_point last_lobby_poll_time_{};

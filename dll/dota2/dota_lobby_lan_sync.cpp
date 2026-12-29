@@ -527,8 +527,7 @@ bool DotaGcCoordinator::TryQueueRuntimeLobbyDetailsUpdate(
     uint32 trigger_emsg,
     uint64 source_job,
     uint32 next_state,
-    uint32 next_game_state,
-    double delay)
+    uint32 next_game_state)
 {
     const DotaLobbyState current = CurrentLobby();
     if (ShouldSuppressAbandonedLobby(current.lobby_id))
@@ -538,53 +537,16 @@ bool DotaGcCoordinator::TryQueueRuntimeLobbyDetailsUpdate(
     next_lobby.state = next_state;
     next_lobby.game_state = next_game_state;
 
-    auto queue_details_update = [&](DotaGcCoordinator *target) -> bool {
-        if (!target)
-            return false;
-
-        std::string response_message;
-        if (!target->BuildAuthoritativePracticeLobbyDetailsUpdate(next_lobby, target->GetLobbyOwnerName(), response_message, target->is_server()))
-            return false;
-
-        auto ready_hook = target->MakeLobbyStateApplyHook(
-            GBE_kDotaPracticeLobbyDetailsUpdate | GBE_kProtoMask,
-            next_lobby.state,
-            next_lobby.game_state);
-        if (delay > 0.0) {
-            target->host().push_incoming_delayed(
-                GBE_kDotaPracticeLobbyDetailsUpdate | GBE_kProtoMask,
-                response_message,
-                delay,
-                std::move(ready_hook));
-        } else {
-            target->host().push_incoming_immediate(
-                GBE_kDotaPracticeLobbyDetailsUpdate | GBE_kProtoMask,
-                response_message,
-                std::move(ready_hook));
-        }
-
-        (void)trigger_emsg;
-        (void)source_job;
-        (void)note;
-        return true;
-    };
-
-    if (!queue_details_update(this))
+    std::string response_message;
+    if (!BuildAuthoritativePracticeLobbyDetailsUpdate(next_lobby, GetLobbyOwnerName(), response_message, is_server_))
         return false;
 
-    const DotaLobbyState post_queue = CurrentLobby();
-    if (is_server_ && post_queue.state == 2u && post_queue.game_state >= 1u) {
-        if (delay > 0.0) {
-            if (DotaGcCoordinator *client_target = PeerCoordinator()) {
-                if (!ShouldDeferLanOwnerPreHeroSelectionLobbyPush(next_lobby, client_target->LocalSteamId64())) {
-                    queue_details_update(client_target);
-                }
-            }
-        } else {
-            PushLaunchStateToClientPeer(note ? note : "runtime_lobby_update");
-        }
-    }
-
+    GBE_GC_DebugLog("GC_DOTA_LOBBY", "runtime details trigger=%u job=%llu note=%s", trigger_emsg,
+                    static_cast<unsigned long long>(source_job), note ? note : "");
+    // OnQueuedLobbyStateApplied also pushes the committed state to the client peer.
+    host_.push_incoming_immediate(
+        GBE_kDotaPracticeLobbyDetailsUpdate | GBE_kProtoMask, response_message,
+        MakeLobbyStateApplyHook(GBE_kDotaPracticeLobbyDetailsUpdate, next_state, next_game_state));
     return true;
 }
 
@@ -1431,17 +1393,13 @@ void DotaGcCoordinator::ResetGcMemory(const char *reason, bool leave_generic_lob
         peer->host_showcase_equip_pushed_ = false;
         peer->private_lobby_snapshot_replayed_ = false;
         peer->last_launch_state_pushed_game_state_ = 0;
-        peer->pending_reset_after_cache_unsubscribed_ = false;
-        peer->pending_reset_after_cache_unsubscribed_lobby_id_ = 0;
-        peer->pending_abandon_finalize_after_7014_ = false;
-        peer->pending_abandon_finalize_lobby_id_ = 0;
+        peer->strategy_fallback_due_ = {};
         if (clear_queued_messages)
             peer->host().clear_message_queues();
     }
 
     GetDotaSessionHub().ResetSharedLobby(reason, is_server_, static_cast<const void *>(&host_));
     GetDotaSessionHub().ClearPostGameChannel();
-    GetDotaSessionHub().ClearNormalSignoutAfter25();
 
     if (previous_lobby_id != 0 && GetDotaSessionHub().suppressed_abandon_lobby_id() != previous_lobby_id)
         ClearAbandonedLobbySuppression(previous_lobby_id, reason ? reason : "reset_gc_memory");
@@ -1450,10 +1408,7 @@ void DotaGcCoordinator::ResetGcMemory(const char *reason, bool leave_generic_lob
     host_showcase_equip_pushed_ = false;
     private_lobby_snapshot_replayed_ = false;
     last_launch_state_pushed_game_state_ = 0;
-    pending_reset_after_cache_unsubscribed_ = false;
-    pending_reset_after_cache_unsubscribed_lobby_id_ = 0;
-    pending_abandon_finalize_after_7014_ = false;
-    pending_abandon_finalize_lobby_id_ = 0;
+    strategy_fallback_due_ = {};
 
     SyncSettingsLobbyFromGenericLobby(DotaLobbyState{}, reason ? reason : "reset_gc_memory");
     UpdatePracticeLobbyLaunchRichPresence("#DOTA_RP_INIT", "SERVERSETUP", false, false);
@@ -1480,7 +1435,7 @@ void DotaGcCoordinator::SyncSettingsLobbyFromGenericLobby(const DotaLobbyState &
 
 void DotaGcCoordinator::MaybeReplayCurrentPrivateLobbySnapshot(const char *reason)
 {
-    if (is_server_) {
+    if (is_server_ || !client_welcome_queued_) {
         private_lobby_snapshot_replayed_ = false;
         return;
     }
@@ -1530,7 +1485,7 @@ void DotaGcCoordinator::PushLaunchStateToClientPeer(const char *reason)
         return;
 
     DotaGcCoordinator *target = is_server_ ? PeerCoordinator() : this;
-    if (!target || target->is_server())
+    if (!target || target->is_server() || !target->client_welcome_queued_)
         return;
 
     target->SyncInstanceCursors(reason ? reason : "push_launch_state_to_client", /*force=*/true);

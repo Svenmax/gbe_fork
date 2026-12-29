@@ -254,12 +254,14 @@ void Steam_Game_Coordinator::push_incoming(uint32 msg_type, const std::string &m
     );
 }
 
-void Steam_Game_Coordinator::push_incoming_now(uint32 msg_type, const std::string &message, std::function<void()> on_ready)
+void Steam_Game_Coordinator::push_incoming_now(uint32 msg_type, const std::string &message, std::function<void()> on_ready,
+                                               std::function<void()> on_retrieved)
 {
     GC_Message new_item;
     new_item.msg_type = msg_type;
     new_item.msg_body = message;
     new_item.created = std::chrono::high_resolution_clock::now();
+    new_item.on_retrieved = std::move(on_retrieved);
     new_item.post_in = 0.0;
     new_item.sequence = ++pending_message_sequence;
     new_item.on_ready = std::move(on_ready);
@@ -1618,9 +1620,8 @@ EGCResults Steam_Game_Coordinator::RetrieveMessage( uint32 *punMsgType, void *pu
         );
     }
 
-    if (dota_gc_) {
-        dota_gc_->OnMessageRetrieved(delivered.msg_type, delivered.msg_body);
-    }
+    if (delivered.on_retrieved)
+        delivered.on_retrieved();
 
     GcDebugLog(
         "GC_RETRIEVE",
@@ -1787,7 +1788,7 @@ void Steam_Game_Coordinator::network_callback_inventory_response(Common_Message 
     PRINT_DEBUG("got player inventory: %u items", response_msg.items_size());
 
     if (dota_gc_) {
-        dota_gc_->OnInventoryResponseReceived(user_steamid, items);
+        dota_gc_->OnInventoryResponseReceived(user_steamid, items, is_gc && is_unsolicited);
     }
 }
 

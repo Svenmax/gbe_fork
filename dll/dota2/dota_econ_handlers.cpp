@@ -827,7 +827,7 @@ bool DotaGcCoordinator::HandleEquipItemsRequest(const gc::GcDecodedPacket &packe
         }
 
         if (!forwarded_to_local_server) {
-            BroadcastEquippedItemsToGameservers("2569_equip_items", lobby.match_id);
+            BroadcastEquippedItemsToGameservers("2569_equip_items", lobby.match_id, /*send_empty=*/true);
         }
     }
 

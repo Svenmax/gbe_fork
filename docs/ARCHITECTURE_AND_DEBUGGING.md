@@ -104,4 +104,7 @@ make -C build/project/gmake/linux -j$(nproc) config=release_x64 api_regular stea
 # 3. 运行测试套件（验证日志器、Direct/Wrapped 信封编解码、防覆盖路由表、VPK/VDF 边界防护、内存补丁段扫描、DotaSessionHub 状态机及强类型 Protobuf/SO 构造器）
 ./build/linux/gmake/release/tests/gc_refactor/test_gc_refactor_x64
 ./build/linux/gmake/release/tests/gc_refactor/test_gc_proto_x64
+
+# 4. 用 api_regular 的目标文件运行双 GC 集成测试（Linux x64，需要 libasound.so.2）
+bash tests/gc_refactor/run_gc_integration.sh
 ```

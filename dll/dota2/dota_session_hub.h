@@ -65,6 +65,8 @@ public:
     DotaLobbyState shared_lobby() const { return SnapshotLobby(); }
     DotaLobbyState SnapshotLobby() const;
     uint64 lobby_revision() const noexcept;
+    // Changes on session boundaries, not ordinary member/metadata updates.
+    uint64 session_generation() const noexcept;
     bool FillReconnectContext(GBE_DotaReconnectContext *out) const noexcept;
 
     // Atomically mutates the single authoritative in-process DotaLobbyState under lock,
@@ -123,20 +125,6 @@ public:
         const void *gc_inst = nullptr) noexcept;
     uint64 suppressed_abandon_lobby_id() const noexcept;
 
-    // Deferred Normal Signout (`7004 -> 7005 -> 26 POSTGAME -> 25 CacheUnsubscribed`) lifecycle
-    void ArmNormalSignoutAfter25(
-        uint64 lobby_id,
-        const char *reason,
-        bool is_server = false,
-        const void *gc_inst = nullptr);
-    bool IsNormalSignoutPendingAfter25() const noexcept;
-    bool ConsumeNormalSignoutAfter25(
-        uint64 *out_lobby_id,
-        const char *reason,
-        bool is_server = false,
-        const void *gc_inst = nullptr);
-    void ClearNormalSignoutAfter25() noexcept;
-
     // Post-signout chat channel state (bridges Server GC 25 finalize -> Client GC 7272 close)
     void SetPostGameChannel(const DotaPostGameChannelState &state) noexcept;
     DotaPostGameChannelState GetPostGameChannel() const;
@@ -187,8 +175,7 @@ private:
     DotaLobbyState shared_lobby_{};
     uint64 lobby_revision_{0};
     uint64 suppressed_abandon_lobby_id_{0};
-    bool pending_normal_signout_after_25_{false};
-    uint64 pending_normal_signout_lobby_id_{0};
+    uint64 session_generation_{0};
     DotaPostGameChannelState postgame_channel_{};
     GBE_DotaServerHelloContext last_server_hello_{};
     uint32 known_server_private_ip_{0};
