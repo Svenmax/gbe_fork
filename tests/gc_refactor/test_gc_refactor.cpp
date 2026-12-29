@@ -11,6 +11,7 @@
 #include "patches/binary_patch_engine.h"
 #include "game_profiles/app_profile_policy.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +24,11 @@
 
 #if defined(_WIN32) && !defined(__WINDOWS__)
 #define __WINDOWS__ 1
+#endif
+
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 // Stub required by dota2/econ_unlock_items.cpp when linked standalone outside libsteam_api.
@@ -53,6 +59,25 @@ int g_failures = 0;
     } while (0)
 
 void TestDiagLogger() {
+    // 0. Opt-in default: when GBE_LOG, GBE_LOG_PATH, and GBE_TRACE_PACKETS are all unset,
+    //    default level is Off and no log file is created on disk.
+#ifdef __WINDOWS__
+    _putenv_s("GBE_LOG_PATH", "");
+    _putenv_s("GBE_LOG", "");
+    _putenv_s("GBE_LOG_FILTER", "");
+    _putenv_s("GBE_TRACE_PACKETS", "");
+#else
+    unsetenv("GBE_LOG_PATH");
+    unsetenv("GBE_LOG");
+    unsetenv("GBE_LOG_FILTER");
+    unsetenv("GBE_TRACE_PACKETS");
+#endif
+    gbe::diag::ResetForTesting();
+    CHECK_EQ(static_cast<int>(gbe::diag::GetLevel()), static_cast<int>(gbe::diag::Level::Off));
+    CHECK_TRUE(!gbe::diag::IsEnabled(gbe::diag::Level::Error, "ANY_SCOPE"));
+    GBE_DIAG_ERROR("ANY_SCOPE", "must_not_create_file_when_off");
+    CHECK_EQ(std::string(gbe::diag::GetActiveLogPath()), std::string());
+
     // 1. Default path without GBE_LOG_PATH appends a unique 8-digit per-run random suffix
 #ifdef __WINDOWS__
     _putenv_s("GBE_LOG_PATH", "");
@@ -64,6 +89,11 @@ void TestDiagLogger() {
     unsetenv("GBE_LOG_FILTER");
 #endif
     gbe::diag::ResetForTesting();
+    // GC_POLL is suppressed by default at Debug level, but enabled at Trace level
+    CHECK_TRUE(!gbe::diag::IsEnabled(gbe::diag::Level::Debug, "GC_POLL"));
+    gbe::diag::SetLevel(gbe::diag::Level::Trace);
+    CHECK_TRUE(gbe::diag::IsEnabled(gbe::diag::Level::Trace, "GC_POLL"));
+    gbe::diag::SetLevel(gbe::diag::Level::Debug);
 
     const std::string run_id_1(gbe::diag::GetLogRunId());
     const std::string active_path_1(gbe::diag::GetActiveLogPath());
@@ -96,21 +126,21 @@ void TestDiagLogger() {
     std::remove(active_path_1.c_str());
     std::remove(active_path_2.c_str());
 
-    // 2. Explicit GBE_LOG_PATH override & scope filter rules
+    // 2. Explicit GBE_LOG_PATH override auto-enables Debug even when GBE_LOG is unset, plus scope filter rules
 #ifdef __WINDOWS__
     const char *log_path = "test_gbe_diag_tmp.log";
     _putenv_s("GBE_LOG_PATH", log_path);
-    _putenv_s("GBE_LOG", "debug");
+    _putenv_s("GBE_LOG", "");
     _putenv_s("GBE_LOG_FILTER", "-SUPPRESSED_SCOPE");
 #else
     const char *log_path = "/tmp/test_gbe_diag_tmp.log";
     std::remove(log_path);
     setenv("GBE_LOG_PATH", log_path, 1);
-    setenv("GBE_LOG", "debug", 1);
+    unsetenv("GBE_LOG");
     setenv("GBE_LOG_FILTER", "-SUPPRESSED_SCOPE", 1);
 #endif
-
-    gbe::diag::SetLevel(gbe::diag::Level::Debug);
+    gbe::diag::ResetForTesting();
+    CHECK_EQ(static_cast<int>(gbe::diag::GetLevel()), static_cast<int>(gbe::diag::Level::Debug));
     CHECK_TRUE(gbe::diag::IsEnabled(gbe::diag::Level::Info, "TEST_SCOPE"));
     CHECK_TRUE(!gbe::diag::IsEnabled(gbe::diag::Level::Debug, "SUPPRESSED_SCOPE"));
     CHECK_TRUE(!gbe::diag::IsEnabled(gbe::diag::Level::Trace, "TEST_SCOPE"));
@@ -118,10 +148,14 @@ void TestDiagLogger() {
     GBE_DIAG_INST(gbe::diag::Level::Info, "CLIENT_GC", reinterpret_cast<const void *>(0x1234), "TEST_SCOPE", "hello %d", 42);
     GBE_DIAG_DEBUG("SUPPRESSED_SCOPE", "should_not_appear");
 
-    // Verify symbolic EMsg lookup & GC Packet Flight Recorder
+    // Verify symbolic EMsg lookup (strictly isolated by AppID!) & GC Packet Flight Recorder
     CHECK_EQ(std::string(gbe::diag::LookupGcEMsgName(570u, 7038u)), std::string("k_EMsgGCPracticeLobbyCreate"));
     CHECK_EQ(std::string(gbe::diag::LookupGcEMsgName(570u, 4513u)), std::string("k_EMsgGCLobbyInviteResponse"));
+    CHECK_EQ(std::string(gbe::diag::LookupGcEMsgName(570u, 2569u)), std::string("k_EMsgClientToGCEquipItems"));
+    CHECK_EQ(std::string(gbe::diag::LookupGcEMsgName(570u, 7034u)), std::string("k_EMsgGCConnectedPlayers"));
     CHECK_EQ(std::string(gbe::diag::LookupGcEMsgName(730u, 9110u)), std::string("k_EMsgGCCStrike15_v2_MatchmakingGC2ClientHello"));
+    CHECK_EQ(std::string(gbe::diag::LookupGcEMsgName(730u, 7038u)), std::string("UNKNOWN_EMSG"));
+    CHECK_EQ(std::string(gbe::diag::LookupGcEMsgName(440u, 7038u)), std::string("UNKNOWN_EMSG"));
     gbe::diag::SetPacketRecorderEnabled(true);
     const uint8_t sample_pkt[] = {0x08, 0x01};
     gbe::diag::RecordGcPacket(gbe::diag::PacketDir::SendToGc, false, reinterpret_cast<const void *>(0x1234),
@@ -132,12 +166,22 @@ void TestDiagLogger() {
 
     std::ifstream in(log_path);
     std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK_TRUE(content.find("][p:") != std::string::npos);
+    CHECK_TRUE(content.find("][t:") != std::string::npos);
     CHECK_TRUE(content.find("[CLIENT_GC:") != std::string::npos);
     CHECK_TRUE(content.find("[TEST_SCOPE] hello 42") != std::string::npos);
     CHECK_TRUE(content.find("[GC_PKT_TAP] TX->GC app=570 emsg=7038(k_EMsgGCPracticeLobbyCreate)") != std::string::npos);
     CHECK_TRUE(content.find("should_not_appear") == std::string::npos);
     in.close();
     std::remove(log_path);
+#ifdef __WINDOWS__
+    _putenv_s("GBE_LOG_PATH", "");
+    _putenv_s("GBE_LOG_FILTER", "");
+#else
+    unsetenv("GBE_LOG_PATH");
+    unsetenv("GBE_LOG_FILTER");
+#endif
+    gbe::diag::ResetForTesting();
 }
 
 void TestGcWireDirectAndWrappedRoundtrip() {
@@ -396,6 +440,15 @@ void TestBinaryPatchSpansAndProfiles() {
     CHECK_EQ(total_matches, static_cast<size_t>(1));
     CHECK_TRUE(hit == seg2 + 2);
 
+    // Verify module basename & versioned SONAME matcher (must NEVER match substring collisions like steamclient.so vs client.so!).
+    CHECK_TRUE(!gbe::patches::MatchesModuleCandidateName("/usr/lib/steamclient.so", "client.so"));
+    CHECK_TRUE(!gbe::patches::MatchesModuleCandidateName("C:\\Steam\\steamclient64.dll", "client.dll"));
+    CHECK_TRUE(!gbe::patches::MatchesModuleCandidateName("C:\\Steam\\steamclient.dll", "client.dll"));
+    CHECK_TRUE(gbe::patches::MatchesModuleCandidateName("/game/dota/bin/linuxsteamrt64/libclient.so", "libclient.so"));
+    CHECK_TRUE(gbe::patches::MatchesModuleCandidateName("/lib/x86_64-linux-gnu/libc.so.6", "libc.so"));
+    CHECK_TRUE(gbe::patches::MatchesModuleCandidateName("libc.so.6.1", "libc.so"));
+    CHECK_TRUE(!gbe::patches::MatchesModuleCandidateName("/lib/libfoo.so.bak", "libfoo.so"));
+
 #ifdef __linux__
     // Verify ELF PT_LOAD PF_R|PF_X discovery finds libc without bogus 100MB spans.
     static const char *const kLibcCandidates[] = {"libc.so", nullptr};
@@ -405,21 +458,55 @@ void TestBinaryPatchSpansAndProfiles() {
     CHECK_TRUE(gbe::patches::QueryLoadedModuleSpans(kLibcCandidates, exec_spans, read_spans, &matched));
     CHECK_TRUE(!exec_spans.empty());
     CHECK_TRUE(exec_spans[0].size > 0 && exec_spans[0].size < 50 * 1024 * 1024);
+
+    // Verify PatchBytesSafe preserves original page PROT_WRITE permissions from /proc/self/maps
+    // instead of blindly restoring PROT_READ | PROT_EXEC (which would fault on subsequent writes!).
+    const long page_sz = ::sysconf(_SC_PAGESIZE);
+    if (page_sz > 0) {
+        void *rw_page = ::mmap(nullptr, static_cast<size_t>(page_sz), PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK_TRUE(rw_page != MAP_FAILED);
+        if (rw_page != MAP_FAILED) {
+            auto *bytes = static_cast<uint8_t *>(rw_page);
+            bytes[0] = 0x74;
+            bytes[1] = 0x10;
+            const uint8_t expected_old[2] = {0x74, 0x10};
+            const uint8_t replacement[2] = {0x90, 0x90};
+            CHECK_TRUE(gbe::patches::PatchBytesSafe(bytes, expected_old, replacement, sizeof(replacement)));
+            CHECK_EQ(bytes[0], static_cast<uint8_t>(0x90));
+            CHECK_EQ(bytes[1], static_cast<uint8_t>(0x90));
+            // Must STILL be writable without SIGSEGV!
+            bytes[2] = 0xCC;
+            CHECK_EQ(bytes[2], static_cast<uint8_t>(0xCC));
+            ::munmap(rw_page, static_cast<size_t>(page_sz));
+        }
+    }
 #endif
 
-    // Verify AppID runtime policies for Dota 2 (570), CS:GO (730), and generic games (480).
+    // Verify AppID runtime policies for unknown (0), Dota 2 (570), CS:GO (730), and generic games (480).
+    const auto zero_pol = gbe::profiles::GetAppRuntimePolicy(0u);
+    CHECK_TRUE(!zero_pol.force_client_logged_on);
+    CHECK_TRUE(!zero_pol.enable_netsock_lan_patch);
+    CHECK_TRUE(!zero_pol.enable_dota_binary_patches);
+
     const auto dota_pol = gbe::profiles::GetAppRuntimePolicy(570u);
     CHECK_TRUE(dota_pol.force_client_logged_on);
     CHECK_TRUE(dota_pol.suppress_auth_ticket_cancel_broadcast);
     CHECK_TRUE(dota_pol.intercept_p2p_rendezvous_for_lan);
+    CHECK_TRUE(dota_pol.enable_netsock_lan_patch);
+    CHECK_TRUE(dota_pol.enable_dota_binary_patches);
 
     const auto csgo_pol = gbe::profiles::GetAppRuntimePolicy(730u);
     CHECK_TRUE(csgo_pol.force_client_logged_on);
     CHECK_TRUE(!csgo_pol.suppress_auth_ticket_cancel_broadcast);
+    CHECK_TRUE(csgo_pol.enable_netsock_lan_patch);
+    CHECK_TRUE(!csgo_pol.enable_dota_binary_patches);
 
     const auto spacewar_pol = gbe::profiles::GetAppRuntimePolicy(480u);
     CHECK_TRUE(!spacewar_pol.force_client_logged_on);
     CHECK_TRUE(!spacewar_pol.intercept_p2p_rendezvous_for_lan);
+    CHECK_TRUE(!spacewar_pol.enable_netsock_lan_patch);
+    CHECK_TRUE(!spacewar_pol.enable_dota_binary_patches);
 }
 
 void TestDotaSessionHubFsmAndReconnect() {
@@ -476,6 +563,22 @@ void TestDotaSessionHubFsmAndReconnect() {
     CHECK_EQ(consumed_id, 29999999999999999ULL);
     CHECK_TRUE(!hub.IsNormalSignoutPendingAfter25());
 
+    // 5. Strategy Time repeated set swaps (Set A -> B -> C -> D) on same hero MUST accumulate all touched item IDs
+    //    so Showcase / Pre-Game SOUpdate(26) clears every earlier set, and reset on hero switch or lobby reset.
+    hub.RecordLastEquipModifiedItems(108u, {9076ULL, 9077ULL, 9078ULL});
+    hub.RecordLastEquipModifiedItems(108u, {9076ULL, 9077ULL, 9078ULL, 12293ULL, 12294ULL, 12295ULL});
+    hub.RecordLastEquipModifiedItems(108u, {12293ULL, 12294ULL, 12295ULL, 14197ULL, 14199ULL, 14200ULL});
+    hub.RecordLastEquipModifiedItems(108u, {14197ULL, 14199ULL, 14200ULL, 19936ULL, 19938ULL, 19939ULL});
+    const auto acc_108 = hub.GetLastEquipModifiedItemsForHero(108u);
+    CHECK_EQ(acc_108.size(), static_cast<size_t>(12));
+    CHECK_TRUE(std::find(acc_108.begin(), acc_108.end(), 9076ULL) != acc_108.end());
+    CHECK_TRUE(std::find(acc_108.begin(), acc_108.end(), 19939ULL) != acc_108.end());
+
+    // Switching hero resets the accumulated list to the new hero's items.
+    hub.RecordLastEquipModifiedItems(5u, {7713ULL});
+    CHECK_TRUE(hub.GetLastEquipModifiedItemsForHero(108u).empty());
+    CHECK_EQ(hub.GetLastEquipModifiedItemsForHero(5u).size(), static_cast<size_t>(1));
+
     hub.ResetAllForTests();
 }
 
@@ -487,8 +590,11 @@ constexpr uint32_t MakeIPv4(uint8_t a, uint8_t b, uint8_t c, uint8_t d) noexcept
 }
 
 void TestLanIpFilterPreservesVirtualLan() {
-    // Poison ranges must be rejected:
+    // Poison ranges must be rejected (including full 0.0.0.0/8 and 240.0.0.0/4 Class E / Fake-IP):
     CHECK_TRUE(gbe::net::IsPoisonConnectIPv4(MakeIPv4(0, 0, 0, 0)));
+    CHECK_TRUE(gbe::net::IsPoisonConnectIPv4(MakeIPv4(0, 1, 2, 3)));
+    CHECK_TRUE(gbe::net::IsPoisonConnectIPv4(MakeIPv4(240, 0, 0, 1)));
+    CHECK_TRUE(gbe::net::IsPoisonConnectIPv4(MakeIPv4(250, 10, 20, 30)));
     CHECK_TRUE(gbe::net::IsPoisonConnectIPv4(MakeIPv4(255, 255, 255, 255)));
     CHECK_TRUE(gbe::net::IsPoisonConnectIPv4(MakeIPv4(169, 254, 68, 6)));     // APIPA / Valve SDR FakeIP
     CHECK_TRUE(gbe::net::IsPoisonConnectIPv4(MakeIPv4(198, 18, 0, 1)));       // Clash TUN Fake-IP
@@ -594,6 +700,7 @@ void TestEconItemVpkPersistenceFilter() {
     vpk_item.attributes.push_back(MockAttr{400u});
 
     CHECK_TRUE(gbe::econ::IsDotaVpkAutoLocalItemId(0x40003BD3ULL));
+    CHECK_TRUE(!gbe::econ::IsDotaVpkAutoLocalItemId(gbe::econ::kDotaStoreGrantIdPrefix + 1u));
     CHECK_TRUE(!gbe::econ::ShouldPersistEconItem(vpk_item));
 
     // 2. Equipping it marks it persistent; unequipping it returns to non-persistent
@@ -1128,6 +1235,104 @@ void TestDotaMultiNicEndpointLockAndEarlyReconnect() {
     hub.ResetAllForTests();
 }
 
+void TestWireOverflowAndVpkVdfHardening() {
+    using namespace gbe::gc;
+
+    // 1. 10th-byte varint overflow (> 0x01) must be rejected; UINT64_MAX (10th byte == 0x01) must succeed.
+    const uint8_t max_u64_varint[10] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01};
+    size_t off = 0;
+    uint64_t val = 0;
+    CHECK_TRUE(ReadVarUint64(max_u64_varint, sizeof(max_u64_varint), off, val));
+    CHECK_EQ(val, UINT64_MAX);
+
+    const uint8_t overflow_varint[10] = {0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02};
+    off = 0;
+    CHECK_TRUE(!ReadVarUint64(overflow_varint, sizeof(overflow_varint), off, val));
+
+    // 2. 32-bit header length wraparound (8u + 0xFFFFFFFCu == 4u) must be rejected cleanly!
+    std::string malicious_direct;
+    AppendFixed32LE(malicious_direct, 7038u | kProtoMask);
+    AppendFixed32LE(malicious_direct, 0xFFFFFFFCu);
+    malicious_direct.append("abcd");
+    GcDecodedPacket pkt{};
+    CHECK_TRUE(!DecodeDirectGcPacket(570u, 1ULL, 7038u | kProtoMask,
+                                     malicious_direct.data(), static_cast<uint32_t>(malicious_direct.size()), pkt));
+    CHECK_TRUE(!DecodeWrappedClientToGcPacket(570u, 1ULL,
+                                              malicious_direct.data(), static_cast<uint32_t>(malicious_direct.size()), pkt));
+
+    // 3. VDF block comments (/* ... */), conditional tags ([$WIN32]), and >64 recursion depth cap.
+    const std::string conditional_vdf = R"VDF(
+    /* Multi-line
+       block comment */
+    "root"
+    {
+        "win_key" "win_val" [$WIN32]
+        "linux_key" "linux_val" [!$WIN32]
+        "nested" /* inline comment */
+        {
+            "inner" "ok"
+        }
+    }
+    )VDF";
+    gbe::vdf::Node parsed_vdf;
+    CHECK_TRUE(gbe::vdf::ParseText(conditional_vdf, parsed_vdf));
+    const auto *root_node = parsed_vdf.find("root");
+    CHECK_TRUE(root_node != nullptr);
+    if (root_node) {
+        CHECK_EQ(root_node->get_string("win_key"), std::string("win_val"));
+        CHECK_EQ(root_node->get_string("linux_key"), std::string("linux_val"));
+        const auto *nested = root_node->find("nested");
+        CHECK_TRUE(nested != nullptr && nested->get_string("inner") == "ok");
+    }
+
+    // Build 80-level deep VDF -> must fail cleanly without stack overflow.
+    std::string deep_vdf;
+    for (int i = 0; i < 80; ++i)
+        deep_vdf.append("\"n\" { ");
+    deep_vdf.append("\"k\" \"v\" ");
+    for (int i = 0; i < 80; ++i)
+        deep_vdf.append("} ");
+    gbe::vdf::Node deep_root;
+    CHECK_TRUE(!gbe::vdf::ParseText(deep_vdf, deep_root));
+
+    // 4. VPK with invalid entry terminator (0x1234 instead of 0xFFFF) must be rejected.
+#ifdef __WINDOWS__
+    const std::string bad_vpk_path = "test_bad_term_dir.vpk";
+#else
+    const std::string bad_vpk_path = "/tmp/test_bad_term_dir.vpk";
+#endif
+    std::string tree;
+    auto push_cstr = [&](const char *s) { tree.append(s, std::strlen(s) + 1); };
+    push_cstr("txt");
+    push_cstr("scripts");
+    push_cstr("bad");
+    const uint32_t crc = 0;
+    const uint16_t preload = 0;
+    const uint16_t archive_idx = 0x7FFFu;
+    const uint32_t offset = 0;
+    const uint32_t length = 2;
+    const uint16_t bad_term = 0x1234u;
+    tree.append(reinterpret_cast<const char *>(&crc), 4);
+    tree.append(reinterpret_cast<const char *>(&preload), 2);
+    tree.append(reinterpret_cast<const char *>(&archive_idx), 2);
+    tree.append(reinterpret_cast<const char *>(&offset), 4);
+    tree.append(reinterpret_cast<const char *>(&length), 4);
+    tree.append(reinterpret_cast<const char *>(&bad_term), 2);
+    push_cstr("");
+    push_cstr("");
+    push_cstr("");
+    {
+        std::ofstream out(bad_vpk_path, std::ios::binary);
+        const uint32_t hdr[7] = {0x55AA1234u, 2u, static_cast<uint32_t>(tree.size()), 2u, 0u, 0u, 0u};
+        out.write(reinterpret_cast<const char *>(hdr), sizeof(hdr));
+        out.write(tree.data(), static_cast<std::streamsize>(tree.size()));
+        out.write("ok", 2);
+    }
+    std::string extracted;
+    CHECK_TRUE(!gbe::vpk::ExtractFileFromVpk(bad_vpk_path, "txt", "scripts", "bad", extracted));
+    std::remove(bad_vpk_path.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -1147,6 +1352,7 @@ int main() {
     TestDotaRematchLanOwnerSignonAndAbandonGuards();
     TestDotaLobbyChatMemberNamesAnd2014Resolution();
     TestDotaMultiNicEndpointLockAndEarlyReconnect();
+    TestWireOverflowAndVpkVdfHardening();
 
     if (g_failures == 0) {
         std::printf("[PASS] All test_gc_refactor suites passed (0 failures).\n");

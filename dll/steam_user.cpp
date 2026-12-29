@@ -732,12 +732,13 @@ void Steam_User::CancelAuthTicket( HAuthTicket hAuthTicket )
     // When the player disconnects from a game server, Dota calls CancelAuthTicket.
     // The subsequent SendP2PRendezvous from Valve DLL will be intercepted to fire
     // GameServerChangeRequested_t with the LAN IP instead.
-    {
+    if (!is_server &&
+        gbe::profiles::GetAppRuntimePolicy(settings->get_local_game_id().AppID()).intercept_p2p_rendezvous_for_lan) {
         GBE_DotaReconnectContext ctx{};
-        if (GBE_GetDotaReconnectContext(&ctx) && ctx.game_state >= 2) {
+        if (GBE_GetDotaReconnectContext(&ctx)) {
             GBE_dota_reconnect_eligible.store(true);
-            GBE_ReconnectLog("GBE_RECONNECT", "CancelAuthTicket: set reconnect_eligible=true server_id=%llu connect=%s",
-                (unsigned long long)ctx.server_id, ctx.connect);
+            GBE_ReconnectLog("GBE_RECONNECT", "CancelAuthTicket: set reconnect_eligible=true server_id=%llu game_state=%u connect=%s",
+                (unsigned long long)ctx.server_id, ctx.game_state, ctx.connect);
         }
     }
 

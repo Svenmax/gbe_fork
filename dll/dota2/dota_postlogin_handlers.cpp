@@ -1,4 +1,4 @@
-/* Dota 2 Login Sync, Welcome Handshake & Unified/Direct Post-Login GC Dispatch */
+/* Dota 2 Login Sync, Welcome Handshake & Unified GC Router Dispatch */
 
 #include "dota2/dota_gc_coordinator.h"
 #include "dll/steam_game_coordinator.h"
@@ -54,13 +54,19 @@ bool DotaGcCoordinator::ReplayHostEquippedItemsAndRefreshWearables(
     if (owner_hero_id != 0u &&
         (force_local_wearable_refresh ||
          !hub.HasRefreshedHostLocalWearables(lobby.lobby_id, owner_steam_id, owner_hero_id))) {
+        const bool server_updated = GBE_PushDotaHeroEquippedItemUpdatesToGC(
+            &host_,
+            owner_id,
+            owner_hero_id,
+            client_items,
+            safe_reason);
         const bool client_updated = GBE_PushDotaHeroEquippedItemUpdatesToClientGC(
             &client_gc,
             owner_id,
             owner_hero_id,
             client_items,
             safe_reason);
-        if (client_updated || server_refreshed) {
+        if (client_updated || server_updated || server_refreshed) {
             host_.request_wearable_respawn(owner_id, 0.1);
             host_.request_wearable_respawn(owner_id, 1.5);
             client_gc.request_wearable_respawn(owner_id, 0.1);
@@ -68,12 +74,13 @@ bool DotaGcCoordinator::ReplayHostEquippedItemsAndRefreshWearables(
             hub.MarkHostLocalWearablesRefreshed(lobby.lobby_id, owner_steam_id, owner_hero_id);
             GBE_GC_DebugLog(
                 "GC_DOTA_DIRECT",
-                "requested host wearable refresh (dual 1029 + client SOUpdate26): steam64=%llu hero_id=%u lobby_id=%llu source_job=%llu client_updated=%u server_refreshed=%u reason=%s",
+                "requested host wearable refresh (dual 1029 + server/client SOUpdate26): steam64=%llu hero_id=%u lobby_id=%llu source_job=%llu client_updated=%u server_updated=%u server_refreshed=%u reason=%s",
                 static_cast<unsigned long long>(owner_steam_id),
                 owner_hero_id,
                 static_cast<unsigned long long>(lobby.lobby_id),
                 static_cast<unsigned long long>(source_job),
                 client_updated ? 1u : 0u,
+                server_updated ? 1u : 0u,
                 server_refreshed ? 1u : 0u,
                 safe_reason);
         }
@@ -84,7 +91,8 @@ bool DotaGcCoordinator::ReplayHostEquippedItemsAndRefreshWearables(
 
 void DotaGcCoordinator::MaybePrimeServerWelcomeFromCache(const char *reason)
 {
-    if (!is_server_ || !GetDotaSessionHub().last_server_hello().valid)
+    const GBE_DotaServerHelloContext cached_hello = GetDotaSessionHub().last_server_hello();
+    if (!is_server_ || !cached_hello.valid)
         return;
 
     if (!host_.is_gc_initialized())
@@ -112,7 +120,7 @@ void DotaGcCoordinator::MaybePrimeServerWelcomeFromCache(const char *reason)
     if (!GBE_BuildDirectDotaServerWelcome(
             LocalSteamId64(),
             LocalAppId(),
-            GetDotaSessionHub().last_server_hello(),
+            cached_hello,
             welcome_message)) {
         GBE_GC_DebugLog(
             "GC_DOTA_SERVER_HELLO",
@@ -128,7 +136,7 @@ void DotaGcCoordinator::MaybePrimeServerWelcomeFromCache(const char *reason)
         reason ? reason : "unknown",
         static_cast<unsigned long long>(lobby.lobby_id),
         welcome_message.size(),
-        GetDotaSessionHub().last_server_hello().active_version);
+        cached_hello.active_version);
     host_.push_incoming_immediate(EGCBaseClientMsg::k_EMsgGCServerWelcome | GBE_kProtoMask, welcome_message);
 
     std::string runtime_cache_message;
@@ -144,7 +152,7 @@ void DotaGcCoordinator::MaybePrimeServerWelcomeFromCache(const char *reason)
     }
 }
 
-void DotaGcCoordinator::PushLoginSyncMessages()
+void DotaGcCoordinator::PushLoginSyncMessages(const gc::GcDeliveryContext *explicit_delivery)
 {
     if (login_sync_sent_)
         return;
@@ -177,677 +185,481 @@ void DotaGcCoordinator::PushLoginSyncMessages()
                         static_cast<unsigned long long>(steam_id), account_id);
     }
 
+    const gc::GcDeliveryContext delivery = explicit_delivery ? *explicit_delivery : ActiveClientDelivery();
     login_sync_sent_ = true;
-    GBE_GC_DebugLog("GC_DOTA_SYNC", "queueing CacheSubscribed replay size=%zu steamid=%llu accountid=%u",
-                    cache_subscribed_message.size(), static_cast<unsigned long long>(steam_id), account_id);
-    host_.push_incoming_immediate(24u | GBE_kProtoMask, cache_subscribed_message);
+    GBE_GC_DebugLog("GC_DOTA_SYNC", "queueing CacheSubscribed replay size=%zu steamid=%llu accountid=%u wrapped=%d",
+                    cache_subscribed_message.size(), static_cast<unsigned long long>(steam_id), account_id,
+                    delivery.wrapped ? 1 : 0);
+    SendGcPacket(delivery, 24u, cache_subscribed_message);
 }
 
-bool DotaGcCoordinator::DispatchUnifiedGcRoute(const gc::GcDecodedPacket &packet)
+std::string DotaGcCoordinator::ResolveAccountPersonaName(uint32 target_account_id) const
 {
-    static const gc::GcMessageRouter<DotaGcCoordinator> router = []() {
-        gc::GcMessageRouter<DotaGcCoordinator> r;
+    if (target_account_id == 0u || target_account_id == LocalAccountId())
+        return LocalPlayerName();
 
-        r.Register(GBE_kDotaJoinChatChannel, "JoinChatChannel(7009)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandleJoinChatChannelRequest(p.body, p.delivery);
-        });
-        r.Register(GBE_kDotaLeaveChatChannel, "LeaveChatChannel(7272)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandleLeaveChatChannelRequest(p.body, p.delivery);
-        });
-        r.Register(GBE_kDotaChatMessage, "ChatMessage(7273)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandleChatMessageRequest(p.body, p.delivery);
-        });
-        r.Register(GBE_kDotaPracticeLobbyCreate, "PracticeLobbyCreate(7038)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            if (!p.has_source_job) {
-                GBE_GC_DebugLog("GC_DOTA_LOBBY", "[LOBBY] Missing request job for 7038 create request");
-                return true;
-            }
-            return gc.HandlePracticeLobbyCreateRequest(p.body, p.delivery, p.source_job_id);
-        });
-        r.Register(GBE_kDotaLobbyList, "LobbyList(8011)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandleLobbyListRequest(p.delivery, p.has_source_job, p.source_job_id);
-        });
-        r.Register(GBE_kDotaFriendPracticeLobbyListRequest, "FriendPracticeLobbyList(7111)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandleFriendPracticeLobbyListRequest(p.delivery);
-        });
-        r.Register(GBE_kGCInviteToLobby, "InviteToLobby(4512)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandleInviteToLobbyRequest(p.body, p.delivery);
-        });
-        r.Register(GBE_kGCLobbyInviteResponse, "LobbyInviteResponse(4513)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandleLobbyInviteResponseRequest(p.body, p.delivery);
-        });
-        r.Register(GBE_kDotaPracticeLobbyJoin, "PracticeLobbyJoin(7044)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandlePracticeLobbyJoinRequest(p.body, p.delivery, p.has_source_job, p.source_job_id);
-        });
-        r.Register(GBE_kDotaPracticeLobbyLeave, "PracticeLobbyLeave(7040)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandlePracticeLobbyLeaveRequest(p.delivery);
-        });
-        r.Register(GBE_kDotaPracticeLobbyLaunch, "PracticeLobbyLaunch(7041)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandlePracticeLobbyLaunchRequest(p.delivery, p.has_source_job, p.source_job_id);
-        });
-        r.Register(GBE_kDotaPracticeLobbySetDetails, "PracticeLobbySetDetails(7046)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandlePracticeLobbySetDetailsRequest(p.body, p.delivery);
-        });
-        r.Register(GBE_kDotaPracticeLobbySetTeamSlot, "PracticeLobbySetTeamSlot(7047)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandlePracticeLobbySetTeamSlotRequest(p.body, p.delivery, p.has_source_job, p.source_job_id);
-        });
-        r.Register(GBE_kDotaPracticeLobbyKick, "PracticeLobbyKick(7081)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandlePracticeLobbyKickRequest(p.body, p.delivery);
-        });
-        r.Register(GBE_kDotaPracticeLobbyJoinBroadcastChannel, "JoinBroadcastChannel(7149)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandlePracticeLobbyJoinBroadcastChannelRequest(p.body, p.delivery, p.has_source_job, p.source_job_id);
-        });
-        r.Register(GBE_kDotaLobbyUpdateBroadcastChannelInfo, "UpdateBroadcastChannelInfo(7367)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandleLobbyUpdateBroadcastChannelInfoRequest(p.body, p.delivery);
-        });
-        r.Register(GBE_kDotaPracticeLobbyCloseBroadcastChannel, "CloseBroadcastChannel(8054)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandlePracticeLobbyCloseBroadcastChannelRequest(p.body, p.delivery);
-        });
-        r.Register(GBE_kDotaDestroyLobbyRequest, "DestroyLobby(8246)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandleDestroyLobbyRequest(p.delivery, p.has_source_job, p.source_job_id);
-        });
-        r.Register(GBE_kDotaAbandonCurrentGame, "AbandonCurrentGame(7035)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandleAbandonCurrentGameRequest(p.delivery);
-        });
-        r.Register(GBE_kDotaGameMatchSignOut, "GameMatchSignOut(7004)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandleGameMatchSignOutRequest(p.delivery, p.has_source_job, p.source_job_id);
-        });
-        r.Register(GBE_kDotaAddSocket, "AddSocket(1087)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandleAddSocketRequest(reinterpret_cast<const uint8 *>(p.body.data()), p.body.size(), p.has_source_job, p.source_job_id);
-        }, /*allow_direct=*/true, /*allow_wrapped=*/false);
-        r.Register(GBE_kDotaFindTopSourceTVGames, "FindTopSourceTVGames(8009)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandleFindTopSourceTVGamesRequest(p.delivery, p.has_source_job, p.source_job_id);
-        });
-        r.Register(7073u, "SpectateFriendGame(7073)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandleSpectateFriendGameRequest(p.body, p.delivery, p.has_source_job, p.source_job_id);
-        });
-        r.Register(7091u, "WatchGame(7091)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            return gc.HandleWatchGameRequest(p.body, p.delivery, p.has_source_job, p.source_job_id);
-        });
-        return r;
-    }();
-    return router.Dispatch(*this, packet);
-}
-
-bool DotaGcCoordinator::HandleWrappedPostLoginRequest(const void *pubData, uint32 cubData)
-{
-    gc::GcDecodedPacket packet{};
-    if (!gc::DecodeWrappedClientToGcPacket(LocalAppId(), LocalSteamId64(), pubData, cubData, packet))
-        return false;
-    return DispatchUnifiedGcRoute(packet);
-}
-
-bool DotaGcCoordinator::HandleDirectPostLoginRequest(uint32 unMsgType, const void *pubData, uint32 cubData)
-{
-    SyncInstanceCursors("direct_post_login_request");
-
-    const uint32 request_emsg = GBE_GC_MaskedEMsg(unMsgType);
-
-    ProtoBufMsgHeader_t hdr{};
-    CMsgProtoBufHeader protohdr;
-    const uint8 *body = nullptr;
-    size_t body_size = 0;
-    if (!GBE_ParseDirectProtoContext(pubData, cubData, hdr, protohdr, body, body_size)) {
-        GBE_GC_DebugLog("GC_DOTA_DIRECT", "failed parsing direct request req=%u len=%u", request_emsg, cubData);
-        return false;
-    }
-
-    const bool has_source_job = protohdr.has_job_id_source();
-    const uint64 source_job = has_source_job ? protohdr.job_id_source() : 0ull;
-
-    {
-        gc::GcDecodedPacket direct_pkt{};
-        direct_pkt.valid = true;
-        direct_pkt.inner_emsg = request_emsg;
-        direct_pkt.has_source_job = has_source_job;
-        direct_pkt.source_job_id = source_job;
-        direct_pkt.body.assign(reinterpret_cast<const char *>(body), body_size);
-        direct_pkt.delivery = DirectDelivery();
-
-        if (DispatchUnifiedGcRoute(direct_pkt))
-            return true;
-    }
-
-    if (HandleDirectEconRequest(request_emsg, body, body_size, has_source_job, source_job))
-        return true;
-
-    auto send_built_direct = [&](uint32 resp_emsg, const std::string &payload) -> bool {
-        host_.push_incoming_immediate(resp_emsg | GBE_kProtoMask, payload);
-        return true;
-    };
-
-    if (request_emsg == 8727) {
-        std::string response_message;
-        if (GBE_BuildDota8728ResponsePayload(has_source_job, source_job, response_message))
-            send_built_direct(8728u, response_message);
-        return true;
-    }
-    if (request_emsg == 8886) {
-        std::string response_message;
-        if (GBE_BuildDota8887ResponsePayload(has_source_job, source_job, response_message))
-            send_built_direct(8887u, response_message);
-        return true;
-    }
-    if (request_emsg == 7427) {
-        std::string response_message;
-        if (GBE_BuildDota7428ResponsePayload(has_source_job, source_job, response_message))
-            send_built_direct(7428u, response_message);
-        return true;
-    }
-    if (request_emsg == 8793) {
-        std::string response_message;
-        if (GBE_BuildDota8794ResponsePayload(has_source_job, source_job, response_message))
-            send_built_direct(8794u, response_message);
-        return true;
-    }
-    if (request_emsg == 4523) {
-        std::string response_message;
-        if (GBE_BuildDota4524ResponsePayload(has_source_job, source_job, response_message))
-            send_built_direct(4524u, response_message);
-        return true;
-    }
-    if (request_emsg == 7534) {
-        uint64 account_id_field = LocalAccountId();
-        GBE_ExtractProtoFieldUint64(body, body_size, GBE_FindProtoField(body, body_size, 1), account_id_field);
-        std::string response_message;
-        if (GBE_BuildDota7535ResponsePayload(static_cast<uint32>(account_id_field), has_source_job, source_job, response_message))
-            send_built_direct(7535u, response_message);
-        return true;
-    }
-    if (request_emsg == 2581) {
-        uint64 account_id_field = LocalAccountId();
-        GBE_ExtractProtoFieldUint64(body, body_size, GBE_FindProtoField(body, body_size, 1), account_id_field);
-        std::string response_message;
-        if (GBE_BuildDota2582LookupAccountNameResponsePayload(
-                static_cast<uint32>(account_id_field), LocalPlayerName(), has_source_job, source_job, response_message)) {
-            send_built_direct(2582u, response_message);
+    const DotaLobbyState lobby = CurrentLobby();
+    if (lobby.valid) {
+        if (lobby.owner_account_id == target_account_id && !lobby.owner_name.empty())
+            return lobby.owner_name;
+        for (const auto &member : lobby.members) {
+            if (member.account_id == target_account_id && !member.name.empty() && member.name != "Lobby Host")
+                return member.name;
         }
-        return true;
-    }
-    if (request_emsg == 7503) {
-        (void)GBE_ParseDotaEmptyRequestShape(body, body_size);
-        std::string response_message;
-        if (GBE_BuildDota7504ResponsePayload(LocalAccountId(), has_source_job, source_job, response_message))
-            send_built_direct(7504u, response_message);
-        return true;
-    }
-    if (request_emsg == 8095) {
-        (void)GBE_ParseDotaEmptyRequestShape(body, body_size);
-        std::string response_message;
-        if (GBE_BuildDota8096ResponsePayload(LocalAccountId(), has_source_job, source_job, response_message))
-            send_built_direct(8096u, response_message);
-        return true;
-    }
-    if (request_emsg == 8800) {
-        (void)GBE_ParseDotaEmptyRequestShape(body, body_size);
-        std::string response_message;
-        if (GBE_BuildDota8801ResponsePayload(has_source_job, source_job, response_message))
-            send_built_direct(8801u, response_message);
-        return true;
-    }
-    if (request_emsg == 8879) {
-        const GBE_DotaRankRequestShape request_shape = GBE_ParseDotaRankRequestShape(body, body_size);
-        std::string response_message;
-        if (GBE_BuildDota8880ResponsePayload(request_shape, has_source_job, source_job, response_message))
-            send_built_direct(8880u, response_message);
-        return true;
     }
 
-    if (request_emsg == 7450) {
-        std::vector<uint32> account_ids;
-        if (!GBE_ExtractProtoPackedUint32Field(body, body_size, GBE_FindProtoField(body, body_size, 1), account_ids) || account_ids.empty())
-            account_ids.push_back(LocalAccountId());
+    Steam_Client *sc = get_steam_client();
+    if (sc && sc->steam_friends) {
+        const CSteamID target_sid(target_account_id, k_unSteamUserDefaultInstance, k_EUniversePublic, k_EAccountTypeIndividual);
+        const char *friend_name = sc->steam_friends->GetFriendPersonaName(target_sid);
+        if (friend_name && friend_name[0] != '\0' && std::strcmp(friend_name, "Unknown User") != 0)
+            return std::string(friend_name);
+    }
 
-        std::string response_message;
-        if (!GBE_BuildDota7451BatchPlayerResourcesResponsePayload(account_ids, has_source_job, source_job, response_message))
-            return true;
+    return std::to_string(target_account_id);
+}
 
-        host_.push_incoming_immediate(7451u | GBE_kProtoMask, response_message);
+bool DotaGcCoordinator::HandleBatchPlayerResourcesRequest(const gc::GcDecodedPacket &packet)
+{
+    const auto *body = reinterpret_cast<const uint8 *>(packet.body.data());
+    const size_t body_size = packet.body.size();
 
-        if (is_server_) {
-            DotaGcCoordinator *client_dota = PeerCoordinator();
-            Steam_Game_Coordinator *client_gc = client_dota ? &client_dota->host() : nullptr;
+    std::vector<uint32> account_ids;
+    if (!GBE_ExtractProtoPackedUint32Field(body, body_size, GBE_FindProtoField(body, body_size, 1), account_ids) || account_ids.empty()) {
+        account_ids.push_back(LocalAccountId());
+    }
 
-            for (uint32 target_account_id : account_ids) {
-                const uint64 player_steam64 = static_cast<uint64>(target_account_id) + 76561197960265728ull;
-                const CSteamID player_steam_id(player_steam64);
+    std::string response_message;
+    if (!GBE_BuildDota7451BatchPlayerResourcesResponsePayload(
+            account_ids, packet.has_source_job, packet.source_job_id, response_message)) {
+        return true;
+    }
 
-                std::vector<const Econ_Item *> equipped_items;
-                const uint64 local_steam64 = LocalSteamId64();
-                const uint64 owner_steam64 = GetLobbyOwnerSteamId();
-                const bool is_host_player = (player_steam64 == local_steam64 || player_steam64 == owner_steam64);
+    SendGcPacket(packet.delivery, 7451u, response_message);
 
-                if (is_host_player && client_gc) {
-                    for (const auto &item : client_gc->get_items()) {
-                        if (!item.equip_states.empty())
-                            equipped_items.push_back(&item);
-                    }
-                } else if (host_.has_items_for_user(player_steam64)) {
-                    for (const auto &item : host_.get_items_for_user(player_steam64)) {
-                        if (!item.equip_states.empty())
-                            equipped_items.push_back(&item);
-                    }
-                }
+    if (is_server_) {
+        DotaGcCoordinator *client_dota = PeerCoordinator();
+        Steam_Game_Coordinator *client_gc = client_dota ? &client_dota->host() : nullptr;
+        const uint64 host_client_sid = client_dota ? client_dota->LocalSteamId64() : 0ull;
 
-                if (equipped_items.empty())
-                    continue;
+        for (uint32 target_account_id : account_ids) {
+            if (target_account_id == 0u)
+                continue;
+            const CSteamID player_steam_id(target_account_id, k_unSteamUserDefaultInstance, k_EUniversePublic, k_EAccountTypeIndividual);
+            const uint64 player_steam64 = player_steam_id.ConvertToUint64();
+            const bool is_host_player = (host_client_sid != 0ull && player_steam64 == host_client_sid);
 
-                std::string owner_soid;
-                GBE_AppendProtoVarIntField(owner_soid, 1u, 1u);
-                GBE_AppendProtoVarIntField(owner_soid, 2u, player_steam64);
+            const std::vector<Econ_Item> *source_items = nullptr;
+            if (is_host_player && client_gc) {
+                source_items = &client_gc->get_items();
+            } else if (host_.has_items_for_user(player_steam_id)) {
+                source_items = &host_.get_items_for_user(player_steam_id);
+            }
 
-                std::string subscribed_type;
-                GBE_AppendProtoVarIntField(subscribed_type, 1u, 1u);
-                for (const Econ_Item *item_ptr : equipped_items) {
-                    const std::string serialized = client_gc
-                        ? client_gc->serialize_item_to_gcprotobuf(*item_ptr, player_steam_id)
-                        : host_.serialize_item_to_gcprotobuf(*item_ptr, player_steam_id);
-                    GBE_AppendProtoBytesField(subscribed_type, 2u, serialized);
-                }
-
-                std::string cache_body;
-                GBE_AppendProtoBytesField(cache_body, 2u, subscribed_type);
-                GBE_AppendProtoFixed64Field(cache_body, 3u, 1ull);
-                GBE_AppendProtoBytesField(cache_body, 4u, owner_soid);
-
-                std::string cache_message;
-                GBE_BuildDotaZeroHeaderPayload(GBE_kDotaCacheSubscribed, cache_body, cache_message);
-                host_.push_incoming_immediate(GBE_kDotaCacheSubscribed | GBE_kProtoMask, cache_message);
+            if (source_items && !source_items->empty()) {
+                (void)GBE_PushDotaPlayerEquippedItemsCacheToGC(
+                    &host_, player_steam_id, *source_items, true, "7450_batch_player_resources");
             }
         }
-
-        return true;
     }
 
-    if (request_emsg == 7034) {
-        const GBE_Dota7034RequestShape request_shape = GBE_ParseDota7034RequestShape(body, body_size);
-        DotaLobbyState lobby = CurrentLobby();
+    return true;
+}
 
-        if (lobby.active && lobby.lobby_id != 0 && lobby.match_id != 0 && (lobby.server_id != 0 || !lobby.connect.empty())) {
-            const uint64 owner_steam64 = GetLobbyOwnerSteamId();
-            if (request_shape.has_draft_steam_id && request_shape.draft_steam_id == owner_steam64) {
-                const uint32 draft_owner_slot = request_shape.has_draft_team_slot ? (request_shape.draft_team_slot + 1u) : 0u;
-                if ((request_shape.has_draft_team && lobby.owner_team != request_shape.draft_team) ||
-                    (draft_owner_slot != 0u && lobby.owner_slot != draft_owner_slot)) {
-                    lobby = MutateAuthoritativeLobby("7034_draft_team_slot", [&](DotaLobbyState &s) {
-                        if (request_shape.has_draft_team)
-                            s.owner_team = request_shape.draft_team;
-                        if (draft_owner_slot != 0u)
-                            s.owner_slot = draft_owner_slot;
-                    });
+bool DotaGcCoordinator::HandleConnectedPlayersRequest(const gc::GcDecodedPacket &packet)
+{
+    const auto *body = reinterpret_cast<const uint8 *>(packet.body.data());
+    const size_t body_size = packet.body.size();
+    const uint32 request_emsg = packet.inner_emsg;
+    const bool has_source_job = packet.has_source_job;
+    const uint64 source_job = packet.source_job_id;
+
+    const GBE_Dota7034RequestShape request_shape = GBE_ParseDota7034RequestShape(body, body_size);
+    DotaLobbyState lobby = CurrentLobby();
+
+    if (lobby.active && lobby.lobby_id != 0 && lobby.match_id != 0 && (lobby.server_id != 0 || !lobby.connect.empty())) {
+        const uint64 owner_steam64 = GetLobbyOwnerSteamId();
+
+        // Process ALL repeated player drafts (not just index 0).
+        for (const auto &draft : request_shape.drafts) {
+            if (draft.steam_id == 0ull)
+                continue;
+            const uint32 slot_1based = draft.has_team_slot ? (draft.team_slot + 1u) : 0u;
+            bool need_draft_mutate = false;
+            if (draft.steam_id == owner_steam64) {
+                if ((draft.has_team && lobby.owner_team != draft.team) ||
+                    (slot_1based != 0u && lobby.owner_slot != slot_1based)) {
+                    need_draft_mutate = true;
                 }
             }
-
-            if (request_shape.has_connected_steam_id &&
-                request_shape.connected_steam_id == owner_steam64 &&
-                request_shape.has_connected_hero_id &&
-                request_shape.connected_hero_id != 0u &&
-                lobby.owner_hero_id != request_shape.connected_hero_id) {
-                lobby = MutateAuthoritativeLobby("7034_connected_player_hero", [&](DotaLobbyState &s) {
-                    s.owner_hero_id = request_shape.connected_hero_id;
-                    for (auto &member : s.members) {
-                        if (member.steam_id == request_shape.connected_steam_id)
-                            member.hero_id = request_shape.connected_hero_id;
+            for (const auto &m : lobby.members) {
+                if (m.steam_id == draft.steam_id) {
+                    if ((draft.has_team && m.team != draft.team) ||
+                        (slot_1based != 0u && m.slot != slot_1based)) {
+                        need_draft_mutate = true;
+                    }
+                    break;
+                }
+            }
+            if (need_draft_mutate) {
+                lobby = MutateAuthoritativeLobby("7034_draft_team_slot", [&](DotaLobbyState &s) {
+                    if (draft.steam_id == owner_steam64) {
+                        if (draft.has_team)
+                            s.owner_team = draft.team;
+                        if (slot_1based != 0u)
+                            s.owner_slot = slot_1based;
+                    }
+                    for (auto &m : s.members) {
+                        if (m.steam_id == draft.steam_id) {
+                            if (draft.has_team)
+                                m.team = draft.team;
+                            if (slot_1based != 0u)
+                                m.slot = slot_1based;
+                        }
                     }
                 });
+            }
+        }
 
-                if (is_server_) {
-                    if (ReplayHostEquippedItemsAndRefreshWearables(owner_steam64, source_job, "7034_owner_hero_known_server", true)) {
-                        if (request_shape.has_game_state && request_shape.game_state == 4u) {
-                            GetDotaSessionHub().MarkHostPreGameEquipPushed(lobby.lobby_id, owner_steam64, lobby.owner_hero_id);
+        // Process ALL repeated connected players (hero assignments + connection status).
+        for (const auto &cp : request_shape.connected_players) {
+            if (cp.steam_id == 0ull)
+                continue;
+            if (cp.has_hero_id && cp.hero_id != 0u) {
+                bool hero_changed = (cp.steam_id == owner_steam64 && lobby.owner_hero_id != cp.hero_id);
+                if (!hero_changed) {
+                    for (const auto &m : lobby.members) {
+                        if (m.steam_id == cp.steam_id && m.hero_id != cp.hero_id) {
+                            hero_changed = true;
+                            break;
+                        }
+                    }
+                }
+                if (hero_changed) {
+                    lobby = MutateAuthoritativeLobby("7034_connected_player_hero", [&](DotaLobbyState &s) {
+                        if (cp.steam_id == owner_steam64)
+                            s.owner_hero_id = cp.hero_id;
+                        for (auto &member : s.members) {
+                            if (member.steam_id == cp.steam_id)
+                                member.hero_id = cp.hero_id;
+                        }
+                    });
+
+                    if (is_server_ && cp.steam_id == owner_steam64) {
+                        if (ReplayHostEquippedItemsAndRefreshWearables(owner_steam64, source_job, "7034_owner_hero_known_server", true)) {
+                            if (request_shape.has_game_state && request_shape.game_state == 4u) {
+                                GetDotaSessionHub().MarkHostPreGameEquipPushed(lobby.lobby_id, owner_steam64, lobby.owner_hero_id);
+                            }
                         }
                     }
                 }
             }
-
-            if (request_shape.has_connected_steam_id && request_shape.connected_steam_id != 0ull) {
-                if (SetLobbyMemberConnected(request_shape.connected_steam_id, true, "7034_connected_player"))
-                    lobby = CurrentLobby();
-            }
-
-            if (request_shape.has_disconnected_steam_id && request_shape.disconnected_steam_id != 0ull) {
-                if (SetLobbyMemberConnected(request_shape.disconnected_steam_id, false, "7034_disconnected_player"))
-                    lobby = CurrentLobby();
-            }
-
-            if (lobby.state == 1u &&
-                lobby.game_state == 0u &&
-                lobby.launch_phase >= GBE_kDotaLaunchPhaseSetupSynced &&
-                lobby.launch_4511_seen) {
-                if (TryAdvanceLaunchToRun("runtime packet after matched 4511/7034", request_emsg, source_job, "7034_launch_run_after_4511"))
-                    lobby = CurrentLobby();
-            }
-
-            const bool request_advances_to_hero_selection = request_shape.has_game_state && request_shape.game_state >= 2u;
-            const bool request_advances_to_strategy_time =
-                (request_shape.has_game_state && request_shape.game_state >= 3u) ||
-                (request_shape.has_send_reason && request_shape.send_reason == 10u);
-
-            if (lobby.state == 2u && lobby.game_state == 1u) {
-                if (!TryQueueRuntimeLobbyDetailsUpdate("runtime packet after 8870/7034 wait_for_players", request_emsg, source_job, 2u, 1u))
-                    return true;
+            if (SetLobbyMemberConnected(cp.steam_id, true, "7034_connected_player"))
                 lobby = CurrentLobby();
-                if (request_advances_to_hero_selection) {
-                    uint32 remote_count = 0u;
-                    uint32 connected_remote_count = 0u;
-                    if (!ShouldHoldLanLaunchForRemoteMembers(2u, &remote_count, &connected_remote_count)) {
-                        (void)TryQueueRuntimeLobbyDetailsUpdate("runtime packet after 8870/7034 hero_selection", request_emsg, source_job, 2u, 2u);
-                        lobby = CurrentLobby();
-                    }
-                }
-            }
+        }
 
-            if (lobby.state == 2u && lobby.game_state == 0u && lobby.launch_phase >= GBE_kDotaLaunchPhaseRunQueued) {
-                (void)TryQueuePrelaunch021("runtime wait_for_players after 7034", request_emsg, source_job);
+        // Process ALL repeated disconnected players.
+        for (const auto &dp : request_shape.disconnected_players) {
+            if (dp.steam_id == 0ull)
+                continue;
+            if (SetLobbyMemberConnected(dp.steam_id, false, "7034_disconnected_player"))
                 lobby = CurrentLobby();
-            }
+        }
 
-            if (lobby.state == 2u && lobby.game_state == 2u && request_advances_to_strategy_time) {
+        if (lobby.state == 1u &&
+            lobby.game_state == 0u &&
+            lobby.launch_phase >= GBE_kDotaLaunchPhaseSetupSynced &&
+            lobby.launch_4511_seen) {
+            if (TryAdvanceLaunchToRun("runtime packet after matched 4511/7034", request_emsg, source_job, "7034_launch_run_after_4511"))
+                lobby = CurrentLobby();
+        }
+
+        const bool request_advances_to_hero_selection = request_shape.has_game_state && request_shape.game_state >= 2u;
+        const bool request_advances_to_strategy_time =
+            (request_shape.has_game_state && request_shape.game_state >= 3u) ||
+            (request_shape.has_send_reason && request_shape.send_reason == 10u);
+
+        if (lobby.state == 2u && lobby.game_state == 1u) {
+            if (!TryQueueRuntimeLobbyDetailsUpdate("runtime packet after 8870/7034 wait_for_players", request_emsg, source_job, 2u, 1u))
+                return true;
+            lobby = CurrentLobby();
+            if (request_advances_to_hero_selection) {
                 uint32 remote_count = 0u;
                 uint32 connected_remote_count = 0u;
-                if (!ShouldHoldLanLaunchForRemoteMembers(3u, &remote_count, &connected_remote_count)) {
-                    (void)TryQueueRuntimeLobbyDetailsUpdate("runtime packet after 8330/7034 strategy_time", request_emsg, source_job, 2u, 3u);
+                if (!ShouldHoldLanLaunchForRemoteMembers(2u, &remote_count, &connected_remote_count)) {
+                    (void)TryQueueRuntimeLobbyDetailsUpdate("runtime packet after 8870/7034 hero_selection", request_emsg, source_job, 2u, 2u);
                     lobby = CurrentLobby();
                 }
             }
+        }
 
-            if (lobby.state == 2u &&
-                lobby.game_state == 2u &&
-                request_shape.has_game_state && request_shape.game_state == 2u &&
-                request_shape.has_send_reason && request_shape.send_reason == 2u &&
-                lobby.game_mode == 1u) {
-                uint32 remote_count = 0u;
-                uint32 connected_remote_count = 0u;
-                if (!ShouldHoldLanLaunchForRemoteMembers(3u, &remote_count, &connected_remote_count)) {
-                    (void)TryQueueRuntimeLobbyDetailsUpdate("runtime AP hero_selection fallback strategy_time", request_emsg, source_job, 2u, 3u, 1.0);
-                    lobby = CurrentLobby();
-                }
-            }
+        if (lobby.state == 2u && lobby.game_state == 0u && lobby.launch_phase >= GBE_kDotaLaunchPhaseRunQueued) {
+            (void)TryQueuePrelaunch021("runtime wait_for_players after 7034", request_emsg, source_job);
+            lobby = CurrentLobby();
+        }
 
-            if (!(lobby.state == 2u && lobby.game_state == 10u)) {
-                (void)SendPracticeLobbyDetailsUpdate(DirectDelivery(), "7034_launch_poll");
+        if (lobby.state == 2u && lobby.game_state == 2u && request_advances_to_strategy_time) {
+            uint32 remote_count = 0u;
+            uint32 connected_remote_count = 0u;
+            if (!ShouldHoldLanLaunchForRemoteMembers(3u, &remote_count, &connected_remote_count)) {
+                (void)TryQueueRuntimeLobbyDetailsUpdate("runtime packet after 8330/7034 strategy_time", request_emsg, source_job, 2u, 3u);
                 lobby = CurrentLobby();
             }
         }
 
-        lobby = CurrentLobby();
-        DotaGcCoordinator *client_dota = PeerCoordinator();
-        const uint64 owner_steam64 = GetLobbyOwnerSteamId();
-
-        // If Client GC 2569 already inferred owner_hero_id in DotaSessionHub before Server GC saw PLAYER_HERO,
-        // ensure wearables are replayed once when Server GC polls 7034.
-        if (is_server_ && lobby.active && lobby.lobby_id != 0 &&
-            lobby.owner_hero_id != 0u && owner_steam64 != 0ull &&
-            !GetDotaSessionHub().HasRefreshedHostLocalWearables(lobby.lobby_id, owner_steam64, lobby.owner_hero_id)) {
-            (void)ReplayHostEquippedItemsAndRefreshWearables(owner_steam64, source_job, "7034_shared_owner_hero_equip_replay", false);
+        if (lobby.state == 2u &&
+            lobby.game_state == 2u &&
+            request_shape.has_game_state && request_shape.game_state == 2u &&
+            request_shape.has_send_reason && request_shape.send_reason == 2u &&
+            lobby.game_mode == 1u) {
+            uint32 remote_count = 0u;
+            uint32 connected_remote_count = 0u;
+            if (!ShouldHoldLanLaunchForRemoteMembers(3u, &remote_count, &connected_remote_count)) {
+                (void)TryQueueRuntimeLobbyDetailsUpdate("runtime AP hero_selection fallback strategy_time", request_emsg, source_job, 2u, 3u, 1.0);
+                lobby = CurrentLobby();
+            }
         }
 
-        // Re-push host equipped items when request game_state reaches PRE_GAME (4) exactly.
-        if (is_server_ &&
-            request_shape.has_game_state && request_shape.game_state == 4u &&
-            lobby.active && lobby.state == 2u &&
-            client_dota && owner_steam64 != 0ull) {
-            auto &hub = GetDotaSessionHub();
-            const uint32 current_hero_id = lobby.owner_hero_id;
-            if (current_hero_id != 0u) {
-                if (!hub.HasPushedHostPreGameEquip(lobby.lobby_id, owner_steam64, current_hero_id)) {
-                    if (ReplayHostEquippedItemsAndRefreshWearables(owner_steam64, source_job, "7034_pregame_host_equip_repush", true)) {
-                        hub.MarkHostPreGameEquipPushed(lobby.lobby_id, owner_steam64, current_hero_id);
-                        host_showcase_equip_pushed_ = true;
-                    }
-                }
-            } else if (!host_showcase_equip_pushed_) {
-                const CSteamID owner_steam_id(owner_steam64);
-                if (GBE_PushDotaPlayerEquippedItemsCacheToGC(
-                        &host_,
-                        owner_steam_id,
-                        client_dota->host().get_items(),
-                        true,
-                        "7034_pregame_server_prime_before_hero_known")) {
+        if (!(lobby.state == 2u && lobby.game_state == 10u)) {
+            (void)SendPracticeLobbyDetailsUpdate(packet.delivery, "7034_launch_poll");
+            lobby = CurrentLobby();
+        }
+    }
+
+    lobby = CurrentLobby();
+    DotaGcCoordinator *client_dota = PeerCoordinator();
+    const uint64 owner_steam64 = GetLobbyOwnerSteamId();
+
+    if (is_server_ && lobby.active && lobby.lobby_id != 0 &&
+        lobby.owner_hero_id != 0u && owner_steam64 != 0ull &&
+        !GetDotaSessionHub().HasRefreshedHostLocalWearables(lobby.lobby_id, owner_steam64, lobby.owner_hero_id)) {
+        (void)ReplayHostEquippedItemsAndRefreshWearables(owner_steam64, source_job, "7034_shared_owner_hero_equip_replay", false);
+    }
+
+    if (is_server_ &&
+        request_shape.has_game_state && request_shape.game_state == 4u &&
+        lobby.active && lobby.state == 2u &&
+        client_dota && owner_steam64 != 0ull) {
+        auto &hub = GetDotaSessionHub();
+        const uint32 current_hero_id = lobby.owner_hero_id;
+        if (current_hero_id != 0u) {
+            if (!hub.HasPushedHostPreGameEquip(lobby.lobby_id, owner_steam64, current_hero_id)) {
+                if (ReplayHostEquippedItemsAndRefreshWearables(owner_steam64, source_job, "7034_pregame_host_equip_repush", true)) {
+                    hub.MarkHostPreGameEquipPushed(lobby.lobby_id, owner_steam64, current_hero_id);
                     host_showcase_equip_pushed_ = true;
                 }
             }
+        } else if (!host_showcase_equip_pushed_) {
+            const CSteamID owner_steam_id(owner_steam64);
+            if (GBE_PushDotaPlayerEquippedItemsCacheToGC(
+                    &host_,
+                    owner_steam_id,
+                    client_dota->host().get_items(),
+                    true,
+                    "7034_pregame_server_prime_before_hero_known")) {
+                host_showcase_equip_pushed_ = true;
+            }
         }
+    }
 
-        lobby = CurrentLobby();
+    lobby = CurrentLobby();
+    std::string response_message;
+    if (!GBE_BuildDota7034ConnectedPlayersResponsePayload(
+            owner_steam64,
+            lobby.state,
+            lobby.game_state,
+            lobby.owner_team,
+            lobby.owner_slot,
+            lobby.members,
+            request_shape,
+            has_source_job,
+            source_job,
+            response_message)) {
+        return true;
+    }
+
+    SendGcPacket(packet.delivery, 7034u, response_message);
+    return true;
+}
+
+bool DotaGcCoordinator::HandleCacheSubscriptionRefreshRequest(const gc::GcDecodedPacket &packet)
+{
+    const auto *body = reinterpret_cast<const uint8 *>(packet.body.data());
+    const size_t body_size = packet.body.size();
+
+    uint64 requested_owner_type = 0;
+    uint64 requested_owner_id = 0;
+    std::string owner_soid;
+    if (GBE_ExtractProtoFieldBytes(body, body_size, GBE_FindProtoField(body, body_size, 2u), owner_soid)) {
+        GBE_ExtractProtoFieldUint64(
+            reinterpret_cast<const uint8 *>(owner_soid.data()),
+            owner_soid.size(),
+            GBE_FindProtoField(reinterpret_cast<const uint8 *>(owner_soid.data()), owner_soid.size(), 1u),
+            requested_owner_type);
+        GBE_ExtractProtoFieldUint64(
+            reinterpret_cast<const uint8 *>(owner_soid.data()),
+            owner_soid.size(),
+            GBE_FindProtoField(reinterpret_cast<const uint8 *>(owner_soid.data()), owner_soid.size(), 2u),
+            requested_owner_id);
+    }
+
+    const DotaLobbyState lobby = CurrentLobby();
+    if (lobby.active && requested_owner_type == 3u && requested_owner_id != 0 && requested_owner_id == lobby.lobby_id) {
         std::string response_message;
-        if (!GBE_BuildDota7034ConnectedPlayersResponsePayload(
-                owner_steam64,
-                lobby.state,
-                lobby.game_state,
-                lobby.owner_team,
-                lobby.owner_slot,
-                lobby.members,
-                request_shape,
-                has_source_job,
-                source_job,
+        if (GBE_BuildDotaLobbyCacheSubscribedUpToDatePayload(
+                lobby.lobby_id,
+                lobby.has_cache_version,
+                lobby.cache_version,
+                lobby.has_cache_service_id,
+                lobby.cache_service_id,
+                lobby.cache_service_list,
+                lobby.has_cache_sync_version,
+                lobby.cache_sync_version,
                 response_message)) {
-            return true;
+            SendGcPacket(packet.delivery, GBE_kDotaCacheSubscribedUpToDate, response_message);
         }
+    }
+    return true;
+}
 
-        host_.push_incoming_immediate(7034u | GBE_kProtoMask, response_message);
+bool DotaGcCoordinator::HandleLeaverDetectedRequest(const gc::GcDecodedPacket &packet)
+{
+    const DotaLobbyState lobby = CurrentLobby();
+    if (!lobby.active || lobby.lobby_id == 0)
         return true;
-    }
 
-    if (request_emsg == GBE_kDotaCacheSubscriptionRefresh) {
-        uint64 requested_owner_type = 0;
-        uint64 requested_owner_id = 0;
-        std::string owner_soid;
-        if (GBE_ExtractProtoFieldBytes(body, body_size, GBE_FindProtoField(body, body_size, 2u), owner_soid)) {
-            GBE_ExtractProtoFieldUint64(
-                reinterpret_cast<const uint8 *>(owner_soid.data()),
-                owner_soid.size(),
-                GBE_FindProtoField(reinterpret_cast<const uint8 *>(owner_soid.data()), owner_soid.size(), 1u),
-                requested_owner_type);
-            GBE_ExtractProtoFieldUint64(
-                reinterpret_cast<const uint8 *>(owner_soid.data()),
-                owner_soid.size(),
-                GBE_FindProtoField(reinterpret_cast<const uint8 *>(owner_soid.data()), owner_soid.size(), 2u),
-                requested_owner_id);
-        }
+    gamecoordinator::dota::CMsgLeaverDetected req_proto;
+    (void)req_proto.ParseFromArray(packet.body.data(), static_cast<int>(packet.body.size()));
+    const uint64 leaver_steam_id = req_proto.steam_id();
+    const uint32 leaver_status = req_proto.leaver_status();
 
-        const DotaLobbyState lobby = CurrentLobby();
-        if (lobby.active && requested_owner_type == 3u && requested_owner_id != 0 && requested_owner_id == lobby.lobby_id) {
-            std::string response_message;
-            if (GBE_BuildDotaLobbyCacheSubscribedUpToDatePayload(
-                    lobby.lobby_id,
-                    lobby.has_cache_version,
-                    lobby.cache_version,
-                    lobby.has_cache_service_id,
-                    lobby.cache_service_id,
-                    lobby.cache_service_list,
-                    lobby.has_cache_sync_version,
-                    lobby.cache_sync_version,
-                    response_message)) {
-                host_.push_incoming_immediate(GBE_kDotaCacheSubscribedUpToDate | GBE_kProtoMask, response_message);
+    if (leaver_steam_id != 0ull && leaver_status != 0u) {
+        bool updated = false;
+        MutateAuthoritativeLobby("7072_leaver_detected", [&](DotaLobbyState &s) {
+            if (leaver_steam_id == s.owner_steam_id && s.owner_connected) {
+                s.owner_connected = false;
+                updated = true;
             }
-            return true;
+            for (auto &member : s.members) {
+                if (member.steam_id == leaver_steam_id) {
+                    if (member.leaver_status != leaver_status || member.connected) {
+                        member.leaver_status = leaver_status;
+                        member.connected = false;
+                        updated = true;
+                    }
+                    break;
+                }
+            }
+        });
+        if (updated) {
+            SendPracticeLobbyDetailsUpdate(packet.delivery, "7072_leaver_detected");
         }
     }
+    return true;
+}
 
-    if (request_emsg == GBE_kDotaLeaverDetected) {
-        const DotaLobbyState lobby = CurrentLobby();
-        if (!lobby.active || lobby.lobby_id == 0)
-            return true;
+bool DotaGcCoordinator::HandleLanServerAvailableRequest(const gc::GcDecodedPacket &packet)
+{
+    const auto *body = reinterpret_cast<const uint8 *>(packet.body.data());
+    const size_t body_size = packet.body.size();
 
-        uint64 leaver_steam_id = 0ull;
-        uint32 leaver_status = 0u;
-        GBE_ExtractProtoFieldUint64(body, body_size, GBE_FindProtoField(body, body_size, 1u), leaver_steam_id);
-        GBE_ExtractProtoFieldUint32(body, body_size, GBE_FindProtoField(body, body_size, 2u), leaver_status);
+    uint64 lobby_id = 0;
+    GBE_ExtractProtoFieldUint64(body, body_size, GBE_FindProtoField(body, body_size, 1u), lobby_id);
 
-        if (leaver_steam_id != 0ull && leaver_status != 0u) {
-            bool updated = false;
-            MutateAuthoritativeLobby("7072_leaver_detected", [&](DotaLobbyState &s) {
-                for (auto &member : s.members) {
-                    if (member.steam_id == leaver_steam_id) {
-                        if (member.leaver_status != leaver_status) {
-                            member.leaver_status = leaver_status;
-                            member.connected = false;
-                            updated = true;
-                        }
-                        break;
-                    }
-                }
+    const DotaLobbyState lobby = CurrentLobby();
+    const bool matches_local_lobby = (lobby_id != 0 && lobby_id == lobby.lobby_id);
+    if (matches_local_lobby) {
+        if (!lobby.launch_4511_seen) {
+            MutateAuthoritativeLobby("4511_lan_server_available_seen", [](DotaLobbyState &s) {
+                s.launch_4511_seen = true;
             });
-            if (updated) {
-                SendPracticeLobbyDetailsUpdate(DirectDelivery(), "7072_leaver_detected");
-            }
         }
-        return true;
+        TrySyncLobbyServerIdFromGameServer("4511_lan_server_available");
     }
 
-    if (request_emsg == GBE_kDotaGameMatchSignOutPermissionRequest) {
-        std::string response_message;
-        if (GBE_BuildDotaGameMatchSignOutPermissionResponsePayload(has_source_job, source_job, response_message))
-            send_built_direct(GBE_kDotaGameMatchSignOutPermissionResponse, response_message);
-        return true;
+    uint32 front_emsg = 0;
+    uint32 front_size = 0;
+    if (matches_local_lobby && host_.peek_front_incoming_message(&front_emsg, &front_size)) {
+        host_.post_message_available_callback(front_size);
     }
+    return true;
+}
 
-    if (request_emsg == GBE_kDotaSubmitPlayerReportV2) {
-        std::string response_message;
-        if (GBE_BuildDotaSubmitPlayerReportResponseV2Payload(body, body_size, has_source_job, source_job, response_message))
-            send_built_direct(GBE_kDotaSubmitPlayerReportResponseV2, response_message);
-        return true;
+bool DotaGcCoordinator::HandleGameServerInfoRequest(const gc::GcDecodedPacket &packet)
+{
+    const auto *body = reinterpret_cast<const uint8 *>(packet.body.data());
+    const size_t body_size = packet.body.size();
+
+    uint32 public_ip = 0;
+    uint32 private_ip = 0;
+    uint32 tv_port = 0;
+    GBE_ExtractProtoFieldUint32(body, body_size, GBE_FindProtoField(body, body_size, 1u), public_ip);
+    GBE_ExtractProtoFieldUint32(body, body_size, GBE_FindProtoField(body, body_size, 2u), private_ip);
+    GBE_ExtractProtoFieldUint32(body, body_size, GBE_FindProtoField(body, body_size, 4u), tv_port);
+
+    uint64 tv_secret_code = 0;
+    GBE_ExtractProtoFieldUint64(body, body_size, GBE_FindProtoField(body, body_size, 18u), tv_secret_code);
+
+    DotaLobbyState lobby = CurrentLobby();
+    uint32 connect_ip = 0;
+    if (lobby.lan) {
+        connect_ip = ResolvePreferredLanServerIp(private_ip, public_ip);
+    } else if (!GBE_IsPoisonDotaConnectIPv4(public_ip)) {
+        connect_ip = public_ip;
+    } else if (!GBE_IsPoisonDotaConnectIPv4(private_ip)) {
+        connect_ip = private_ip;
     }
-
-    if (request_emsg == 4506) {
-        const DotaLobbyState lobby = CurrentLobby();
-        if (lobby.state == 1u && lobby.game_state == 0u && HasLaunchServerSetupSync(lobby)) {
-            if (TryAdvanceLaunchToRun("runtime packet after 4506 stall recovery", request_emsg, source_job, "4506_launch_run"))
-                return true;
-        }
-        return true;
-    }
-
-    if (request_emsg == GBE_kSteamTicketAuthComplete) {
-        const DotaLobbyState lobby = CurrentLobby();
-        if (lobby.state == 1u && lobby.game_state == 0u && HasLaunchServerSetupSync(lobby)) {
-            if (TryAdvanceLaunchToRun("runtime packet after 5429", request_emsg, source_job, "5429_launch_run"))
-                return true;
-        }
-        return true;
-    }
-
-    if (request_emsg == 8870)
-        return true;
-
-    if (request_emsg == 4511) {
-        uint64 lobby_id = 0;
-        GBE_ExtractProtoFieldUint64(body, body_size, GBE_FindProtoField(body, body_size, 1u), lobby_id);
-
-        const DotaLobbyState lobby = CurrentLobby();
-        const bool matches_local_lobby = (lobby_id != 0 && lobby_id == lobby.lobby_id);
-        if (matches_local_lobby) {
-            if (!lobby.launch_4511_seen) {
-                MutateAuthoritativeLobby("4511_lan_server_available_seen", [](DotaLobbyState &s) {
-                    s.launch_4511_seen = true;
-                });
-            }
-            TrySyncLobbyServerIdFromGameServer("4511_lan_server_available");
-        }
-
-        uint32 front_emsg = 0;
-        uint32 front_size = 0;
-        if (matches_local_lobby && callbacks_ && host_.peek_front_incoming_message(&front_emsg, &front_size)) {
-            GCMessageAvailable_t data{};
-            data.m_nMessageSize = front_size;
-            callbacks_->addCBResult(data.k_iCallback, &data, sizeof(data), 0.0);
-            if (is_server_) {
-                if (Steam_Client *sc = get_steam_client()) {
-                    if (sc->callbacks_client && sc->callbacks_client != callbacks_ && sc->IsUserLogIn()) {
-                        sc->callbacks_client->addCBResult(data.k_iCallback, &data, sizeof(data), 0.0, true);
-                    }
+    const std::string runtime_connect = GBE_FormatDotaPracticeLobbyConnectFromIp(connect_ip);
+    if (lobby.active && lobby.lobby_id != 0) {
+        lobby = MutateAuthoritativeLobby("4508_game_server_info", [&](DotaLobbyState &s) {
+            if (!runtime_connect.empty() && runtime_connect != s.connect) {
+                if (ShouldLockActiveMatchConnectEndpoint(s)) {
+                    GBE_GC_DebugLog(
+                        "GC_DOTA_SYNC",
+                        "preserving active match connect endpoint=%s ignoring 4508 candidate=%s (public=%s private=%s state=%u game_state=%u)",
+                        s.connect.c_str(),
+                        runtime_connect.c_str(),
+                        GBE_FormatIPv4(public_ip).c_str(),
+                        GBE_FormatIPv4(private_ip).c_str(),
+                        s.state,
+                        s.game_state);
+                } else {
+                    s.connect = runtime_connect;
                 }
             }
-        }
-        return true;
+            if (tv_secret_code != 0)
+                s.tv_secret_code = tv_secret_code;
+            if (tv_port != 0)
+                s.tv_port = tv_port;
+        }, /*allow_client_override=*/false, /*publish_server_lan_kv=*/false);
     }
 
-    if (request_emsg == 4508) {
-        uint32 public_ip = 0;
-        uint32 private_ip = 0;
-        uint32 tv_port = 0;
-        GBE_ExtractProtoFieldUint32(body, body_size, GBE_FindProtoField(body, body_size, 1u), public_ip);
-        GBE_ExtractProtoFieldUint32(body, body_size, GBE_FindProtoField(body, body_size, 2u), private_ip);
-        GBE_ExtractProtoFieldUint32(body, body_size, GBE_FindProtoField(body, body_size, 4u), tv_port);
-
-        uint64 tv_secret_code = 0;
-        {
-            GBE_ProtoFieldView f18 = GBE_FindProtoField(body, body_size, 18u);
-            if (f18.found) {
-                if (f18.wire_type == 1 && f18.value_size == 8) {
-                    std::memcpy(&tv_secret_code, body + f18.value_offset, sizeof(tv_secret_code));
-                } else if (f18.wire_type == 0) {
-                    size_t off = f18.value_offset;
-                    GBE_ReadVarUint64(body, body_size, off, tv_secret_code);
-                }
-            }
-        }
-
-        DotaLobbyState lobby = CurrentLobby();
-        uint32 connect_ip = 0;
-        if (lobby.lan) {
-            connect_ip = ResolvePreferredLanServerIp(private_ip, public_ip);
-        } else if (!GBE_IsPoisonDotaConnectIPv4(public_ip)) {
-            connect_ip = public_ip;
-        } else if (!GBE_IsPoisonDotaConnectIPv4(private_ip)) {
-            connect_ip = private_ip;
-        }
-        const std::string runtime_connect = GBE_FormatDotaPracticeLobbyConnectFromIp(connect_ip);
-        if (lobby.active && lobby.lobby_id != 0) {
-            lobby = MutateAuthoritativeLobby("4508_game_server_info", [&](DotaLobbyState &s) {
-                if (!runtime_connect.empty() && runtime_connect != s.connect) {
-                    if (ShouldLockActiveMatchConnectEndpoint(s)) {
-                        GBE_GC_DebugLog(
-                            "GC_DOTA_SYNC",
-                            "preserving active match connect endpoint=%s ignoring 4508 candidate=%s (public=%s private=%s state=%u game_state=%u)",
-                            s.connect.c_str(),
-                            runtime_connect.c_str(),
-                            GBE_FormatIPv4(public_ip).c_str(),
-                            GBE_FormatIPv4(private_ip).c_str(),
-                            s.state,
-                            s.game_state);
-                    } else {
-                        s.connect = runtime_connect;
-                    }
-                }
-                if (tv_secret_code != 0)
-                    s.tv_secret_code = tv_secret_code;
-                if (tv_port != 0)
-                    s.tv_port = tv_port;
-            }, /*allow_client_override=*/false, /*publish_server_lan_kv=*/false);
-        }
-
-        TrySyncLobbyServerIdFromGameServer("4508_game_server_info");
-        if (lobby.active && lobby.lobby_id != 0) {
-            PublishPracticeLobbyMetadata("4508_game_server_info");
-        }
-
-        lobby = CurrentLobby();
-        if (HasLaunchServerSetupSync(lobby))
-            MarkLaunchPhase(GBE_kDotaLaunchPhaseSetupSynced, "4508_game_server_info");
-
-        lobby = CurrentLobby();
-        if (lobby.state == 1u && lobby.game_state == 0u && HasLaunchServerSetupSync(lobby)) {
-            if (TryAdvanceLaunchToRun("runtime packet after 4508", request_emsg, source_job, "4508_launch_run"))
-                return true;
-        }
-
-        return true;
+    TrySyncLobbyServerIdFromGameServer("4508_game_server_info");
+    if (lobby.active && lobby.lobby_id != 0) {
+        PublishPracticeLobbyMetadata("4508_game_server_info");
     }
 
-    if ((request_emsg == GBE_kSteamGamesPlayedWithDataBlob || request_emsg == GBE_kSteamAuthList) &&
-        ShouldTrackPracticeLobbyLateSteamChain()) {
-        return true;
+    lobby = CurrentLobby();
+    if (HasLaunchServerSetupSync(lobby))
+        MarkLaunchPhase(GBE_kDotaLaunchPhaseSetupSynced, "4508_game_server_info");
+
+    lobby = CurrentLobby();
+    if (lobby.state == 1u && lobby.game_state == 0u && HasLaunchServerSetupSync(lobby)) {
+        (void)TryAdvanceLaunchToRun("runtime packet after 4508", packet.inner_emsg, packet.source_job_id, "4508_launch_run");
     }
 
+    return true;
+}
+
+bool DotaGcCoordinator::HandleDonorTemplateReplayRequest(const gc::GcDecodedPacket &packet)
+{
     const uint8 *template_bytes = nullptr;
     size_t template_size = 0;
     const char *template_hex = nullptr;
     uint32 response_emsg = 0;
     const char *response_note = "";
 
-    switch (request_emsg) {
+    switch (packet.inner_emsg) {
         case 2536:
             template_bytes = GBE_kDota2538Template;
             template_size = sizeof(GBE_kDota2538Template);
@@ -899,24 +711,6 @@ bool DotaGcCoordinator::HandleDirectPostLoginRequest(uint32 unMsgType, const voi
             response_emsg = 8677;
             response_note = "8676->8677 + 8678 update";
             break;
-        case 7387: {
-            uint64 profile_selector = 0;
-            if (!GBE_ExtractProtoFieldUint64(body, body_size, GBE_FindProtoField(body, body_size, 1), profile_selector))
-                return true;
-            uint64 account_id_field = LocalAccountId();
-            GBE_ExtractProtoFieldUint64(body, body_size, GBE_FindProtoField(body, body_size, 2), account_id_field);
-
-            std::string response_message;
-            if (GBE_BuildDota7388MinimalResponsePayload(
-                    static_cast<uint32>(profile_selector),
-                    static_cast<uint32>(account_id_field),
-                    has_source_job,
-                    source_job,
-                    response_message)) {
-                send_built_direct(7388u, response_message);
-            }
-            return true;
-        }
         case 8078:
             template_bytes = GBE_kDota8079Template;
             template_size = sizeof(GBE_kDota8079Template);
@@ -935,21 +729,13 @@ bool DotaGcCoordinator::HandleDirectPostLoginRequest(uint32 unMsgType, const voi
             response_emsg = 9024;
             response_note = "9023->9024";
             break;
-        case 8218: {
-            std::string tip_body;
-            GBE_AppendProtoVarIntField(tip_body, 1u, 0u);
-            std::string tip_response;
-            GBE_BuildDotaJobReplyOrZeroHeaderPayload(8219u, has_source_job, source_job, tip_body, tip_response);
-            send_built_direct(8219u, tip_response);
-            return true;
-        }
         default:
             return false;
     }
 
     std::string decoded_template;
     if (template_hex != nullptr) {
-        if (!GBE_DecodeHexString(template_hex, decoded_template))
+        if (!gc::DecodeHexString(template_hex, decoded_template))
             return true;
         template_bytes = reinterpret_cast<const uint8 *>(decoded_template.data());
         template_size = decoded_template.size();
@@ -963,19 +749,19 @@ bool DotaGcCoordinator::HandleDirectPostLoginRequest(uint32 unMsgType, const voi
             LocalSteamId64(),
             false,
             false,
-            has_source_job,
-            source_job,
-            request_emsg,
+            packet.has_source_job,
+            packet.source_job_id,
+            packet.inner_emsg,
             response_emsg,
-            body_size,
+            packet.body.size(),
             response_note,
             response_message)) {
         return true;
     }
 
-    send_built_direct(response_emsg, response_message);
+    SendGcPacket(packet.delivery, response_emsg, response_message);
 
-    if (request_emsg == 8676) {
+    if (packet.inner_emsg == 8676) {
         std::string followup_message;
         if (GBE_BuildDotaDirectReplayMessage(
                 GBE_kDota8678Template,
@@ -986,16 +772,337 @@ bool DotaGcCoordinator::HandleDirectPostLoginRequest(uint32 unMsgType, const voi
                 false,
                 false,
                 0,
-                request_emsg,
+                packet.inner_emsg,
                 8678u,
-                body_size,
+                packet.body.size(),
                 "8676 followup 8678",
                 followup_message)) {
-            send_built_direct(8678u, followup_message);
+            SendGcPacket(packet.delivery, 8678u, followup_message);
         }
     }
 
     return true;
+}
+
+const gc::GcMessageRouter<DotaGcCoordinator> &DotaGcCoordinator::UnifiedRouter()
+{
+    static const gc::GcMessageRouter<DotaGcCoordinator> router = []() {
+        gc::GcMessageRouter<DotaGcCoordinator> r;
+
+        // 1. Chat Channels & Broadcast Slots
+        r.Register(GBE_kDotaJoinChatChannel, "JoinChatChannel(7009)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleJoinChatChannelRequest(p.body, p.delivery);
+        });
+        r.Register(GBE_kDotaLeaveChatChannel, "LeaveChatChannel(7272)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleLeaveChatChannelRequest(p.body, p.delivery);
+        });
+        r.Register(GBE_kDotaChatMessage, "ChatMessage(7273)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleChatMessageRequest(p.body, p.delivery);
+        });
+        r.Register(GBE_kDotaPracticeLobbyJoinBroadcastChannel, "JoinBroadcastChannel(7149)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandlePracticeLobbyJoinBroadcastChannelRequest(p.body, p.delivery, p.has_source_job, p.source_job_id);
+        });
+        r.Register(GBE_kDotaLobbyUpdateBroadcastChannelInfo, "UpdateBroadcastChannelInfo(7367)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleLobbyUpdateBroadcastChannelInfoRequest(p.body, p.delivery);
+        });
+        r.Register(GBE_kDotaPracticeLobbyCloseBroadcastChannel, "CloseBroadcastChannel(8054)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandlePracticeLobbyCloseBroadcastChannelRequest(p.body, p.delivery);
+        });
+
+        // 2. Practice Lobby, Invites, Match Teardown & SourceTV Spectating
+        r.Register(GBE_kDotaPracticeLobbyCreate, "PracticeLobbyCreate(7038)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            if (!p.has_source_job) {
+                GBE_GC_DebugLog("GC_DOTA_LOBBY", "[LOBBY] Missing request job for 7038 create request");
+                return true;
+            }
+            return gc.HandlePracticeLobbyCreateRequest(p.body, p.delivery, p.source_job_id);
+        });
+        r.Register(GBE_kDotaLobbyList, "LobbyList(8011)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleLobbyListRequest(p.delivery, p.has_source_job, p.source_job_id);
+        });
+        r.Register(GBE_kDotaFriendPracticeLobbyListRequest, "FriendPracticeLobbyList(7111)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleFriendPracticeLobbyListRequest(p.delivery);
+        });
+        r.Register(GBE_kGCInviteToLobby, "InviteToLobby(4512)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleInviteToLobbyRequest(p.body, p.delivery);
+        });
+        r.Register(GBE_kGCLobbyInviteResponse, "LobbyInviteResponse(4513)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleLobbyInviteResponseRequest(p.body, p.delivery);
+        });
+        r.Register(GBE_kDotaPracticeLobbyJoin, "PracticeLobbyJoin(7044)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandlePracticeLobbyJoinRequest(p.body, p.delivery, p.has_source_job, p.source_job_id);
+        });
+        r.Register(GBE_kDotaPracticeLobbyLeave, "PracticeLobbyLeave(7040)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandlePracticeLobbyLeaveRequest(p.delivery);
+        });
+        r.Register(GBE_kDotaPracticeLobbyLaunch, "PracticeLobbyLaunch(7041)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandlePracticeLobbyLaunchRequest(p.delivery, p.has_source_job, p.source_job_id);
+        });
+        r.Register(GBE_kDotaPracticeLobbySetDetails, "PracticeLobbySetDetails(7046)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandlePracticeLobbySetDetailsRequest(p.body, p.delivery);
+        });
+        r.Register(GBE_kDotaPracticeLobbySetTeamSlot, "PracticeLobbySetTeamSlot(7047)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandlePracticeLobbySetTeamSlotRequest(p.body, p.delivery, p.has_source_job, p.source_job_id);
+        });
+        r.Register(GBE_kDotaPracticeLobbyKick, "PracticeLobbyKick(7081)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandlePracticeLobbyKickRequest(p.body, p.delivery);
+        });
+        r.Register(GBE_kDotaDestroyLobbyRequest, "DestroyLobby(8246)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleDestroyLobbyRequest(p.delivery, p.has_source_job, p.source_job_id);
+        });
+        r.Register(GBE_kDotaAbandonCurrentGame, "AbandonCurrentGame(7035)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleAbandonCurrentGameRequest(p.delivery);
+        });
+        r.Register(GBE_kDotaGameMatchSignOut, "GameMatchSignOut(7004)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleGameMatchSignOutRequest(p.delivery, p.has_source_job, p.source_job_id);
+        });
+        r.Register(GBE_kDotaFindTopSourceTVGames, "FindTopSourceTVGames(8009)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleFindTopSourceTVGamesRequest(p.delivery, p.has_source_job, p.source_job_id);
+        });
+        r.Register(7073u, "SpectateFriendGame(7073)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleSpectateFriendGameRequest(p.body, p.delivery, p.has_source_job, p.source_job_id);
+        });
+        r.Register(7091u, "WatchGame(7091)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleWatchGameRequest(p.body, p.delivery, p.has_source_job, p.source_job_id);
+        });
+
+        // 3. Economy, Store, Cosmetics, Crates, Bundles & Gems (all unified on GcDeliveryContext)
+        r.Register(GBE_kDotaAddSocket, "AddSocket(1087)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleAddSocketRequest(p);
+        });
+        r.Register(GBE_kDotaUnlockItemStyle, "UnlockItemStyle(2571)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleUnlockItemStyleRequest(p);
+        });
+        r.Register(GBE_kDotaSetItemStyle, "SetItemStyle(2577)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleSetItemStyleRequest(p);
+        });
+        r.Register(2569u, "EquipItems(2569)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleEquipItemsRequest(p);
+        });
+        r.Register(8209u, "ClaimEventAction(8209)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleClaimEventActionRequest(p);
+        });
+        r.Register(2510u, "StorePurchaseInit(2510)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleStorePurchaseInitRequest(p);
+        });
+        r.Register(1092u, "RequestCrateItems(1092)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleRequestCrateItemsRequest(p);
+        });
+        r.Register(1025u, "UseItemRequest(1025)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleUseItemRequest(p);
+        });
+        r.Register(2574u, "UnlockCrate(2574)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleUnlockCrateRequest(p);
+        });
+        r.Register(2576u, "UnpackBundle(2576)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleUnpackBundleRequest(p);
+        });
+        r.Register(8260u, "ClaimEventActionV2(8260)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleClaimEventActionV2Request(p);
+        });
+
+        // 4. Profile, Conduct, Player Resources & Match Utility Queries
+        r.Register(8727u, "Profile8727", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            std::string msg;
+            if (GBE_BuildDota8728ResponsePayload(p.has_source_job, p.source_job_id, msg))
+                gc.SendGcPacket(p.delivery, 8728u, msg);
+            return true;
+        });
+        r.Register(8886u, "Profile8886", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            std::string msg;
+            if (GBE_BuildDota8887ResponsePayload(p.has_source_job, p.source_job_id, msg))
+                gc.SendGcPacket(p.delivery, 8887u, msg);
+            return true;
+        });
+        r.Register(7427u, "Profile7427", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            std::string msg;
+            if (GBE_BuildDota7428ResponsePayload(p.has_source_job, p.source_job_id, msg))
+                gc.SendGcPacket(p.delivery, 7428u, msg);
+            return true;
+        });
+        r.Register(8793u, "Profile8793", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            std::string msg;
+            if (GBE_BuildDota8794ResponsePayload(p.has_source_job, p.source_job_id, msg))
+                gc.SendGcPacket(p.delivery, 8794u, msg);
+            return true;
+        });
+        r.Register(4523u, "Profile4523", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            std::string msg;
+            if (GBE_BuildDota4524ResponsePayload(p.has_source_job, p.source_job_id, msg))
+                gc.SendGcPacket(p.delivery, 4524u, msg);
+            return true;
+        });
+        r.Register(7534u, "Profile7534", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            const auto *b = reinterpret_cast<const uint8 *>(p.body.data());
+            uint64 acct = gc.LocalAccountId();
+            GBE_ExtractProtoFieldUint64(b, p.body.size(), GBE_FindProtoField(b, p.body.size(), 1u), acct);
+            std::string msg;
+            if (GBE_BuildDota7535ResponsePayload(static_cast<uint32>(acct), p.has_source_job, p.source_job_id, msg))
+                gc.SendGcPacket(p.delivery, 7535u, msg);
+            return true;
+        });
+        r.Register(2581u, "LookupAccountName(2581)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            gamecoordinator::dota::CMsgClientToGCLookupAccountName req_proto;
+            uint32 target_acct = gc.LocalAccountId();
+            if (req_proto.ParseFromArray(p.body.data(), static_cast<int>(p.body.size())) && req_proto.has_account_id()) {
+                target_acct = req_proto.account_id();
+            }
+            const std::string resolved_name = gc.ResolveAccountPersonaName(target_acct);
+            std::string msg;
+            if (GBE_BuildDota2582LookupAccountNameResponsePayload(
+                    target_acct, resolved_name, p.has_source_job, p.source_job_id, msg)) {
+                gc.SendGcPacket(p.delivery, 2582u, msg);
+            }
+            return true;
+        });
+        r.Register(7503u, "Profile7503", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            std::string msg;
+            if (GBE_BuildDota7504ResponsePayload(gc.LocalAccountId(), p.has_source_job, p.source_job_id, msg))
+                gc.SendGcPacket(p.delivery, 7504u, msg);
+            return true;
+        });
+        r.Register(8095u, "PlayerConductScorecard(8095)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            std::string msg;
+            if (GBE_BuildDota8096ResponsePayload(gc.LocalAccountId(), p.has_source_job, p.source_job_id, msg))
+                gc.SendGcPacket(p.delivery, 8096u, msg);
+            return true;
+        });
+        r.Register(8800u, "Profile8800", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            std::string msg;
+            if (GBE_BuildDota8801ResponsePayload(p.has_source_job, p.source_job_id, msg))
+                gc.SendGcPacket(p.delivery, 8801u, msg);
+            return true;
+        });
+        r.Register(8879u, "RankRequest(8879)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            const GBE_DotaRankRequestShape shape = GBE_ParseDotaRankRequestShape(
+                reinterpret_cast<const uint8 *>(p.body.data()), p.body.size());
+            std::string msg;
+            if (GBE_BuildDota8880ResponsePayload(shape, p.has_source_job, p.source_job_id, msg))
+                gc.SendGcPacket(p.delivery, 8880u, msg);
+            return true;
+        });
+        r.Register(7387u, "EventProfile7387", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            const auto *b = reinterpret_cast<const uint8 *>(p.body.data());
+            uint64 profile_selector = 0;
+            if (!GBE_ExtractProtoFieldUint64(b, p.body.size(), GBE_FindProtoField(b, p.body.size(), 1u), profile_selector))
+                return true;
+            uint64 acct = gc.LocalAccountId();
+            GBE_ExtractProtoFieldUint64(b, p.body.size(), GBE_FindProtoField(b, p.body.size(), 2u), acct);
+            std::string msg;
+            if (GBE_BuildDota7388MinimalResponsePayload(
+                    static_cast<uint32>(profile_selector), static_cast<uint32>(acct),
+                    p.has_source_job, p.source_job_id, msg)) {
+                gc.SendGcPacket(p.delivery, 7388u, msg);
+            }
+            return true;
+        });
+        r.Register(8218u, "TipPlayer(8218)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            std::string tip_body;
+            GBE_AppendProtoVarIntField(tip_body, 1u, 0u);
+            std::string msg;
+            GBE_BuildDotaJobReplyOrZeroHeaderPayload(8219u, p.has_source_job, p.source_job_id, tip_body, msg);
+            gc.SendGcPacket(p.delivery, 8219u, msg);
+            return true;
+        });
+        r.Register(GBE_kDotaGameMatchSignOutPermissionRequest, "SignOutPermission(7381)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            std::string msg;
+            if (GBE_BuildDotaGameMatchSignOutPermissionResponsePayload(p.has_source_job, p.source_job_id, msg))
+                gc.SendGcPacket(p.delivery, GBE_kDotaGameMatchSignOutPermissionResponse, msg);
+            return true;
+        });
+        r.Register(GBE_kDotaSubmitPlayerReportV2, "SubmitPlayerReportV2(7082)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            std::string msg;
+            if (GBE_BuildDotaSubmitPlayerReportResponseV2Payload(
+                    reinterpret_cast<const uint8 *>(p.body.data()), p.body.size(),
+                    p.has_source_job, p.source_job_id, msg)) {
+                gc.SendGcPacket(p.delivery, GBE_kDotaSubmitPlayerReportResponseV2, msg);
+            }
+            return true;
+        });
+        r.Register(7450u, "BatchPlayerResources(7450)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleBatchPlayerResourcesRequest(p);
+        });
+        r.Register(GBE_kDotaCacheSubscriptionRefresh, "CacheSubscriptionRefresh(28)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleCacheSubscriptionRefreshRequest(p);
+        });
+        r.Register(GBE_kDotaLeaverDetected, "LeaverDetected(7072)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleLeaverDetectedRequest(p);
+        });
+
+        // 5. Server Heartbeat, Launch Progression & Late Steam Chain
+        r.Register(7034u, "ConnectedPlayers(7034)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleConnectedPlayersRequest(p);
+        });
+        r.Register(4506u, "GameServerInfo4506", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            const DotaLobbyState lobby = gc.CurrentLobby();
+            if (lobby.state == 1u && lobby.game_state == 0u && gc.HasLaunchServerSetupSync(lobby)) {
+                (void)gc.TryAdvanceLaunchToRun("runtime packet after 4506 stall recovery", p.inner_emsg, p.source_job_id, "4506_launch_run");
+            }
+            return true;
+        });
+        r.Register(GBE_kSteamTicketAuthComplete, "TicketAuthComplete(5429)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            const DotaLobbyState lobby = gc.CurrentLobby();
+            if (lobby.state == 1u && lobby.game_state == 0u && gc.HasLaunchServerSetupSync(lobby)) {
+                (void)gc.TryAdvanceLaunchToRun("runtime packet after 5429", p.inner_emsg, p.source_job_id, "5429_launch_run");
+            }
+            return true;
+        });
+        r.Register(8870u, "ServerRuntime8870", [](DotaGcCoordinator &, const gc::GcDecodedPacket &) {
+            return true;
+        });
+        r.Register(4511u, "LanServerAvailable(4511)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleLanServerAvailableRequest(p);
+        });
+        r.Register(4508u, "RelayConnectInfo(4508)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+            return gc.HandleGameServerInfoRequest(p);
+        });
+        r.Register(GBE_kSteamGamesPlayedWithDataBlob, "GamesPlayedWithDataBlob(5410)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &) {
+            return gc.ShouldTrackPracticeLobbyLateSteamChain();
+        });
+        r.Register(GBE_kSteamAuthList, "SteamAuthList(5432)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &) {
+            return gc.ShouldTrackPracticeLobbyLateSteamChain();
+        });
+
+        // 6. Capture Template Replays
+        for (uint32 tmpl_emsg : {2536u, 2617u, 8137u, 8673u, 7197u, 8729u, 8744u, 8330u, 8676u, 8078u, 8853u, 9023u}) {
+            r.Register(tmpl_emsg, "DonorTemplateReplay", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
+                return gc.HandleDonorTemplateReplayRequest(p);
+            });
+        }
+
+        return r;
+    }();
+    return router;
+}
+
+bool DotaGcCoordinator::DispatchUnifiedGcRoute(const gc::GcDecodedPacket &packet)
+{
+    if (!is_server_ && packet.valid) {
+        last_client_delivery_ = packet.delivery;
+        has_last_client_delivery_ = true;
+    }
+    return UnifiedRouter().Dispatch(*this, packet);
+}
+
+bool DotaGcCoordinator::HandleWrappedPostLoginRequest(const void *pubData, uint32 cubData)
+{
+    SyncInstanceCursors("wrapped_post_login_request");
+    gc::GcDecodedPacket packet{};
+    if (!gc::DecodeWrappedClientToGcPacket(LocalAppId(), LocalSteamId64(), pubData, cubData, packet))
+        return false;
+    return DispatchUnifiedGcRoute(packet);
+}
+
+bool DotaGcCoordinator::HandleDirectPostLoginRequest(uint32 unMsgType, const void *pubData, uint32 cubData)
+{
+    SyncInstanceCursors("direct_post_login_request");
+    gc::GcDecodedPacket direct_pkt{};
+    if (!gc::DecodeDirectGcPacket(LocalAppId(), LocalSteamId64(), unMsgType, pubData, cubData, direct_pkt)) {
+        GBE_GC_DebugLog("GC_DOTA_DIRECT", "failed decoding direct request req=%u len=%u",
+                        GBE_GC_MaskedEMsg(unMsgType), cubData);
+        return false;
+    }
+    return DispatchUnifiedGcRoute(direct_pkt);
 }
 
 bool DotaGcCoordinator::HandleMessage(uint32 unMsgType, const void *pubData, uint32 cubData)
@@ -1053,11 +1160,19 @@ bool DotaGcCoordinator::HandleMessage(uint32 unMsgType, const void *pubData, uin
         return false;
     }
 
-    std::string welcome_message;
     const uint64 steam_id = LocalSteamId64();
     const uint32 account_id = LocalAccountId();
     const uint32 app_id = LocalAppId();
 
+    const gc::GcDeliveryContext hello_delivery = direct_message
+        ? gc::GcDeliveryContext::Direct(app_id, steam_id)
+        : gc::GcDeliveryContext::Wrapped(app_id, steam_id, hello_context.outer_session_field_raw);
+    if (!is_server_) {
+        last_client_delivery_ = hello_delivery;
+        has_last_client_delivery_ = true;
+    }
+
+    std::string welcome_message;
     const bool built = direct_message
         ? GBE_BuildDirectDotaClientWelcome(steam_id, app_id, account_id, hello_context, welcome_message)
         : GBE_BuildDotaClientWelcome(steam_id, app_id, account_id, hello_context, welcome_message);
@@ -1066,8 +1181,7 @@ bool DotaGcCoordinator::HandleMessage(uint32 unMsgType, const void *pubData, uin
         return true;
 
     host_.push_incoming_immediate((direct_message ? GBE_kEMsgGCClientWelcome : GBE_kEMsgClientFromGC) | GBE_kProtoMask, welcome_message);
-    if (direct_message)
-        PushLoginSyncMessages();
+    PushLoginSyncMessages(&hello_delivery);
     return true;
 }
 

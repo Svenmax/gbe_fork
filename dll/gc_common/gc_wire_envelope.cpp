@@ -24,6 +24,8 @@ ProtoFieldSpan FindProtoField(const uint8_t *data, size_t size, uint32_t wanted_
             return {};
 
         const uint32_t field_number = static_cast<uint32_t>(key >> 3);
+        if (field_number == 0u)
+            return {};
         const uint32_t wire_type = static_cast<uint32_t>(key & 0x7u);
         const size_t value_offset = offset;
         size_t value_size = 0;
@@ -38,15 +40,15 @@ ProtoFieldSpan FindProtoField(const uint8_t *data, size_t size, uint32_t wanted_
                 break;
             }
             case 1: { // Fixed64
-                if (offset + 8 > size)
+                if (size - offset < 8u)
                     return {};
-                offset += 8;
-                value_size = 8;
+                offset += 8u;
+                value_size = 8u;
                 break;
             }
             case 2: { // Length-delimited
                 uint64_t len = 0;
-                if (!ReadVarUint64(data, size, offset, len) || offset + len > size)
+                if (!ReadVarUint64(data, size, offset, len) || len > size - offset)
                     return {};
                 const size_t payload_begin = offset;
                 offset += static_cast<size_t>(len);
@@ -56,10 +58,10 @@ ProtoFieldSpan FindProtoField(const uint8_t *data, size_t size, uint32_t wanted_
                 continue;
             }
             case 5: { // Fixed32
-                if (offset + 4 > size)
+                if (size - offset < 4u)
                     return {};
-                offset += 4;
-                value_size = 4;
+                offset += 4u;
+                value_size = 4u;
                 break;
             }
             default:
@@ -74,7 +76,7 @@ ProtoFieldSpan FindProtoField(const uint8_t *data, size_t size, uint32_t wanted_
 }
 
 bool ExtractFieldUint64(const uint8_t *data, size_t size, const ProtoFieldSpan &span, uint64_t &out_val) noexcept {
-    if (!span.found || span.value_offset + span.value_size > size)
+    if (!data || !span.found || span.value_offset > size || span.value_size > size - span.value_offset)
         return false;
     if (span.wire_type == 0) {
         size_t off = span.value_offset;
@@ -105,6 +107,8 @@ bool ReadVarUint64(const uint8_t *data, size_t size, size_t &offset, uint64_t &v
     int shift = 0;
     while (offset < size && shift <= 63) {
         const uint8_t byte = data[offset++];
+        if (shift == 63 && byte > 1u)
+            return false;
         value |= static_cast<uint64_t>(byte & 0x7Fu) << shift;
         if ((byte & 0x80u) == 0)
             return true;
@@ -230,9 +234,9 @@ bool ExtractWrappedClientFromGcPayload(
     if (MaskEMsg(outer_raw_emsg) != kEMsgClientFromGC)
         return false;
 
-    const size_t outer_body_offset = 8u + static_cast<size_t>(outer_hdr_len);
-    if (outer_body_offset > wrapped_message.size())
+    if (outer_hdr_len > wrapped_message.size() - 8u)
         return false;
+    const size_t outer_body_offset = 8u + static_cast<size_t>(outer_hdr_len);
 
     const uint8_t *outer_body = bytes + outer_body_offset;
     const size_t outer_body_size = wrapped_message.size() - outer_body_offset;
@@ -268,7 +272,7 @@ bool DecodeDirectGcPacket(
     std::memcpy(&raw_emsg, bytes, 4);
     std::memcpy(&hdr_len, bytes + 4, 4);
 
-    if (8u + static_cast<size_t>(hdr_len) > cub_data)
+    if (hdr_len > cub_data - 8u)
         return false;
 
     const uint8_t *hdr_ptr = bytes + 8;
@@ -314,9 +318,9 @@ bool DecodeWrappedClientToGcPacket(
     if (MaskEMsg(outer_raw_emsg) != kEMsgClientToGC)
         return false;
 
-    const size_t outer_body_offset = 8u + static_cast<size_t>(outer_hdr_len);
-    if (outer_body_offset > cub_data)
+    if (outer_hdr_len > cub_data - 8u)
         return false;
+    const size_t outer_body_offset = 8u + static_cast<size_t>(outer_hdr_len);
 
     const uint8_t *outer_hdr = bytes + 8;
     const uint8_t *outer_body = bytes + outer_body_offset;
@@ -348,9 +352,9 @@ bool DecodeWrappedClientToGcPacket(
     std::memcpy(&inner_raw_emsg, inner_frame, 4);
     std::memcpy(&inner_hdr_len, inner_frame + 4, 4);
 
-    const size_t inner_body_offset = 8u + static_cast<size_t>(inner_hdr_len);
-    if (inner_body_offset > payload_span.value_size)
+    if (inner_hdr_len > payload_span.value_size - 8u)
         return false;
+    const size_t inner_body_offset = 8u + static_cast<size_t>(inner_hdr_len);
 
     const uint8_t *inner_hdr = inner_frame + 8;
     ProtoFieldSpan req_job_span = FindProtoField(inner_hdr, inner_hdr_len, 10u);

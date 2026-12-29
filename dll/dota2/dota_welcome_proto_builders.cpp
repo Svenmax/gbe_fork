@@ -3,6 +3,7 @@
 #include "dota2/dota_so_proto_builders.h"
 #include "dota2/dota_capture_templates.h"
 #include "dota2/dota_session_hub.h"
+#include "gc_common/gc_wire_envelope.h"
 #include "dll/steam_game_coordinator.h"
 #include "dll/dll.h"
 #include <algorithm>
@@ -16,13 +17,15 @@
 #include <random>
 #include <sstream>
 #include <unordered_set>
+#include <steammessages.pb.h>
 #include <tf2/base_gcmessages.pb.h>
 #include <tf2/econ_gcmessages.pb.h>
 #include <tf2/gcsdk_gcmessages.pb.h>
 #include <tf2/gcsystemmsgs.pb.h>
+#include <dota/dota_gcmessages.pb.h>
 
 using namespace gamecoordinator::tf2;
-bool GBE_RewriteDotaAccountBoundObjectData(const std::string &input, int type_id, uint32 account_id, std::string &output)
+static bool GBE_RewriteDotaAccountBoundObjectData(const std::string &input, int type_id, uint32 account_id, std::string &output)
 {
     std::string account_output;
     account_output.clear();
@@ -120,7 +123,7 @@ bool GBE_RewriteDotaAccountBoundObjectData(const std::string &input, int type_id
     //  122  prevent_new_player_chat_until_date
     return GBE_RewriteProtoVarIntFields(conduct_output, { 18u, 20u, 21u, 38u, 39u, 41u, 42u, 48u, 86u, 89u, 105u, 122u }, 0u, output, nullptr);
 }
-bool GBE_PatchDotaWelcomeAccountObjects(std::string &inner_body, uint32 account_id)
+static bool GBE_PatchDotaWelcomeAccountObjects(std::string &inner_body, uint64 steam_id, uint32 account_id)
 {
     std::string rewritten_body;
     int patched_object_count = 0;
@@ -154,6 +157,12 @@ bool GBE_PatchDotaWelcomeAccountObjects(std::string &inner_body, uint32 account_
             return false;
 
         int cache_patch_count = 0;
+        if (cache.has_owner_soid() && cache.owner_soid().type() == 1u && cache.owner_soid().id() != steam_id) {
+            cache.mutable_owner_soid()->set_id(steam_id);
+            ++patched_object_count;
+            ++cache_patch_count;
+        }
+
         for (int object_index = 0; object_index < cache.objects_size(); ++object_index) {
             auto *object = cache.mutable_objects(object_index);
             const int type_id = object->type_id();
@@ -186,30 +195,6 @@ bool GBE_PatchDotaWelcomeAccountObjects(std::string &inner_body, uint32 account_
 
     return true;
 }
-GBE_DotaEmptyRequestShape GBE_ParseDotaEmptyRequestShape(const uint8 *data, size_t size)
-{
-    GBE_DotaEmptyRequestShape shape{};
-    shape.valid = true;
-    if (!data || size == 0)
-        return shape;
-
-    size_t offset = 0;
-    while (offset < size) {
-        uint32 field_number = 0;
-        uint32 wire_type = 0;
-        size_t field_offset = 0;
-        size_t value_offset = 0;
-        size_t value_size = 0;
-        size_t field_end = 0;
-        if (!GBE_ReadNextProtoField(data, size, offset, field_number, wire_type, field_offset, value_offset, value_size, field_end)) {
-            shape.valid = false;
-            break;
-        }
-        ++shape.field_count;
-    }
-
-    return shape;
-}
 GBE_DotaRankRequestShape GBE_ParseDotaRankRequestShape(const uint8 *data, size_t size)
 {
     GBE_DotaRankRequestShape shape{};
@@ -240,7 +225,7 @@ GBE_DotaRankRequestShape GBE_ParseDotaRankRequestShape(const uint8 *data, size_t
 
     return shape;
 }
-bool GBE_IsDotaRankTypeSupported(uint32 rank_type)
+static bool GBE_IsDotaRankTypeSupported(uint32 rank_type)
 {
     switch (rank_type) {
         case 1u:
@@ -468,34 +453,112 @@ bool GBE_PushDotaPlayerEquippedItemsCacheToGC(
         );
     }
 
-    std::string owner_soid;
-    GBE_AppendProtoVarIntField(owner_soid, 1u, 1u);
-    GBE_AppendProtoVarIntField(owner_soid, 2u, player_steam64);
+    CMsgSOCacheSubscribed cache_msg;
+    auto *owner = cache_msg.mutable_owner_soid();
+    owner->set_type(1u);
+    owner->set_id(player_steam64);
 
-    std::string subscribed_type;
-    GBE_AppendProtoVarIntField(subscribed_type, 1u, 1u);
+    auto *subscribed_type = cache_msg.add_objects();
+    subscribed_type->set_type_id(1);
     for (const Econ_Item *ep : equipped_items) {
-        std::string serialized = target_gc->serialize_item_to_gcprotobuf(*ep, player_steam_id);
-        GBE_AppendProtoBytesField(subscribed_type, 2u, serialized);
+        subscribed_type->add_object_data(target_gc->serialize_item_to_gcprotobuf(*ep, player_steam_id));
     }
 
-    std::string cache_body;
-    GBE_AppendProtoBytesField(cache_body, 2u, subscribed_type);
-    GBE_AppendProtoFixed64Field(cache_body, 3u, 1ull);
-    GBE_AppendProtoBytesField(cache_body, 4u, owner_soid);
+    const uint64 cache_version = gbe::dota::GetDotaSessionHub().NextEquipCacheVersion();
+    cache_msg.set_version(cache_version);
 
     std::string cache_message;
-    GBE_BuildDotaZeroHeaderPayload(GBE_kDotaCacheSubscribed, cache_body, cache_message);
+    GBE_BuildDotaZeroHeaderPayload(GBE_kDotaCacheSubscribed, cache_msg.SerializeAsString(), cache_message);
     target_gc->push_incoming_message(GBE_kDotaCacheSubscribed | GBE_kProtoMask, cache_message);
 
     GBE_GC_DebugLog(
         "GC_DOTA_DIRECT",
-        "pushed player item CacheSubscribed to target GC: steam64=%llu equipped_items=%zu reason=%s message_size=%zu unsub_first=%u",
+        "pushed player item CacheSubscribed to target GC: steam64=%llu equipped_items=%zu version=%llu reason=%s message_size=%zu unsub_first=%u",
         static_cast<unsigned long long>(player_steam64),
         equipped_items.size(),
+        static_cast<unsigned long long>(cache_version),
         reason ? reason : "unknown",
         cache_message.size(),
         unsubscribe_first ? 1u : 0u
+    );
+    return true;
+}
+bool GBE_PushDotaHeroEquippedItemUpdatesToGC(
+    Steam_Game_Coordinator *target_gc,
+    const CSteamID &player_steam_id,
+    uint32 hero_id,
+    const std::vector<Econ_Item> &source_items,
+    const char *reason)
+{
+    if (!target_gc || !player_steam_id.BIndividualAccount() || hero_id == 0u)
+        return false;
+
+    // Push a targeted CMsgSOMultipleObjects (emsg=26) containing all previously modified/unequipped
+    // item IDs for hero_id FIRST (clearing vacated slots), followed by all items currently equipped
+    // on hero_id SECOND. This clears stale Strategy Time set swaps on both CLIENT_GC and SERVER_GC
+    // (critical on listen servers where SERVER_GC CacheSubscribed can be skipped as [in cache]).
+    const std::vector<uint64> recent_modified_ids =
+        gbe::dota::GetDotaSessionHub().GetLastEquipModifiedItemsForHero(hero_id);
+    std::unordered_set<uint64> include_ids(recent_modified_ids.begin(), recent_modified_ids.end());
+
+    std::vector<const Econ_Item *> unequipped_items;
+    std::vector<const Econ_Item *> equipped_items;
+    for (const Econ_Item &item : source_items) {
+        bool hero_equipped = false;
+        for (const auto &[class_id, slot_id] : item.equip_states) {
+            (void)slot_id;
+            if (class_id == hero_id) {
+                hero_equipped = true;
+                break;
+            }
+        }
+        if (hero_equipped) {
+            equipped_items.push_back(&item);
+        } else if (include_ids.count(item.id) != 0) {
+            unequipped_items.push_back(&item);
+        }
+    }
+
+    if (unequipped_items.empty() && equipped_items.empty())
+        return false;
+
+    gamecoordinator::tf2::CMsgSOMultipleObjects update_msg;
+    auto *owner = update_msg.mutable_owner_soid();
+    owner->set_type(1u);
+    owner->set_id(player_steam_id.ConvertToUint64());
+
+    for (const Econ_Item *item : unequipped_items) {
+        auto *obj = update_msg.add_objects();
+        obj->set_type_id(1u);
+        obj->set_object_data(target_gc->serialize_item_to_gcprotobuf(*item, player_steam_id));
+    }
+    for (const Econ_Item *item : equipped_items) {
+        auto *obj = update_msg.add_objects();
+        obj->set_type_id(1u);
+        obj->set_object_data(target_gc->serialize_item_to_gcprotobuf(*item, player_steam_id));
+    }
+
+    const size_t updated_items = unequipped_items.size() + equipped_items.size();
+    const uint64 cache_version = gbe::dota::GetDotaSessionHub().NextEquipCacheVersion();
+    update_msg.set_version(cache_version);
+    update_msg.set_service_id(1u);
+
+    std::string update_message;
+    GBE_BuildDotaZeroHeaderPayload(GBE_kDotaPracticeLobbyDetailsUpdate, update_msg.SerializeAsString(), update_message);
+    target_gc->push_incoming_message(GBE_kDotaPracticeLobbyDetailsUpdate | GBE_kProtoMask, update_message);
+
+    GBE_GC_DebugLog(
+        "GC_DOTA_DIRECT",
+        "pushed host hero equipped SOUpdate(26) to %s GC: steam64=%llu hero_id=%u updated_items=%zu unequipped=%zu equipped=%zu recent_modified=%zu version=%llu reason=%s",
+        target_gc->is_server_gc() ? "server" : "client",
+        static_cast<unsigned long long>(player_steam_id.ConvertToUint64()),
+        hero_id,
+        updated_items,
+        unequipped_items.size(),
+        equipped_items.size(),
+        include_ids.size(),
+        static_cast<unsigned long long>(cache_version),
+        reason ? reason : "unknown"
     );
     return true;
 }
@@ -506,65 +569,9 @@ bool GBE_PushDotaHeroEquippedItemUpdatesToClientGC(
     const std::vector<Econ_Item> &source_items,
     const char *reason)
 {
-    if (!client_gc || client_gc->is_server_gc() || !player_steam_id.BIndividualAccount() || hero_id == 0u)
+    if (!client_gc || client_gc->is_server_gc())
         return false;
-
-    // Never send CacheUnsubscribed + equipped-only CacheSubscribed to the host client GC:
-    // the client login SO cache holds ~29k unlocked items and wiping it breaks inventory UI.
-    // Instead, push a targeted CMsgSOMultipleObjects (emsg=26) containing all items currently
-    // equipped on hero_id PLUS any recently modified/unequipped item IDs from msg 2569 so
-    // unequipped slots (omitted equipped_state) are also cleared on host self-view.
-    const std::vector<uint64> recent_modified_ids =
-        gbe::dota::GetDotaSessionHub().GetLastEquipModifiedItemsForHero(hero_id);
-    std::unordered_set<uint64> include_ids(recent_modified_ids.begin(), recent_modified_ids.end());
-
-    gamecoordinator::tf2::CMsgSOMultipleObjects update_msg;
-    auto *owner = update_msg.mutable_owner_soid();
-    owner->set_type(1u);
-    owner->set_id(player_steam_id.ConvertToUint64());
-
-    size_t updated_items = 0;
-    for (const Econ_Item &item : source_items) {
-        bool hero_equipped = false;
-        for (const auto &[class_id, slot_id] : item.equip_states) {
-            (void)slot_id;
-            if (class_id == hero_id) {
-                hero_equipped = true;
-                break;
-            }
-        }
-        const bool force_include = (include_ids.count(item.id) != 0);
-        if (!hero_equipped && !force_include)
-            continue;
-
-        auto *obj = update_msg.add_objects();
-        obj->set_type_id(1u);
-        obj->set_object_data(client_gc->serialize_item_to_gcprotobuf(item, player_steam_id));
-        ++updated_items;
-    }
-
-    if (updated_items == 0)
-        return false;
-
-    const uint64 cache_version = gbe::dota::GetDotaSessionHub().NextEquipCacheVersion();
-    update_msg.set_version(cache_version);
-    update_msg.set_service_id(1u);
-
-    std::string update_message;
-    GBE_BuildDotaZeroHeaderPayload(GBE_kDotaPracticeLobbyDetailsUpdate, update_msg.SerializeAsString(), update_message);
-    client_gc->push_incoming_message(GBE_kDotaPracticeLobbyDetailsUpdate | GBE_kProtoMask, update_message);
-
-    GBE_GC_DebugLog(
-        "GC_DOTA_DIRECT",
-        "pushed host hero equipped SOUpdate(26) to client GC: steam64=%llu hero_id=%u updated_items=%zu recent_modified=%zu version=%llu reason=%s",
-        static_cast<unsigned long long>(player_steam_id.ConvertToUint64()),
-        hero_id,
-        updated_items,
-        include_ids.size(),
-        static_cast<unsigned long long>(cache_version),
-        reason ? reason : "unknown"
-    );
-    return true;
+    return GBE_PushDotaHeroEquippedItemUpdatesToGC(client_gc, player_steam_id, hero_id, source_items, reason);
 }
 bool GBE_BuildDotaDirectReplayMessage(
     const uint8 *template_bytes,
@@ -591,7 +598,7 @@ bool GBE_BuildDotaDirectReplayMessage(
 
     ProtoBufMsgHeader_t hdr{};
     std::memcpy(&hdr, message.data(), sizeof(hdr));
-    if (message.size() < sizeof(hdr) + hdr.m_cubProtoBufExtHdr)
+    if (hdr.m_cubProtoBufExtHdr > message.size() - sizeof(hdr))
         return false;
 
     CMsgProtoBufHeader protohdr;
@@ -612,7 +619,8 @@ bool GBE_BuildDotaDirectReplayMessage(
     std::string updated;
     hdr.m_cubProtoBufExtHdr = static_cast<uint32>(protohdr.ByteSizeLong());
     ser_var<ProtoBufMsgHeader_t>(updated, hdr);
-    protohdr.AppendToString(&updated);
+    if (!protohdr.AppendToString(&updated))
+        return false;
     updated.append(body_ptr, serialized_body_size);
     message.swap(updated);
     return true;
@@ -621,96 +629,32 @@ bool GBE_ExtractDotaHelloContext(const void *pubData, uint32 cubData, GBE_DotaHe
 {
     context = {};
 
-    if (!pubData || cubData < 8) {
-        GBE_GC_DebugLog("GC_DOTA_HELLO", "invalid input pubData=%p cubData=%u", pubData, cubData);
+    gbe::gc::GcDecodedPacket pkt;
+    if (!gbe::gc::DecodeWrappedClientToGcPacket(GBE_kDotaAppId, 0ull, pubData, cubData, pkt)) {
+        GBE_GC_DebugLog("GC_DOTA_HELLO", "failed decoding wrapped packet pubData=%p cubData=%u", pubData, cubData);
         return false;
     }
 
-    const uint8 *bytes = reinterpret_cast<const uint8 *>(pubData);
-    uint32 outer_raw_emsg = 0;
-    uint32 outer_header_length = 0;
-    std::memcpy(&outer_raw_emsg, bytes, sizeof(outer_raw_emsg));
-    std::memcpy(&outer_header_length, bytes + sizeof(outer_raw_emsg), sizeof(outer_header_length));
-
-    if (GBE_GC_MaskedEMsg(outer_raw_emsg) != GBE_kEMsgClientToGC) {
-        GBE_GC_DebugLog("GC_DOTA_HELLO", "unexpected outer emsg=%u", GBE_GC_MaskedEMsg(outer_raw_emsg));
+    if (pkt.inner_emsg != GBE_kEMsgGCClientHello) {
+        GBE_GC_DebugLog("GC_DOTA_HELLO", "unexpected inner emsg=%u", pkt.inner_emsg);
         return false;
     }
 
-    const size_t outer_header_offset = 8;
-    const size_t outer_body_offset = outer_header_offset + outer_header_length;
-    if (outer_body_offset > cubData) {
-        GBE_GC_DebugLog("GC_DOTA_HELLO", "outer body offset overflow header_len=%u cubData=%u", outer_header_length, cubData);
-        return false;
-    }
-
-    const uint8 *outer_header = bytes + outer_header_offset;
-    const uint8 *outer_body = bytes + outer_body_offset;
-    const size_t outer_body_size = cubData - outer_body_offset;
-
-    GBE_ProtoFieldView outer_session_field = GBE_FindProtoField(outer_header, outer_header_length, 2);
-    if (!outer_session_field.found) {
-        GBE_GC_DebugLog("GC_DOTA_HELLO", "missing outer session field");
-        return false;
-    }
-    context.outer_session_field_raw.assign(
-        reinterpret_cast<const char *>(outer_header + outer_session_field.value_offset),
-        outer_session_field.value_size
-    );
-
-    GBE_ProtoFieldView payload_field = GBE_FindProtoField(outer_body, outer_body_size, 3);
-    if (!payload_field.found || payload_field.wire_type != 2 || payload_field.value_size < 8) {
-        GBE_GC_DebugLog(
-            "GC_DOTA_HELLO",
-            "invalid payload field found=%d wire=%u size=%zu",
-            payload_field.found ? 1 : 0,
-            payload_field.wire_type,
-            payload_field.value_size
-        );
-        return false;
-    }
-
-    const uint8 *payload = outer_body + payload_field.value_offset;
-    uint32 inner_raw_emsg = 0;
-    uint32 inner_header_length = 0;
-    std::memcpy(&inner_raw_emsg, payload, sizeof(inner_raw_emsg));
-    std::memcpy(&inner_header_length, payload + sizeof(inner_raw_emsg), sizeof(inner_header_length));
-
-    if (GBE_GC_MaskedEMsg(inner_raw_emsg) != GBE_kEMsgGCClientHello) {
-        GBE_GC_DebugLog("GC_DOTA_HELLO", "unexpected inner emsg=%u", GBE_GC_MaskedEMsg(inner_raw_emsg));
-        return false;
-    }
-
-    const size_t inner_header_offset = 8;
-    const size_t inner_body_offset = inner_header_offset + inner_header_length;
-    if (inner_body_offset > payload_field.value_size) {
-        GBE_GC_DebugLog("GC_DOTA_HELLO", "inner body offset overflow header_len=%u payload_size=%zu", inner_header_length, payload_field.value_size);
-        return false;
-    }
-
-    const uint8 *inner_header = payload + inner_header_offset;
-    const uint8 *inner_body = payload + inner_body_offset;
-    const size_t inner_body_size = payload_field.value_size - inner_body_offset;
-
-    GBE_ProtoFieldView version_field = GBE_FindProtoField(inner_body, inner_body_size, 1);
+    const uint8 *inner_body = reinterpret_cast<const uint8 *>(pkt.body.data());
+    const size_t inner_body_size = pkt.body.size();
+    GBE_ProtoFieldView version_field = GBE_FindProtoField(inner_body, inner_body_size, 1u);
     uint64 parsed_version = 0;
     if (!GBE_ExtractProtoFieldUint64(inner_body, inner_body_size, version_field, parsed_version)) {
         GBE_GC_DebugLog("GC_DOTA_HELLO", "failed to extract version field");
         return false;
     }
 
-    context.version = static_cast<uint32>(parsed_version);
-
-    if (inner_header_length > 0) {
-        GBE_ProtoFieldView source_job_field = GBE_FindProtoField(inner_header, inner_header_length, 11);
-        uint64 source_job = 0;
-        if (GBE_ExtractProtoFieldUint64(inner_header, inner_header_length, source_job_field, source_job)) {
-            context.source_job_id = source_job;
-            context.has_source_job = true;
-        }
-    }
-
     context.valid = true;
+    context.version = static_cast<uint32>(parsed_version);
+    context.outer_session_field_raw = std::move(pkt.delivery.outer_session_field_raw);
+    context.has_source_job = pkt.has_source_job;
+    context.source_job_id = pkt.has_source_job ? pkt.source_job_id : 0ull;
+
     GBE_GC_DebugLog(
         "GC_DOTA_HELLO",
         "parsed version=%u source_job=%llu has_source_job=%d session_raw_size=%zu",
@@ -762,7 +706,7 @@ bool GBE_ExtractDirectDotaHelloContext(uint32 unMsgType, const void *pubData, ui
 
     context.valid = true;
     context.version = static_cast<uint32>(parsed_version);
-    if (protohdr.has_job_id_source()) {
+    if (protohdr.has_job_id_source() && protohdr.job_id_source() != gbe::gc::kJobIdNil) {
         context.source_job_id = protohdr.job_id_source();
         context.has_source_job = true;
     }
@@ -835,7 +779,7 @@ bool GBE_ExtractDirectDotaServerHelloContext(uint32 unMsgType, const void *pubDa
         context.source_app_id = protohdr.source_app_id();
         context.has_source_app_id = true;
     }
-    if (protohdr.has_job_id_source()) {
+    if (protohdr.has_job_id_source() && protohdr.job_id_source() != gbe::gc::kJobIdNil) {
         context.source_job_id = protohdr.job_id_source();
         context.has_source_job = true;
     }
@@ -884,32 +828,18 @@ bool GBE_BuildDotaWelcomeBody(uint64 steam_id, uint32 account_id, const GBE_Dota
     );
 
     {
-        std::vector<uint8> encoded_version;
-        if (!GBE_EncodeVarUint64WithExpectedSize(context.version, GBE_kOldDotaVersionVarint.size(), encoded_version)) {
-            GBE_GC_DebugLog("GC_DOTA_WELCOME", "version varint size mismatch version=%u expected=%zu", context.version, GBE_kOldDotaVersionVarint.size());
+        bool rewrote_version = false;
+        std::string version_rewritten;
+        if (!GBE_RewriteProtoVarIntFields(inner_body, { 1u }, context.version, version_rewritten, &rewrote_version) || !rewrote_version) {
+            GBE_GC_DebugLog("GC_DOTA_WELCOME", "failed rewriting welcome version field version=%u", context.version);
             return false;
         }
-        if (!GBE_FindAndOverwriteBytes(inner_body, GBE_VectorFromBytes(GBE_kOldDotaVersionVarint.data(), GBE_kOldDotaVersionVarint.size()), encoded_version)) {
-            GBE_GC_DebugLog("GC_DOTA_WELCOME", "failed replacing version bytes version=%u", context.version);
-            return false;
-        }
+        inner_body.swap(version_rewritten);
     }
 
-    if (!GBE_PatchDotaWelcomeAccountObjects(inner_body, account_id)) {
+    if (!GBE_PatchDotaWelcomeAccountObjects(inner_body, steam_id, account_id)) {
         GBE_GC_DebugLog("GC_DOTA_WELCOME", "failed patching welcome account-bound objects account_id=%u", account_id);
         return false;
-    }
-
-    {
-        std::vector<uint8> encoded_steam_id;
-        if (!GBE_EncodeVarUint64WithExpectedSize(steam_id, GBE_kOldDotaSteamIdVarint.size(), encoded_steam_id)) {
-            GBE_GC_DebugLog("GC_DOTA_WELCOME", "steam_id varint size mismatch steam_id=%llu expected=%zu", static_cast<unsigned long long>(steam_id), GBE_kOldDotaSteamIdVarint.size());
-            return false;
-        }
-        if (!GBE_FindAndOverwriteBytes(inner_body, GBE_VectorFromBytes(GBE_kOldDotaSteamIdVarint.data(), GBE_kOldDotaSteamIdVarint.size()), encoded_steam_id)) {
-            GBE_GC_DebugLog("GC_DOTA_WELCOME", "failed replacing steam_id bytes steam_id=%llu", static_cast<unsigned long long>(steam_id));
-            return false;
-        }
     }
 
     GBE_GC_DebugLog("GC_DOTA_WELCOME", "prepared welcome body size=%zu", inner_body.size());
@@ -937,7 +867,8 @@ bool GBE_BuildDirectDotaClientWelcome(uint64 steam_id, uint32 app_id, uint32 acc
     hdr.m_cubProtoBufExtHdr = static_cast<uint32>(protohdr.ByteSizeLong());
     message.clear();
     ser_var<ProtoBufMsgHeader_t>(message, hdr);
-    protohdr.AppendToString(&message);
+    if (!protohdr.AppendToString(&message))
+        return false;
     message.append(inner_body);
 
     GBE_GC_DebugLog("GC_DOTA_WELCOME", "built direct welcome header=%u body=%zu total=%zu", hdr.m_cubProtoBufExtHdr, inner_body.size(), message.size());
@@ -972,12 +903,14 @@ bool GBE_BuildDirectDotaServerWelcome(uint64 steam_id, uint32 app_id, const GBE_
 
     message.clear();
     ser_var<ProtoBufMsgHeader_t>(message, hdr);
-    protohdr.AppendToString(&message);
+    if (!protohdr.AppendToString(&message))
+        return false;
 
     CMsgServerWelcome protomsg;
     protomsg.set_min_allowed_version(context.min_allowed_version);
     protomsg.set_active_version(context.active_version);
-    protomsg.AppendToString(&message);
+    if (!protomsg.AppendToString(&message))
+        return false;
 
     GBE_GC_DebugLog(
         "GC_DOTA_SERVER_HELLO",
@@ -1000,39 +933,25 @@ bool GBE_BuildDotaClientWelcome(uint64 steam_id, uint32 app_id, uint32 account_i
     if (!GBE_BuildDotaWelcomeBody(steam_id, account_id, context, inner_body))
         return false;
 
-    std::string inner_header;
-    if (context.has_source_job) {
-        GBE_AppendProtoVarIntField(inner_header, 10, context.source_job_id);
-        GBE_GC_DebugLog("GC_DOTA_WELCOME", "mirroring source_job=%llu into inner target_job", static_cast<unsigned long long>(context.source_job_id));
+    const gbe::gc::GcDeliveryContext delivery =
+        gbe::gc::GcDeliveryContext::Wrapped(app_id, steam_id, context.outer_session_field_raw);
+    uint32 wire_msg_type = 0;
+    if (!gbe::gc::BuildOutboundGcReply(
+            delivery,
+            GBE_kEMsgGCClientWelcome,
+            context.has_source_job,
+            context.source_job_id,
+            inner_body,
+            wire_msg_type,
+            message)) {
+        return false;
     }
 
-    std::string inner_payload;
-    GBE_AppendLittleEndian32(inner_payload, GBE_kEMsgGCClientWelcome | GBE_kProtoMask);
-    GBE_AppendLittleEndian32(inner_payload, static_cast<uint32>(inner_header.size()));
-    inner_payload.append(inner_header);
-    inner_payload.append(inner_body);
-
-    std::string outer_body;
-    GBE_AppendProtoVarIntField(outer_body, 1, app_id);
-    GBE_AppendProtoVarIntField(outer_body, 2, GBE_kEMsgGCClientWelcome | GBE_kProtoMask);
-    GBE_AppendProtoBytesField(outer_body, 3, inner_payload);
-
-    std::string outer_header;
-    // The outer fixed64 steamid lives outside the inner template, so we rebuild that header directly.
-    GBE_AppendProtoFixed64Field(outer_header, 1, steam_id);
-    GBE_AppendVarUint64(outer_header, (static_cast<uint64>(2) << 3) | 0u);
-    outer_header.append(context.outer_session_field_raw);
-
-    message.clear();
-    GBE_AppendLittleEndian32(message, GBE_kEMsgClientFromGC | GBE_kProtoMask);
-    GBE_AppendLittleEndian32(message, static_cast<uint32>(outer_header.size()));
-    message.append(outer_header);
-    message.append(outer_body);
     GBE_GC_DebugLog(
         "GC_DOTA_WELCOME",
-        "built welcome outer_size=%zu inner_header=%zu inner_body=%zu total=%zu",
-        outer_header.size(),
-        inner_header.size(),
+        "built wrapped welcome target_job=%llu has_target_job=%d inner_body=%zu total=%zu",
+        static_cast<unsigned long long>(context.source_job_id),
+        context.has_source_job ? 1 : 0,
         inner_body.size(),
         message.size()
     );

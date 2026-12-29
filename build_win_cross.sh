@@ -24,8 +24,9 @@ Default target if none specified:
 
 Other targets:
   api_experimental         -> build/win/msvc/<cfg>/experimental/x64/steam_api64.dll
-  steamclient_experimental -> build/win/msvc/<cfg>/experimental/x64/steamclient64.dll
+  steamclient_experimental -> build/win/msvc/<cfg>/steamclient_experimental/steamclient64.dll
   test_gc_refactor         -> build/win/msvc/<cfg>/tests/gc_refactor/test_gc_refactor_x64.exe
+  test_gc_proto            -> build/win/msvc/<cfg>/tests/gc_refactor/test_gc_proto_x64.exe
 EOF
 }
 
@@ -80,7 +81,7 @@ if [[ ${#TARGETS[@]} -eq 0 ]]; then
   TARGETS=("api_regular")
 fi
 
-for tool in clang-cl-18 lld-link-18 llvm-lib-18 llvm-rc-18 cmake ninja; do
+for tool in clang-cl-18 lld-link-18 llvm-lib-18 llvm-rc-18 cmake ninja python3 openssl osslsigncode; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Error: required tool '$tool' not found in PATH." >&2
     exit 1
@@ -175,6 +176,17 @@ with tempfile.TemporaryDirectory() as tmp:
     ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     for dll in sorted(dlls):
+        stripped_dll = dll + ".unsigned"
+        res = subprocess.run(
+            ["osslsigncode", "remove-signature", "-in", dll, "-out", stripped_dll],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if res.returncode == 0 and os.path.exists(stripped_dll):
+            os.replace(stripped_dll, dll)
+        elif os.path.exists(stripped_dll):
+            os.remove(stripped_dll)
+
         with open(dll, "r+b") as f:
             hdr = f.read(0x1000)
             if len(hdr) >= 0x80 and hdr[:2] == b"MZ":

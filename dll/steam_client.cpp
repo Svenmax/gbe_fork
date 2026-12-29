@@ -18,6 +18,7 @@
 #include "dll/steam_client.h"
 #include "dll/settings_parser.h"
 #include "dll/dll.h"
+#include "patches/binary_patch_engine.h"
 
 namespace {
 
@@ -324,6 +325,14 @@ void Steam_Client::setAppID(uint32 appid)
         if (!settings_client->disable_steamoverlaygameid_env_var) {
             set_env_variable("SteamOverlayGameId", appid_str);
         }
+
+        if (steam_game_coordinator) {
+            steam_game_coordinator->on_app_id_updated();
+        }
+        if (steam_gameserver_game_coordinator) {
+            steam_gameserver_game_coordinator->on_app_id_updated();
+        }
+        gbe::patches::ScheduleRuntimePatches(appid);
     }
 
     

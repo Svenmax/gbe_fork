@@ -10,7 +10,7 @@
 
 | 目录 / 文件 | 职责说明 |
 | :--- | :--- |
-| `dll/diag/gbe_diag_log.{h,cpp}` | 跨平台线程安全诊断日志器（常驻句柄、毫秒时间戳、线程 ID、`[CLIENT_GC]`/`[SERVER_GC]` 实例标识、作用域过滤） |
+| `dll/diag/gbe_diag_log.{h,cpp}` | 跨平台线程安全诊断日志器（常驻句柄、毫秒时间戳、`[p:<pid>][t:<tid>]` 进程/线程 ID、`[CLIENT_GC]`/`[SERVER_GC]` 实例标识、作用域过滤） |
 | `dll/diag/gc_packet_recorder.{h,cpp}` | GC 报文飞行记录仪（`GBE_TRACE_PACKETS=1`），自动将已知 EMsg 反序列化为可读 Protobuf 文本 |
 | `dll/patches/binary_patch_engine.{h,cpp}` | 跨平台安全内存补丁引擎（精确扫描 PE `.text` / ELF `PT_LOAD(PF_X)` / Mach-O `__TEXT` 可执行段，杜绝越界段错误与 `DllMain` Loader Lock 死锁） |
 | `dll/gc_common/gc_wire_envelope.{h,cpp}` & `gc_msg_headers.h` | Valve GC 通用二进制头与信封编解码（统一解包/回包 Direct `0x80000000` 与 Wrapped `5452 ClientToGC` / `5453 ClientFromGC`） |
@@ -38,18 +38,19 @@
 
 ## 2. 快速排查问题（Troubleshooting 实战指南）
 
-### 2.1 环境变量开关
+### 2.1 环境变量开关（默认静默，按需显式开启）
 
-在启动游戏（Linux 或 Windows）前设置以下环境变量即可获取结构化日志，无需重新编译：
+为避免在普通用户环境残留每局日志文件，当 `GBE_LOG`、`GBE_LOG_PATH` 与 `GBE_TRACE_PACKETS` 均未设置时，诊断日志器默认处于 `off` 静默状态；设置以下任一环境变量即可按需开启，无需重新编译：
 
 ```bash
-# 开启详细诊断日志（支持 off / error / warn / info / debug / trace）
+# 开启详细诊断日志（支持 off / error / warn / info / debug / trace；debug 级别默认抑制高频 GC_POLL 空队列轮询）
 export GBE_LOG=debug
 
-# 指定日志输出路径（不设则每次启动默认生成带 8 位随机编号的 gbe_gc_debug_<随机编号>.log，如 C:\Users\Public\gbe_gc_debug_58392041.log 或 /tmp/gbe_gc_debug_58392041.log）
+# 指定日志输出路径（若仅设置 GBE_LOG_PATH 而未设 GBE_LOG，会自动启用 debug 级别；
+# 若设置了 GBE_LOG=debug 但未设 GBE_LOG_PATH，则生成带 8 位随机编号的 gbe_gc_debug_<随机编号>.log）
 export GBE_LOG_PATH=/tmp/gbe_dota2.log
 
-# 开启 GC 报文飞行记录仪：自动打印收发方向、符号化 EMsg 名称与解码后的 Protobuf 字段内容！
+# 开启 GC 报文飞行记录仪：自动按 AppID 严格隔离并打印收发方向、符号化 EMsg 名称与解码后的 Protobuf 字段内容！
 export GBE_TRACE_PACKETS=1
 
 # 可选：按作用域精确过滤日志（以 '-' 开头排除噪声作用域，或正向白名单过滤）
@@ -81,7 +82,7 @@ export GBE_LOG_FILTER="LOBBY_FSM,GC_PKT_TAP,GC_DOTA_LOBBY"
    ./third-party/common/linux/premake/premake5 --file=premake5.lua --genproto --os=linux gmake
    ```
 3. **编写业务处理函数**：在 `DotaGcCoordinator` 中声明，根据领域归属放入 `dll/dota2/dota_lobby_match_handlers.cpp`、`dota_chat_presence.cpp` 或 `dota_econ_handlers.cpp`，使用 `SendGcPacket(delivery, resp_emsg, inner_payload)` 或 `gbe::gc::BuildOutboundGcReply` 回包。
-4. **单点注册路由**：在 `dll/dota2/dota_postlogin_handlers.cpp` 的 `DotaGcCoordinator::DispatchUnifiedGcRoute` 中调用 `r.Register(kEMsg, "HandlerName", ...)`。**无需分别维护 Direct 与 Wrapped 两套分支**，`gc_wire_envelope` 会自动兼容两种封装模式；若误注册重复的 EMsg，路由表会在启动时自动拦截并记录错误日志。
+4. **单点注册路由**：在 `dll/dota2/dota_postlogin_handlers.cpp` 的 `DotaGcCoordinator::UnifiedRouter()`（`GcMessageRouter<DotaGcCoordinator>`，已统一收敛全部 67 条大厅/聊天/观战/经济/资料/模板路由）中调用 `r.Register(kEMsg, "HandlerName", ...)`。**无需分别维护 Direct 与 Wrapped 两套分支**，`gc_wire_envelope` 会自动兼容两种封装模式；若误注册重复的 EMsg，路由表会在初始化时自动拦截并记录错误日志。
 
 ### 3.2 扩展 CS:GO / CS2（`AppID 730`）功能
 
@@ -97,9 +98,10 @@ export GBE_LOG_FILTER="LOBBY_FSM,GC_PKT_TAP,GC_DOTA_LOBBY"
 # 1. 生成 Protobuf 源码与工程文件
 ./third-party/common/linux/premake/premake5 --file=premake5.lua --genproto --os=linux gmake
 
-# 2. 编译核心动态库与无头回归单元测试
-make -C build/project/gmake/linux -j$(nproc) config=release_x64 api_regular steamclient_experimental test_gc_refactor
+# 2. 编译核心动态库、无头回归单元测试与 Protobuf 协议集成测试
+make -C build/project/gmake/linux -j$(nproc) config=release_x64 api_regular steamclient_experimental test_gc_refactor test_gc_proto
 
-# 3. 运行单元测试（验证日志器、Direct/Wrapped 信封编解码、防覆盖路由表、VPK/VDF 解析、内存补丁段扫描及 DotaSessionHub 状态机）
+# 3. 运行测试套件（验证日志器、Direct/Wrapped 信封编解码、防覆盖路由表、VPK/VDF 边界防护、内存补丁段扫描、DotaSessionHub 状态机及强类型 Protobuf/SO 构造器）
 ./build/linux/gmake/release/tests/gc_refactor/test_gc_refactor_x64
+./build/linux/gmake/release/tests/gc_refactor/test_gc_proto_x64
 ```

@@ -103,7 +103,7 @@ class Networking
     std::chrono::high_resolution_clock::time_point last_run{};
     sock_t query_socket, udp_socket{}, tcp_socket{};
     uint16 udp_port{}, tcp_port{};
-    uint32 own_ip{};
+    std::atomic<uint32> own_ip{0};
     std::vector<uint32> peer_verified_own_ips{};
     std::vector<struct Connection> connections{};
 
@@ -119,6 +119,7 @@ class Networking
     std::vector<Common_Message> local_send;
 
     struct Connection *find_connection(CSteamID id, uint32 appid = 0);
+    struct Connection *find_exact_appid_connection(CSteamID id, uint32 exact_appid);
     struct Connection *new_connection(CSteamID id, uint32 appid);
 
     bool handle_announce(Common_Message *msg, IP_PORT ip_port);

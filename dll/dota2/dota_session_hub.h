@@ -4,6 +4,7 @@
 #include "dota2/dota_session_state.h"
 #include "dota2/econ_unlock_items.h"
 
+#include <atomic>
 #include <mutex>
 #include <utility>
 
@@ -61,7 +62,7 @@ struct DotaPostGameChannelState {
 // structured `[LOBBY_FSM]` transition logs.
 class DotaSessionHub {
 public:
-    const DotaLobbyState &shared_lobby() const noexcept { return shared_lobby_; }
+    DotaLobbyState shared_lobby() const { return SnapshotLobby(); }
     DotaLobbyState SnapshotLobby() const;
     uint64 lobby_revision() const noexcept;
     bool FillReconnectContext(GBE_DotaReconnectContext *out) const noexcept;
@@ -141,9 +142,9 @@ public:
     DotaPostGameChannelState GetPostGameChannel() const;
     void ClearPostGameChannel() noexcept;
 
-    // Cached ServerHello context for priming ServerWelcome
+    // Cached ServerHello context for priming ServerWelcome (thread-safe value snapshot)
     void RecordServerHello(const GBE_DotaServerHelloContext &ctx) noexcept;
-    const GBE_DotaServerHelloContext &last_server_hello() const noexcept { return last_server_hello_; }
+    GBE_DotaServerHelloContext last_server_hello() const noexcept;
 
     // Listen-server bound IP (`4508` private_ip) & proven remote-connected UDP IP tracking across rematches
     void RecordServerPrivateIp(uint32 host_order_ip) noexcept;
@@ -167,10 +168,9 @@ public:
     void ClearHostLocalWearablesRefreshed() noexcept;
     void ClearHostWearableOneShots() noexcept;
 
-    // VPK schema & loot list caches
-    GBE_DotaLootListData &vpk_loot_data() noexcept { return vpk_loot_data_; }
-    const GBE_DotaLootListData &vpk_loot_data() const noexcept { return vpk_loot_data_; }
-    VpkItemSchemaCache &vpk_schema_cache() noexcept { return vpk_schema_cache_; }
+    // Thread-safe VPK schema & loot list caches (initialized once under vpk_mutex_, immutable thereafter)
+    const VpkItemSchemaCache &EnsureVpkSchemaLoaded();
+    const GBE_DotaLootListData &GetVpkLootData();
 
     void ResetAllForTests() noexcept;
 
@@ -204,6 +204,8 @@ private:
     uint64 local_wearables_refreshed_lobby_id_{0};
     uint64 local_wearables_refreshed_owner_steam_id_{0};
     uint32 local_wearables_refreshed_hero_id_{0};
+    mutable std::mutex vpk_mutex_;
+    std::atomic<bool> vpk_initialized_{false};
     GBE_DotaLootListData vpk_loot_data_{};
     VpkItemSchemaCache vpk_schema_cache_{};
 };

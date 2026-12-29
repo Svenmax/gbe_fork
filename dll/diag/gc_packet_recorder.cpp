@@ -34,8 +34,12 @@ std::unique_ptr<google::protobuf::Message> CreateKnownProtoMessage(uint32_t app_
         using namespace gamecoordinator::csgo;
         switch (emsg) {
             case 9110u: return std::make_unique<CMsgGCCStrike15_v2_MatchmakingGC2ClientHello>();
-            default: break;
+            default: return nullptr;
         }
+    }
+
+    if (app_id != 570u) {
+        return nullptr;
     }
 
     using namespace gamecoordinator::dota;
@@ -44,6 +48,8 @@ std::unique_ptr<google::protobuf::Message> CreateKnownProtoMessage(uint32_t app_
         case 1093u: return std::make_unique<CMsgGCRequestCrateItemsResponse>();
         case 2510u: return std::make_unique<CGCStorePurchaseInit>();
         case 2511u: return std::make_unique<CGCStorePurchaseInitResponse>();
+        case 2569u: return std::make_unique<CMsgClientToGCEquipItems>();
+        case 2570u: return std::make_unique<CMsgClientToGCEquipItemsResponse>();
         case 2571u: return std::make_unique<CMsgClientToGCUnlockItemStyle>();
         case 2572u: return std::make_unique<CMsgClientToGCUnlockItemStyleResponse>();
         case 2577u: return std::make_unique<CMsgClientToGCSetItemStyle>();
@@ -57,6 +63,7 @@ std::unique_ptr<google::protobuf::Message> CreateKnownProtoMessage(uint32_t app_
         case 7010u: return std::make_unique<CMsgDOTAJoinChatChannelResponse>();
         case 7013u: return std::make_unique<CMsgDOTAOtherJoinedChatChannel>();
         case 7014u: return std::make_unique<CMsgDOTAOtherLeftChatChannel>();
+        case 7034u: return std::make_unique<CMsgConnectedPlayers>();
         case 7038u: return std::make_unique<CMsgPracticeLobbyCreate>();
         case 7044u: return std::make_unique<CMsgPracticeLobbyJoin>();
         case 7046u: return std::make_unique<CMsgPracticeLobbySetDetails>();
@@ -116,8 +123,12 @@ const char *LookupGcEMsgName(uint32_t app_id, uint32_t masked_emsg) noexcept {
             case 9110u: return "k_EMsgGCCStrike15_v2_MatchmakingGC2ClientHello";
             case 9156u: return "k_EMsgGCCStrike15_v2_Client2GCEconPreviewDataBlockRequest";
             case 9157u: return "k_EMsgGCCStrike15_v2_Client2GCEconPreviewDataBlockResponse";
-            default: break;
+            default: return "UNKNOWN_EMSG";
         }
+    }
+
+    if (app_id != 570u) {
+        return "UNKNOWN_EMSG";
     }
 
     switch (masked_emsg) {
@@ -130,6 +141,7 @@ const char *LookupGcEMsgName(uint32_t app_id, uint32_t masked_emsg) noexcept {
         case 2510u: return "k_EMsgGCStorePurchaseInit";
         case 2511u: return "k_EMsgGCStorePurchaseInitResponse";
         case 2569u: return "k_EMsgClientToGCEquipItems";
+        case 2570u: return "k_EMsgClientToGCEquipItemsResponse";
         case 2571u: return "k_EMsgClientToGCUnlockItemStyle";
         case 2572u: return "k_EMsgClientToGCUnlockItemStyleResponse";
         case 2574u: return "k_EMsgClientToGCUnlockCrate";

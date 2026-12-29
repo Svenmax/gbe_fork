@@ -54,39 +54,16 @@ bool BuildPracticeLobbyCacheSubscribedTemplateReplayImpl(
     if (!GBE_PatchDotaLobbyTemplateIdentifiers(message, account_id, steam_id, lobby.lobby_id))
         return false;
 
+    DotaLobbyState effective = lobby;
+    effective.owner_steam_id = steam_id;
+    effective.owner_account_id = account_id;
     return GBE_PatchDotaPracticeLobbyCacheSubscribedTemplateState(
         message,
-        account_id,
-        steam_id,
-        lobby.lobby_id,
-        rewrite_runtime_fields,
-        lobby.state,
-        lobby.game_state,
-        lobby.server_id,
-        lobby.match_id,
-        lobby.game_start_time,
-        lobby.connect,
+        effective,
         player_name,
-        lobby.room_name,
-        lobby.game_mode,
-        lobby.server_region,
-        lobby.lan,
-        lobby.lan_host_ping_location,
-        lobby.allow_cheats,
-        lobby.fill_with_bots,
-        lobby.allow_spectating,
-        lobby.visibility,
-        lobby.bot_difficulty_radiant,
-        lobby.bot_difficulty_dire,
-        lobby.bot_radiant,
-        lobby.bot_dire,
-        lobby.owner_team,
-        lobby.owner_slot,
-        lobby.owner_hero_id,
-        lobby.members,
+        rewrite_runtime_fields,
         rewrite_2015,
-        extra_startup_account_id,
-        lobby.pass_key);
+        extra_startup_account_id);
 }
 
 // Resolves the best known persona name for a lobby member across local settings,
@@ -190,7 +167,8 @@ bool DeserializeLobbySnapshotFromMatchmakingKv(
     snapshot.game_start_time = GBE_ParseUint32OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyGameStartTimeKey));
     if (snapshot.state == 0u)
         snapshot.state = 1u;
-    snapshot.lan = true;
+    const char *kv_lan = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyLanKey);
+    snapshot.lan = (!kv_lan || kv_lan[0] == '\0') ? true : (GBE_ParseUint32OrZero(kv_lan) != 0u);
     snapshot.lan_host_ping_location = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyLanPingKey);
     snapshot.pass_key = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyPassKeyKey);
     snapshot.allow_cheats = GBE_ParseUint32OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyAllowCheatsKey)) != 0u;
@@ -404,45 +382,20 @@ bool DotaGcCoordinator::BuildCurrentPracticeLobbyCacheSubscribedPayload(
     const std::string &player_name,
     std::string &message)
 {
-    const uint64 owner_steam_id = lobby.owner_steam_id != 0 ? lobby.owner_steam_id : GetLobbyOwnerSteamId();
-    const uint32 owner_account_id = lobby.owner_account_id != 0 ? lobby.owner_account_id : GetLobbyOwnerAccountId();
-    if (owner_steam_id == 0 || lobby.lobby_id == 0)
+    DotaLobbyState effective = lobby;
+    if (effective.owner_steam_id == 0)
+        effective.owner_steam_id = GetLobbyOwnerSteamId();
+    if (effective.owner_account_id == 0)
+        effective.owner_account_id = GetLobbyOwnerAccountId();
+    if (effective.owner_steam_id == 0 || effective.lobby_id == 0)
         return false;
 
+    const uint32 startup_account_id = GBE_GetDotaPracticeLobbyStartupAccountIdForState(
+        effective.owner_account_id, effective.state, effective.game_state);
     return GBE_BuildDotaPracticeLobbyCacheSubscribedPayload(
-        owner_steam_id,
-        lobby.lobby_id,
-        lobby.state,
-        lobby.game_state,
-        lobby.server_id,
-        lobby.match_id,
-        lobby.game_start_time,
-        lobby.connect,
+        effective,
         player_name,
-        lobby.room_name,
-        lobby.game_mode,
-        lobby.server_region,
-        lobby.lan,
-        lobby.lan_host_ping_location,
-        lobby.allow_cheats,
-        lobby.fill_with_bots,
-        lobby.allow_spectating,
-        lobby.visibility,
-        lobby.bot_difficulty_radiant,
-        lobby.bot_difficulty_dire,
-        lobby.bot_radiant,
-        lobby.bot_dire,
-        lobby.owner_team,
-        lobby.owner_slot,
-        lobby.owner_hero_id,
-        lobby.members,
-        lobby.has_broadcast_channel,
-        lobby.broadcast_channel_id,
-        lobby.broadcast_country_code,
-        lobby.broadcast_description,
-        lobby.broadcast_language_code,
-        lobby.pass_key,
-        owner_account_id,
+        startup_account_id,
         message);
 }
 
@@ -451,44 +404,13 @@ bool DotaGcCoordinator::BuildCurrentPracticeLobbyDetailsUpdate(
     const std::string &player_name,
     std::string &message)
 {
-    const uint64 owner_steam_id = lobby.owner_steam_id != 0 ? lobby.owner_steam_id : GetLobbyOwnerSteamId();
-    const uint32 owner_account_id = lobby.owner_account_id != 0 ? lobby.owner_account_id : GetLobbyOwnerAccountId();
+    DotaLobbyState effective = lobby;
+    if (effective.owner_steam_id == 0)
+        effective.owner_steam_id = GetLobbyOwnerSteamId();
+    if (effective.owner_account_id == 0)
+        effective.owner_account_id = GetLobbyOwnerAccountId();
 
-    return GBE_BuildDotaPracticeLobbyDetailsUpdatePayload(
-        owner_steam_id,
-        owner_account_id,
-        lobby.lobby_id,
-        lobby.state,
-        lobby.game_state,
-        lobby.server_id,
-        lobby.match_id,
-        lobby.game_start_time,
-        lobby.connect,
-        player_name,
-        lobby.room_name,
-        lobby.game_mode,
-        lobby.server_region,
-        lobby.lan,
-        lobby.lan_host_ping_location,
-        lobby.allow_cheats,
-        lobby.fill_with_bots,
-        lobby.allow_spectating,
-        lobby.visibility,
-        lobby.bot_difficulty_radiant,
-        lobby.bot_difficulty_dire,
-        lobby.bot_radiant,
-        lobby.bot_dire,
-        lobby.owner_team,
-        lobby.owner_slot,
-        lobby.owner_hero_id,
-        lobby.members,
-        lobby.has_broadcast_channel,
-        lobby.broadcast_channel_id,
-        lobby.broadcast_country_code,
-        lobby.broadcast_description,
-        lobby.broadcast_language_code,
-        lobby.pass_key,
-        message);
+    return GBE_BuildDotaPracticeLobbyDetailsUpdatePayload(effective, player_name, message);
 }
 
 bool DotaGcCoordinator::TryQueuePrelaunch021(const char *note, uint32 trigger_emsg, uint64 source_job)
@@ -504,9 +426,10 @@ bool DotaGcCoordinator::TryQueuePrelaunch021(const char *note, uint32 trigger_em
     host_.push_incoming_immediate(
         GBE_kDotaPracticeLobbyDetailsUpdate | GBE_kProtoMask,
         wait_for_players_message,
-        true,
-        wait_for_players_lobby.state,
-        wait_for_players_lobby.game_state);
+        MakeLobbyStateApplyHook(
+            GBE_kDotaPracticeLobbyDetailsUpdate | GBE_kProtoMask,
+            wait_for_players_lobby.state,
+            wait_for_players_lobby.game_state));
 
     GBE_GC_DebugLog(
         "GC_DOTA_DIRECT",
@@ -623,21 +546,21 @@ bool DotaGcCoordinator::TryQueueRuntimeLobbyDetailsUpdate(
         if (!target->BuildAuthoritativePracticeLobbyDetailsUpdate(next_lobby, target->GetLobbyOwnerName(), response_message, target->is_server()))
             return false;
 
+        auto ready_hook = target->MakeLobbyStateApplyHook(
+            GBE_kDotaPracticeLobbyDetailsUpdate | GBE_kProtoMask,
+            next_lobby.state,
+            next_lobby.game_state);
         if (delay > 0.0) {
             target->host().push_incoming_delayed(
                 GBE_kDotaPracticeLobbyDetailsUpdate | GBE_kProtoMask,
                 response_message,
                 delay,
-                true,
-                next_lobby.state,
-                next_lobby.game_state);
+                std::move(ready_hook));
         } else {
             target->host().push_incoming_immediate(
                 GBE_kDotaPracticeLobbyDetailsUpdate | GBE_kProtoMask,
                 response_message,
-                true,
-                next_lobby.state,
-                next_lobby.game_state);
+                std::move(ready_hook));
         }
 
         (void)trigger_emsg;
@@ -845,6 +768,7 @@ bool DotaGcCoordinator::CaptureCurrentLobbyState(const char *reason, DotaLobbySt
                 const std::string kv_room_name = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyRoomNameKey);
                 const std::string kv_game_mode = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyGameModeKey);
                 const std::string kv_region = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyServerRegionKey);
+                const std::string kv_lan = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyLanKey);
                 const std::string kv_lan_ping = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyLanPingKey);
                 const std::string kv_pass_key = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyPassKeyKey);
                 const std::string kv_cheats = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyAllowCheatsKey);
@@ -878,6 +802,8 @@ bool DotaGcCoordinator::CaptureCurrentLobbyState(const char *reason, DotaLobbySt
                     s.game_mode = GBE_ParseUint32OrZero(kv_game_mode.c_str());
                 if (!kv_region.empty())
                     s.server_region = GBE_ParseUint32OrZero(kv_region.c_str());
+                if (!kv_lan.empty())
+                    s.lan = GBE_ParseUint32OrZero(kv_lan.c_str()) != 0u;
                 if (!kv_lan_ping.empty())
                     s.lan_host_ping_location = kv_lan_ping;
                 if (!kv_pass_key.empty())
@@ -1414,6 +1340,7 @@ void DotaGcCoordinator::PublishPracticeLobbyMetadata(const char *reason)
     mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyRoomNameKey, (lobby.room_name.empty() ? std::string("Lobby") : lobby.room_name).c_str());
     mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyGameModeKey, std::to_string(lobby.game_mode).c_str());
     mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyServerRegionKey, std::to_string(lobby.server_region).c_str());
+    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyLanKey, lobby.lan ? "1" : "0");
     mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyLanPingKey, lobby.lan_host_ping_location.c_str());
     mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyPassKeyKey, lobby.pass_key.c_str());
     mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyAllowCheatsKey, lobby.allow_cheats ? "1" : "0");
@@ -1592,9 +1519,7 @@ void DotaGcCoordinator::MaybeReplayCurrentPrivateLobbySnapshot(const char *reaso
     host_.push_incoming_immediate(
         GBE_kDotaPracticeLobbyDetailsUpdate | GBE_kProtoMask,
         response_26,
-        true,
-        lobby.state,
-        lobby.game_state);
+        MakeLobbyStateApplyHook(GBE_kDotaPracticeLobbyDetailsUpdate | GBE_kProtoMask, lobby.state, lobby.game_state));
     private_lobby_snapshot_replayed_ = true;
 }
 
@@ -1656,9 +1581,7 @@ void DotaGcCoordinator::PushLaunchStateToClientPeer(const char *reason)
     target->host().push_incoming_immediate(
         GBE_kDotaPracticeLobbyDetailsUpdate | GBE_kProtoMask,
         response_26,
-        true,
-        lobby.state,
-        lobby.game_state);
+        target->MakeLobbyStateApplyHook(GBE_kDotaPracticeLobbyDetailsUpdate | GBE_kProtoMask, lobby.state, lobby.game_state));
     target->ReapplyPracticeLobbyLaunchRichPresence(reason ? reason : "push_launch_state_to_client");
     target->last_launch_state_pushed_game_state_ = lobby.game_state;
 }
@@ -1689,6 +1612,8 @@ bool DotaGcCoordinator::BuildAuthoritativePracticeLobbyCacheSubscribed(
     }
 
     DotaLobbyState effective_lobby = lobby;
+    effective_lobby.owner_steam_id = owner_steam_id;
+    effective_lobby.owner_account_id = owner_account_id;
     effective_lobby.server_id = effective_server_id;
     effective_lobby.connect = effective_connect;
 
@@ -1697,33 +1622,8 @@ bool DotaGcCoordinator::BuildAuthoritativePracticeLobbyCacheSubscribed(
 
     if (launch_started && owner_steam_id != 0 && owner_account_id != 0) {
         if (GBE_BuildDotaPracticeLobbyLaunchCacheSubscribedTemplateReplay(
-                owner_account_id,
-                owner_steam_id,
-                lobby.lobby_id,
-                lobby.state,
-                lobby.game_state,
-                effective_server_id,
-                lobby.match_id,
-                lobby.game_start_time,
-                effective_connect,
+                effective_lobby,
                 effective_player_name,
-                lobby.room_name,
-                lobby.game_mode,
-                lobby.server_region,
-                lobby.lan,
-                lobby.lan_host_ping_location,
-                lobby.allow_cheats,
-                lobby.fill_with_bots,
-                lobby.allow_spectating,
-                lobby.visibility,
-                lobby.bot_difficulty_radiant,
-                lobby.bot_difficulty_dire,
-                lobby.bot_radiant,
-                lobby.bot_dire,
-                lobby.owner_team,
-                lobby.owner_slot,
-                lobby.owner_hero_id,
-                lobby.pass_key,
                 owner_account_id,
                 message)) {
             return true;
@@ -1759,6 +1659,8 @@ bool DotaGcCoordinator::BuildAuthoritativePracticeLobbyDetailsUpdate(
     }
 
     DotaLobbyState effective_lobby = lobby;
+    effective_lobby.owner_steam_id = owner_steam_id;
+    effective_lobby.owner_account_id = owner_account_id;
     effective_lobby.server_id = effective_server_id;
     effective_lobby.connect = effective_connect;
 
@@ -1769,33 +1671,8 @@ bool DotaGcCoordinator::BuildAuthoritativePracticeLobbyDetailsUpdate(
         if (GBE_BuildDotaPracticeLobbyOfficial26ReplayPayload(
                 GBE_kDotaOfficial032PracticeLobby26Hex,
                 "authoritative practice lobby 26",
-                owner_account_id,
-                owner_steam_id,
-                lobby.lobby_id,
-                effective_server_id,
-                lobby.match_id,
-                lobby.game_start_time,
-                effective_connect,
+                effective_lobby,
                 effective_player_name,
-                lobby.room_name,
-                lobby.game_mode,
-                lobby.server_region,
-                lobby.lan,
-                lobby.lan_host_ping_location,
-                lobby.allow_cheats,
-                lobby.fill_with_bots,
-                lobby.allow_spectating,
-                lobby.visibility,
-                lobby.bot_difficulty_radiant,
-                lobby.bot_difficulty_dire,
-                lobby.bot_radiant,
-                lobby.bot_dire,
-                lobby.owner_team,
-                lobby.owner_slot,
-                lobby.owner_hero_id,
-                lobby.pass_key,
-                lobby.state,
-                lobby.game_state,
                 startup_account_id != 0u,
                 startup_account_id,
                 message)) {
@@ -1884,7 +1761,16 @@ bool DotaGcCoordinator::SyncGenericLobbyGameServer(const char *reason)
         else if (network_)
             lobby_ip = network_->getOwnIP();
     }
-    constexpr uint16 lobby_port = 27015u;
+    uint16 lobby_port = 27015u;
+    {
+        const std::string ep = GBE_GetDotaPracticeLobbyFirstConnectEndpoint(lobby.connect);
+        const size_t colon = ep.find(':');
+        if (colon != std::string::npos) {
+            const unsigned long parsed_port = std::strtoul(ep.c_str() + colon + 1, nullptr, 10);
+            if (parsed_port > 0ul && parsed_port <= 65535ul)
+                lobby_port = static_cast<uint16>(parsed_port);
+        }
+    }
     CSteamID lobby_steam_id((uint64)lobby.generic_lobby_id);
     CSteamID gameserver_steam_id((uint64)lobby.server_id);
     const bool has_ip_server_id = lobby.server_id != 0ull && !gameserver_steam_id.IsValid() &&

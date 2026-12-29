@@ -21,7 +21,7 @@ enum class Level : int {
 bool IsEnabled(Level level, const char *scope = nullptr) noexcept;
 
 // Configure at runtime (optional; otherwise initialized lazily from env vars:
-//   GBE_LOG        = off|0|error|warn|info|debug|trace|1  (default: debug)
+//   GBE_LOG        = off|0|error|warn|info|debug|trace|1  (default: off, or debug if GBE_LOG_PATH/GBE_TRACE_PACKETS is set)
 //   GBE_LOG_PATH   = explicit log file path (default: gbe_gc_debug_<random_id>.log)
 //   GBE_LOG_FILTER = comma-separated allowlist or '-SCOPE' denylist
 // )

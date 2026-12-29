@@ -58,9 +58,7 @@ public ISteamGameCoordinator
         std::chrono::high_resolution_clock::time_point created{};
         double post_in{};
         uint64 sequence{};
-        bool apply_lobby_state{};
-        uint32 lobby_state{};
-        uint32 lobby_game_state{};
+        std::function<void()> on_ready;
     };
 
     std::vector<GC_Message> pending_messages;
@@ -104,9 +102,9 @@ public ISteamGameCoordinator
     Steam_GameServer_Items *server_items();
     void parse_gc_config();
     bool is_welcome_message(const GC_Message &message);
-    void apply_queued_lobby_state(const GC_Message &message);
-    void push_incoming(uint32 msg_type, const std::string &message, double delay = 0.1, bool apply_lobby_state = false, uint32 lobby_state = 0, uint32 lobby_game_state = 0);
-    void push_incoming_now(uint32 msg_type, const std::string &message, bool apply_lobby_state = false, uint32 lobby_state = 0, uint32 lobby_game_state = 0);
+    void apply_ready_hook(GC_Message &message);
+    void push_incoming(uint32 msg_type, const std::string &message, double delay = 0.1, std::function<void()> on_ready = {});
+    void push_incoming_now(uint32 msg_type, const std::string &message, std::function<void()> on_ready = {});
 
     std::string build_msg_header(JobID_t target_job = k_GIDNil, JobID_t source_job = k_GIDNil);
     GCMsgHdrEx_t parse_msg_header(const char *&p);
@@ -151,7 +149,9 @@ public:
 
     void initialize_gc();
     void shutdown_gc();
+    void on_app_id_updated();
     void on_gc_interface_requested();
+    void post_message_available_callback(uint32 message_size);
 
     bool is_server_gc() const noexcept { return is_server; }
     bool is_gc_initialized() const noexcept { return gc_initialized; }
@@ -169,17 +169,20 @@ public:
     const std::map<CSteamID, std::vector<Econ_Item>> &get_all_user_items() const { return all_user_items; }
     bool has_items_for_user(CSteamID steam_id) const { return (all_user_items.count(steam_id) != 0); }
     const std::vector<Econ_Item> &get_items_for_user(CSteamID steam_id) const { return all_user_items.at(steam_id); }
+    void set_items_for_user(CSteamID steam_id, std::vector<Econ_Item> user_items) {
+        all_user_items[steam_id] = std::move(user_items);
+    }
 
     // Public accessor for cross-GC item serialization
     std::string serialize_item_to_gcprotobuf(const Econ_Item &item, CSteamID steam_id) { return item_to_gcprotobuf(item, steam_id); }
 
     // Public queue management hooks for modular per-game GC coordinators
     void push_incoming_message(uint32 msg_type, const std::string &message) { push_incoming_now(msg_type, message); }
-    void push_incoming_immediate(uint32 msg_type, const std::string &message, bool apply_lobby_state = false, uint32 lobby_state = 0, uint32 lobby_game_state = 0) {
-        push_incoming_now(msg_type, message, apply_lobby_state, lobby_state, lobby_game_state);
+    void push_incoming_immediate(uint32 msg_type, const std::string &message, std::function<void()> on_ready = {}) {
+        push_incoming_now(msg_type, message, std::move(on_ready));
     }
-    void push_incoming_delayed(uint32 msg_type, const std::string &message, double delay = 0.1, bool apply_lobby_state = false, uint32 lobby_state = 0, uint32 lobby_game_state = 0) {
-        push_incoming(msg_type, message, delay, apply_lobby_state, lobby_state, lobby_game_state);
+    void push_incoming_delayed(uint32 msg_type, const std::string &message, double delay = 0.1, std::function<void()> on_ready = {}) {
+        push_incoming(msg_type, message, delay, std::move(on_ready));
     }
     void clear_message_queues();
     std::pair<size_t, size_t> discard_queued_messages_if(const std::function<bool(uint32 masked_emsg)> &pred);

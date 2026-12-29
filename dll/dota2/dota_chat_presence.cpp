@@ -619,14 +619,36 @@ void DotaGcCoordinator::UpdatePracticeLobbyLaunchRichPresence(
     const DotaLobbyState lobby = CurrentLobby();
     char lobby_value[512] = {};
     if (include_lobby) {
-        const char *room_name = lobby.room_name.empty() ? "" : lobby.room_name.c_str();
+        std::string safe_room_name;
+        safe_room_name.reserve(lobby.room_name.size());
+        for (char ch : lobby.room_name) {
+            if (ch == '"' || ch == '\\' || ch == '\r' || ch == '\n')
+                safe_room_name.push_back(' ');
+            else
+                safe_room_name.push_back(ch);
+        }
+        uint32 member_count = 0u;
+        bool has_owner = false;
+        for (const auto &m : lobby.members) {
+            if (m.steam_id == 0ull)
+                continue;
+            ++member_count;
+            if (m.steam_id == lobby.owner_steam_id)
+                has_owner = true;
+        }
+        if (!has_owner && lobby.owner_steam_id != 0ull)
+            ++member_count;
+        if (member_count == 0u)
+            member_count = 1u;
+
         std::snprintf(
             lobby_value,
             sizeof(lobby_value),
-            "lobby_id: %llu lobby_state: %s game_mode: DOTA_GAMEMODE_AP member_count: 1 max_member_count: 10 name: \"%s\" lobby_type: 1",
+            "lobby_id: %llu lobby_state: %s game_mode: DOTA_GAMEMODE_AP member_count: %u max_member_count: 10 name: \"%s\" lobby_type: 1",
             static_cast<unsigned long long>(lobby.lobby_id),
             lobby_state ? lobby_state : "SERVERSETUP",
-            room_name);
+            member_count,
+            safe_room_name.c_str());
     }
 
     steam_client->steam_friends->SetRichPresence("status", status ? status : "");
@@ -777,6 +799,13 @@ void DotaGcCoordinator::MaybeQueuePracticeLobbyLaunchPersonaState(
     bool include_lobby,
     const char *reason)
 {
+    // Diagnostic-only donor comparison: skip hex template decoding completely when GC_DOTA_SYNC debug logging is off.
+    if (!::gbe::diag::IsEnabled(::gbe::diag::Level::Debug, "GC_DOTA_SYNC")) {
+        if (!include_lobby)
+            last_launch_persona_signature_.clear();
+        return;
+    }
+
     const DotaLobbyState lobby = CurrentLobby();
     if (is_server_ || !status || !lobby_state || !include_lobby || lobby.lobby_id == 0) {
         if (!include_lobby)

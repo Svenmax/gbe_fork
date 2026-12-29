@@ -343,8 +343,7 @@ local deps_link = {
     "portaudio"          .. static_postfix,
     sdl_name             .. static_postfix,
 }
--- add protobuf libs
-table_append(deps_link, {
+local protobuf_deps_link = {
     lib_prefix .. "protobuf"                      .. static_postfix,
     "absl_base"                                   .. static_postfix,
     "absl_city"                                   .. static_postfix,
@@ -436,7 +435,9 @@ table_append(deps_link, {
     "absl_vlog_config_internal"                   .. static_postfix,
     lib_prefix .."utf8_range"                     .. static_postfix,
     lib_prefix .."utf8_validity"                  .. static_postfix,
-})
+}
+-- add protobuf libs
+table_append(deps_link, protobuf_deps_link)
 
 local common_link_win = {
     -- os specific (lowercase for Linux MinGW-w64 case-sensitive filesystem compatibility)
@@ -1365,6 +1366,50 @@ project "test_gc_refactor"
         links { "pthread", "dl" }
     filter {}
 -- End test_gc_refactor
+
+
+-- Project test_gc_proto
+---------
+project "test_gc_proto"
+    kind "ConsoleApp"
+    location "%{wks.location}/%{prj.name}"
+    targetdir(path.join(build_dir, os_iden, _ACTION, "%{cfg.buildcfg}/tests/gc_refactor"))
+    targetname "test_gc_proto_%{cfg.platform}"
+
+    filter { "platforms:x86" }
+        includedirs { x32_deps_include }
+        libdirs { x32_deps_libdir }
+    filter { "platforms:x64" }
+        includedirs { x64_deps_include }
+        libdirs { x64_deps_libdir }
+    filter {}
+    files {
+        "proto_gen/" .. os_iden .. "/net.pb.cc",
+        "proto_gen/" .. os_iden .. "/steammessages.pb.cc",
+        "proto_gen/" .. os_iden .. "/tf2/*.pb.cc",
+        "proto_gen/" .. os_iden .. "/dota/*.pb.cc",
+        "proto_gen/" .. os_iden .. "/csgo/*.pb.cc",
+        "dll/diag/gbe_diag_log.cpp",
+        "dll/diag/gc_packet_recorder.cpp",
+        "dll/gc_common/gc_wire_envelope.cpp",
+        "dll/gc_common/vpk_vdf_reader.cpp",
+        "dll/dota2/econ_unlock_items.cpp",
+        "dll/dota2/dota_session_hub.cpp",
+        "dll/dota2/dota_capture_templates.cpp",
+        "dll/dota2/dota_proto_wire_patchers.cpp",
+        "dll/dota2/dota_lobby_so_builders.cpp",
+        "dll/dota2/dota_welcome_proto_builders.cpp",
+        "tests/gc_refactor/test_gc_proto.cpp",
+    }
+    links {
+        protobuf_deps_link,
+    }
+    filter { "system:windows" }
+        links { "psapi", "ws2_32", "advapi32", "bcrypt", "dbghelp" }
+    filter { "system:linux" }
+        links { "pthread", "dl" }
+    filter {}
+-- End test_gc_proto
 
 
 

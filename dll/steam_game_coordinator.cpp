@@ -107,12 +107,13 @@ void LogGcProtoBoundary(const char *scope, const char *direction, const void *se
     const auto *bytes = static_cast<const uint8 *>(data);
     ProtoBufMsgHeader_t hdr{};
     std::memcpy(&hdr, bytes, sizeof(hdr));
-    const size_t body_offset = sizeof(hdr) + hdr.m_cubProtoBufExtHdr;
     CMsgProtoBufHeader protohdr;
-    if (body_offset > size || !protohdr.ParseFromArray(bytes + sizeof(hdr), static_cast<int>(hdr.m_cubProtoBufExtHdr))) {
+    if (hdr.m_cubProtoBufExtHdr > size - sizeof(hdr) ||
+        !protohdr.ParseFromArray(bytes + sizeof(hdr), static_cast<int>(hdr.m_cubProtoBufExtHdr))) {
         GcDebugLog(scope, "%s this=%p is_server=%u emsg=%u size=%u parse=0", direction, self, is_server ? 1u : 0u, masked_emsg, size);
         return;
     }
+    const size_t body_offset = sizeof(hdr) + hdr.m_cubProtoBufExtHdr;
 
     GcDebugLog(
         scope,
@@ -217,17 +218,17 @@ bool Steam_Game_Coordinator::is_welcome_message(const GC_Message &message)
     return (msg_type == 4004 || msg_type == 4005);
 }
 
-void Steam_Game_Coordinator::apply_queued_lobby_state(const GC_Message &message)
+void Steam_Game_Coordinator::apply_ready_hook(GC_Message &message)
 {
-    if (!message.apply_lobby_state)
+    if (!message.on_ready)
         return;
 
-    if (dota_gc_) {
-        dota_gc_->OnQueuedLobbyStateApplied(message.msg_type, message.lobby_state, message.lobby_game_state);
-    }
+    auto hook = std::move(message.on_ready);
+    message.on_ready = {};
+    hook();
 }
 
-void Steam_Game_Coordinator::push_incoming(uint32 msg_type, const std::string &message, double delay, bool apply_lobby_state, uint32 lobby_state, uint32 lobby_game_state)
+void Steam_Game_Coordinator::push_incoming(uint32 msg_type, const std::string &message, double delay, std::function<void()> on_ready)
 {
     PRINT_DEBUG("%u %.2f", msg_type, delay);
 
@@ -237,26 +238,23 @@ void Steam_Game_Coordinator::push_incoming(uint32 msg_type, const std::string &m
     new_item.created = std::chrono::high_resolution_clock::now();
     new_item.post_in = delay;
     new_item.sequence = ++pending_message_sequence;
-    new_item.apply_lobby_state = apply_lobby_state;
-    new_item.lobby_state = lobby_state;
-    new_item.lobby_game_state = lobby_game_state;
-    pending_messages.push_back(new_item);
+    new_item.on_ready = std::move(on_ready);
+    const bool has_hook = static_cast<bool>(new_item.on_ready);
+    pending_messages.push_back(std::move(new_item));
 
     GcDebugLog(
         "GC_CALLBACK",
-        "queued delayed msg=%u this=%p delay=%.3f pending_size=%zu incoming_size=%zu apply_state=%u lobby_state=%u game_state=%u",
+        "queued delayed msg=%u this=%p delay=%.3f pending_size=%zu incoming_size=%zu has_ready_hook=%u",
         gbe::gc::MaskEMsg(msg_type),
         static_cast<void *>(this),
         delay,
         pending_messages.size(),
         incoming_messages.size(),
-        apply_lobby_state ? 1u : 0u,
-        lobby_state,
-        lobby_game_state
+        has_hook ? 1u : 0u
     );
 }
 
-void Steam_Game_Coordinator::push_incoming_now(uint32 msg_type, const std::string &message, bool apply_lobby_state, uint32 lobby_state, uint32 lobby_game_state)
+void Steam_Game_Coordinator::push_incoming_now(uint32 msg_type, const std::string &message, std::function<void()> on_ready)
 {
     GC_Message new_item;
     new_item.msg_type = msg_type;
@@ -264,25 +262,22 @@ void Steam_Game_Coordinator::push_incoming_now(uint32 msg_type, const std::strin
     new_item.created = std::chrono::high_resolution_clock::now();
     new_item.post_in = 0.0;
     new_item.sequence = ++pending_message_sequence;
-    new_item.apply_lobby_state = apply_lobby_state;
-    new_item.lobby_state = lobby_state;
-    new_item.lobby_game_state = lobby_game_state;
-    apply_queued_lobby_state(new_item);
-    incoming_messages.push(new_item);
+    new_item.on_ready = std::move(on_ready);
+    const bool has_hook = static_cast<bool>(new_item.on_ready);
+    apply_ready_hook(new_item);
+    incoming_messages.push(std::move(new_item));
 
     PostGcMessageAvailableCallback(callbacks, is_server, static_cast<uint32>(message.size()));
 
     GcDebugLog(
         "GC_CALLBACK",
-        "queued msg=%u this=%p size=%u queue_size=%zu pending_size=%zu apply_state=%u lobby_state=%u game_state=%u and posted GCMessageAvailable_t",
+        "queued msg=%u this=%p size=%u queue_size=%zu pending_size=%zu has_ready_hook=%u and posted GCMessageAvailable_t",
         gbe::gc::MaskEMsg(msg_type),
         static_cast<void *>(this),
         static_cast<uint32>(message.size()),
         incoming_messages.size(),
         pending_messages.size(),
-        apply_lobby_state ? 1u : 0u,
-        lobby_state,
-        lobby_game_state
+        has_hook ? 1u : 0u
     );
 }
 
@@ -400,7 +395,10 @@ std::tuple<ProtoBufMsgHeader_t, CMsgProtoBufHeader, T, bool> Steam_Game_Coordina
 
     hdr = deser_var<ProtoBufMsgHeader_t>(p);
 
-    if (!protohdr.ParseFromArray(p, hdr.m_cubProtoBufExtHdr))
+    if (hdr.m_cubProtoBufExtHdr > input_size - sizeof(ProtoBufMsgHeader_t))
+        return { hdr, protohdr, protomsg, false };
+
+    if (!protohdr.ParseFromArray(p, static_cast<int>(hdr.m_cubProtoBufExtHdr)))
         return { hdr, protohdr, protomsg, false };
 
     p += hdr.m_cubProtoBufExtHdr;
@@ -1011,14 +1009,37 @@ void Steam_Game_Coordinator::shutdown_gc()
     gc_initialized = false;
 }
 
+void Steam_Game_Coordinator::on_app_id_updated()
+{
+    std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (gc_profile == GC_PROFILE_INVALID) {
+        parse_gc_config();
+    }
+    if (!gc_initialized && gc_profile == GC_PROFILE_DOTA2) {
+        if (!dota_gc_) {
+            dota_gc_ = std::make_unique<gbe::dota::DotaGcCoordinator>(*this, settings, network, callbacks, is_server);
+        }
+        initialize_gc();
+    }
+}
+
 void Steam_Game_Coordinator::on_gc_interface_requested()
 {
+    std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (gc_profile == GC_PROFILE_INVALID) {
+        parse_gc_config();
+    }
     if (gc_profile == GC_PROFILE_DOTA2) {
         if (!dota_gc_) {
             dota_gc_ = std::make_unique<gbe::dota::DotaGcCoordinator>(*this, settings, network, callbacks, is_server);
         }
         dota_gc_->MaybePrimeServerWelcomeFromCache("gc_interface_request");
     }
+}
+
+void Steam_Game_Coordinator::post_message_available_callback(uint32 message_size)
+{
+    PostGcMessageAvailableCallback(callbacks, is_server, message_size);
 }
 
 const std::vector<Econ_Item> &Steam_Game_Coordinator::load_items_from_file()
@@ -1473,7 +1494,7 @@ bool Steam_Game_Coordinator::IsMessageAvailable( uint32 *pcubMsgSize )
 
     if (!gc_initialized || incoming_messages.empty()) {
         GcDebugLog(
-            "GC_CALLBACK",
+            "GC_POLL",
             "IsMessageAvailable this=%p gc_initialized=%u queue_size=%zu returning=0",
             static_cast<void *>(this),
             gc_initialized ? 1u : 0u,
@@ -1506,7 +1527,7 @@ EGCResults Steam_Game_Coordinator::RetrieveMessage( uint32 *punMsgType, void *pu
 
     const uint32 queued_emsg = incoming_messages.empty() ? 0u : gbe::gc::MaskEMsg(incoming_messages.front().msg_type);
     GcDebugLog(
-        "GC_RETRIEVE",
+        incoming_messages.empty() ? "GC_POLL" : "GC_RETRIEVE",
         "queued_emsg=%u this=%p queue_size=%zu pending_size=%zu cubDest=%u",
         queued_emsg,
         static_cast<void *>(this),
@@ -1967,16 +1988,17 @@ void Steam_Game_Coordinator::RunCallbacks()
         }
 
         if (check_timedout(it->created, it->post_in)) {
-            apply_queued_lobby_state(*it);
-            incoming_messages.push(*it);
-
+            apply_ready_hook(*it);
             const uint32 ready_size = static_cast<uint32>(it->msg_body.size());
+            const uint32 ready_emsg = gbe::gc::MaskEMsg(it->msg_type);
+            incoming_messages.push(std::move(*it));
+
             PostGcMessageAvailableCallback(callbacks, is_server, ready_size);
 
             GcDebugLog(
                 "GC_CALLBACK",
                 "moved pending msg=%u this=%p to incoming queue_size=%zu pending_size_before_erase=%zu size=%u and posted GCMessageAvailable_t",
-                gbe::gc::MaskEMsg(it->msg_type),
+                ready_emsg,
                 static_cast<void *>(this),
                 incoming_messages.size(),
                 pending_messages.size(),

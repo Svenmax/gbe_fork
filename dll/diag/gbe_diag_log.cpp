@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cctype>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -38,29 +39,32 @@ struct ScopeRule {
 
 struct LoggerState {
     std::mutex mtx;
-    std::atomic<int> max_level{static_cast<int>(Level::Debug)};
+    std::atomic<int> max_level{static_cast<int>(Level::Off)};
     std::atomic<bool> initialized{false};
     std::atomic<bool> has_scope_rules{false};
     FILE *file{nullptr};
     std::string active_path;
     std::string run_id;
+    std::string cached_log_path_env;
+    std::string cached_filter_env;
     std::vector<ScopeRule> allow_rules;
     std::vector<ScopeRule> deny_rules;
     std::chrono::steady_clock::time_point start_time{std::chrono::steady_clock::now()};
-
-    ~LoggerState() {
-        std::lock_guard<std::mutex> lock(mtx);
-        if (file) {
-            std::fflush(file);
-            std::fclose(file);
-            file = nullptr;
-        }
-    }
 };
 
+void FlushAtExit() noexcept {
+    Flush();
+}
+
+// Intentional leaky singleton: prevents Static Destruction Order Fiasco (SIOF) when background
+// worker threads or late C++ static destructors log during process shutdown / __cxa_finalize.
 LoggerState &GetState() noexcept {
-    static LoggerState state;
-    return state;
+    static LoggerState *state = []() {
+        auto *s = new LoggerState();
+        std::atexit(&FlushAtExit);
+        return s;
+    }();
+    return *state;
 }
 
 bool EqualsIgnoreCase(const char *a, const char *b) noexcept {
@@ -74,6 +78,11 @@ bool EqualsIgnoreCase(const char *a, const char *b) noexcept {
         ++b;
     }
     return *a == '\0' && *b == '\0';
+}
+
+bool IsEnvFlagEnabled(const char *val) noexcept {
+    if (!val || !*val) return false;
+    return EqualsIgnoreCase(val, "1") || EqualsIgnoreCase(val, "true") || EqualsIgnoreCase(val, "on");
 }
 
 Level ParseLevelString(const char *val, Level fallback) noexcept {
@@ -154,15 +163,15 @@ void EnsureRunIdLocked(LoggerState &st) {
     st.run_id = buf;
 }
 
-void ParseFilterRulesLocked(LoggerState &st, const char *filter_env) {
+void ParseFilterRulesLocked(LoggerState &st, const std::string &raw) {
     st.allow_rules.clear();
     st.deny_rules.clear();
 
     // Default noise suppression matching legacy behavior unless Trace is enabled or explicit filter set.
-    if (!filter_env || !*filter_env) {
+    if (raw.empty()) {
         if (st.max_level.load(std::memory_order_relaxed) < static_cast<int>(Level::Trace)) {
             const char *default_noisy[] = {
-                "GC_SEND", "GC_SEND_DOTA", "GC_CONFIG", "GC_INIT",
+                "GC_POLL", "GC_SEND", "GC_SEND_DOTA", "GC_CONFIG", "GC_INIT",
                 "CREATE_INTERFACE", "NETSOCK_CTOR", "STEAM_USER_BLOGGEDON",
                 "STEAM_USER_LOGONSTATE", "STEAM_USER_BCONNECTED"
             };
@@ -176,7 +185,6 @@ void ParseFilterRulesLocked(LoggerState &st, const char *filter_env) {
         return;
     }
 
-    std::string raw(filter_env);
     size_t pos = 0;
     while (pos < raw.size()) {
         size_t comma = raw.find(',', pos);
@@ -215,12 +223,12 @@ void OpenLogFileLocked(LoggerState &st) {
 
     EnsureRunIdLocked(st);
     char default_name_buf[64]{};
-    FormatDefaultLogFileName(st.run_id.c_str(), default_name_buf, sizeof(default_name_buf));
+    std::snprintf(default_name_buf, sizeof(default_name_buf), "gbe_gc_debug_%s.log", st.run_id.c_str());
     const std::string default_filename(default_name_buf);
 
     std::vector<std::string> candidates;
-    if (const char *custom_path = std::getenv("GBE_LOG_PATH"); custom_path && *custom_path) {
-        candidates.emplace_back(custom_path);
+    if (!st.cached_log_path_env.empty()) {
+        candidates.emplace_back(st.cached_log_path_env);
     }
 
 #ifdef __WINDOWS__
@@ -237,7 +245,9 @@ void OpenLogFileLocked(LoggerState &st) {
     for (const std::string &path : candidates) {
         FILE *f = std::fopen(path.c_str(), "a");
         if (f) {
+#ifndef __WINDOWS__
             std::setvbuf(f, nullptr, _IOLBF, 4096);
+#endif
             st.file = f;
             st.active_path = path;
             if (static_cast<int>(Level::Info) <= st.max_level.load(std::memory_order_relaxed) &&
@@ -246,16 +256,43 @@ void OpenLogFileLocked(LoggerState &st) {
                     std::chrono::steady_clock::now() - st.start_time).count();
                 std::fprintf(
                     f,
-                    "[+%09.3fs][t:%llu][INF][DIAG_INIT] log_opened run_id=%s pid=%llu path=%s\n",
+                    "[+%09.3fs][p:%llu][t:%llu][INF][DIAG_INIT] log_opened run_id=%s pid=%llu path=%s\n",
                     elapsed_sec,
+                    static_cast<unsigned long long>(CurrentProcessId()),
                     static_cast<unsigned long long>(CurrentThreadShortId()),
                     st.run_id.c_str(),
                     static_cast<unsigned long long>(CurrentProcessId()),
                     st.active_path.c_str());
+#ifdef __WINDOWS__
+                std::fflush(f);
+#endif
             }
             return;
         }
     }
+}
+
+void InitializeFromEnvLocked(LoggerState &st) {
+    EnsureRunIdLocked(st);
+    const char *raw_log = std::getenv("GBE_LOG");
+    const char *raw_path = std::getenv("GBE_LOG_PATH");
+    const char *raw_filter = std::getenv("GBE_LOG_FILTER");
+    const char *raw_trace_pkts = std::getenv("GBE_TRACE_PACKETS");
+
+    st.cached_log_path_env = (raw_path && *raw_path) ? raw_path : "";
+    st.cached_filter_env = (raw_filter && *raw_filter) ? raw_filter : "";
+
+    // Opt-in by default: stay Off in normal gameplay unless GBE_LOG, GBE_LOG_PATH, or GBE_TRACE_PACKETS is set.
+    const Level default_level =
+        (!st.cached_log_path_env.empty() || IsEnvFlagEnabled(raw_trace_pkts)) ? Level::Debug : Level::Off;
+    const Level env_level = ParseLevelString(raw_log, default_level);
+
+    st.max_level.store(static_cast<int>(env_level), std::memory_order_relaxed);
+    ParseFilterRulesLocked(st, st.cached_filter_env);
+    if (env_level != Level::Off) {
+        OpenLogFileLocked(st);
+    }
+    st.initialized.store(true, std::memory_order_release);
 }
 
 void EnsureInitialized() noexcept {
@@ -266,15 +303,7 @@ void EnsureInitialized() noexcept {
     std::lock_guard<std::mutex> lock(st.mtx);
     if (st.initialized.load(std::memory_order_relaxed))
         return;
-
-    EnsureRunIdLocked(st);
-    const Level env_level = ParseLevelString(std::getenv("GBE_LOG"), Level::Debug);
-    st.max_level.store(static_cast<int>(env_level), std::memory_order_relaxed);
-    ParseFilterRulesLocked(st, std::getenv("GBE_LOG_FILTER"));
-    if (env_level != Level::Off) {
-        OpenLogFileLocked(st);
-    }
-    st.initialized.store(true, std::memory_order_release);
+    InitializeFromEnvLocked(st);
 }
 
 bool MatchesPattern(const std::string &pattern, const char *scope) noexcept {
@@ -319,7 +348,23 @@ void SetLevel(Level level) noexcept {
     LoggerState &st = GetState();
     std::lock_guard<std::mutex> lock(st.mtx);
     st.max_level.store(static_cast<int>(level), std::memory_order_relaxed);
-    ParseFilterRulesLocked(st, std::getenv("GBE_LOG_FILTER"));
+    // Refresh cached env only when explicitly reconfiguring level (e.g., unit tests updating env vars).
+    if (const char *raw_path = std::getenv("GBE_LOG_PATH")) {
+        const std::string new_path = *raw_path ? raw_path : "";
+        if (new_path != st.cached_log_path_env) {
+            if (st.file) {
+                std::fflush(st.file);
+                std::fclose(st.file);
+                st.file = nullptr;
+            }
+            st.active_path.clear();
+            st.cached_log_path_env = new_path;
+        }
+    }
+    if (const char *raw_filter = std::getenv("GBE_LOG_FILTER")) {
+        st.cached_filter_env = *raw_filter ? raw_filter : "";
+    }
+    ParseFilterRulesLocked(st, st.cached_filter_env);
     if (level != Level::Off && !st.file) {
         OpenLogFileLocked(st);
     }
@@ -333,15 +378,23 @@ Level GetLevel() noexcept {
 const char *GetActiveLogPath() noexcept {
     EnsureInitialized();
     LoggerState &st = GetState();
-    std::lock_guard<std::mutex> lock(st.mtx);
-    return st.active_path.c_str();
+    thread_local std::string tls_active_path;
+    {
+        std::lock_guard<std::mutex> lock(st.mtx);
+        tls_active_path = st.active_path;
+    }
+    return tls_active_path.c_str();
 }
 
 const char *GetLogRunId() noexcept {
     EnsureInitialized();
     LoggerState &st = GetState();
-    std::lock_guard<std::mutex> lock(st.mtx);
-    return st.run_id.c_str();
+    thread_local std::string tls_run_id;
+    {
+        std::lock_guard<std::mutex> lock(st.mtx);
+        tls_run_id = st.run_id;
+    }
+    return tls_run_id.c_str();
 }
 
 void FormatDefaultLogFileName(const char *run_id, char *out_buf, size_t out_buf_size) noexcept {
@@ -365,10 +418,12 @@ void ResetForTesting() noexcept {
     }
     st.active_path.clear();
     st.run_id.clear();
+    st.cached_log_path_env.clear();
+    st.cached_filter_env.clear();
     st.allow_rules.clear();
     st.deny_rules.clear();
     st.has_scope_rules.store(false, std::memory_order_relaxed);
-    st.max_level.store(static_cast<int>(Level::Debug), std::memory_order_relaxed);
+    st.max_level.store(static_cast<int>(Level::Off), std::memory_order_relaxed);
     st.start_time = std::chrono::steady_clock::now();
     st.initialized.store(false, std::memory_order_release);
 }
@@ -390,8 +445,67 @@ void LogV(Level level, const char *role, const void *instance, const char *scope
 
     const auto now = std::chrono::steady_clock::now();
     const double elapsed_sec = std::chrono::duration<double>(now - st.start_time).count();
+    const uint64_t pid = CurrentProcessId();
     const uint64_t tid = CurrentThreadShortId();
     const char *safe_scope = (scope && *scope) ? scope : "GBE";
+
+    char line_buf[2048];
+    int prefix_len = 0;
+    if (role && *role) {
+        if (instance) {
+            prefix_len = std::snprintf(
+                line_buf, sizeof(line_buf), "[+%09.3fs][p:%llu][t:%llu][%s][%s:%p][%s] ",
+                elapsed_sec, static_cast<unsigned long long>(pid),
+                static_cast<unsigned long long>(tid),
+                LevelTag(level), role, instance, safe_scope);
+        } else {
+            prefix_len = std::snprintf(
+                line_buf, sizeof(line_buf), "[+%09.3fs][p:%llu][t:%llu][%s][%s][%s] ",
+                elapsed_sec, static_cast<unsigned long long>(pid),
+                static_cast<unsigned long long>(tid),
+                LevelTag(level), role, safe_scope);
+        }
+    } else {
+        prefix_len = std::snprintf(
+            line_buf, sizeof(line_buf), "[+%09.3fs][p:%llu][t:%llu][%s][%s] ",
+            elapsed_sec, static_cast<unsigned long long>(pid),
+            static_cast<unsigned long long>(tid),
+            LevelTag(level), safe_scope);
+    }
+    if (prefix_len < 0)
+        prefix_len = 0;
+    if (static_cast<size_t>(prefix_len) >= sizeof(line_buf) - 2u)
+        prefix_len = static_cast<int>(sizeof(line_buf) - 2u);
+
+    std::string heap_line;
+    const char *out_ptr = line_buf;
+    size_t out_len = static_cast<size_t>(prefix_len);
+
+    if (fmt) {
+        va_list args_copy;
+        va_copy(args_copy, args);
+        const size_t avail = sizeof(line_buf) - static_cast<size_t>(prefix_len) - 1u;
+        const int msg_len = std::vsnprintf(line_buf + prefix_len, avail, fmt, args);
+        if (msg_len >= 0 && static_cast<size_t>(msg_len) < avail) {
+            out_len = static_cast<size_t>(prefix_len + msg_len);
+            line_buf[out_len++] = '\n';
+            va_end(args_copy);
+        } else if (msg_len > 0) {
+            const size_t total = static_cast<size_t>(prefix_len) + static_cast<size_t>(msg_len) + 1u;
+            heap_line.resize(total);
+            std::memcpy(heap_line.data(), line_buf, static_cast<size_t>(prefix_len));
+            std::vsnprintf(heap_line.data() + prefix_len, static_cast<size_t>(msg_len) + 1u, fmt, args_copy);
+            heap_line[total - 1u] = '\n';
+            out_ptr = heap_line.data();
+            out_len = total;
+            va_end(args_copy);
+        } else {
+            line_buf[out_len++] = '\n';
+            va_end(args_copy);
+        }
+    } else {
+        line_buf[out_len++] = '\n';
+    }
 
     std::lock_guard<std::mutex> lock(st.mtx);
     if (!CheckScopeAllowedLocked(st, safe_scope))
@@ -402,26 +516,15 @@ void LogV(Level level, const char *role, const void *instance, const char *scope
             return;
     }
 
-    if (role && *role) {
-        if (instance) {
-            std::fprintf(st.file, "[+%09.3fs][t:%llu][%s][%s:%p][%s] ",
-                         elapsed_sec, static_cast<unsigned long long>(tid),
-                         LevelTag(level), role, instance, safe_scope);
-        } else {
-            std::fprintf(st.file, "[+%09.3fs][t:%llu][%s][%s][%s] ",
-                         elapsed_sec, static_cast<unsigned long long>(tid),
-                         LevelTag(level), role, safe_scope);
-        }
-    } else {
-        std::fprintf(st.file, "[+%09.3fs][t:%llu][%s][%s] ",
-                     elapsed_sec, static_cast<unsigned long long>(tid),
-                     LevelTag(level), safe_scope);
+    (void)std::fwrite(out_ptr, 1u, out_len, st.file);
+#ifdef __WINDOWS__
+    // Windows UCRT treats _IOLBF as 4KB _IOFBF; flush immediately so crash diagnostics are never lost.
+    std::fflush(st.file);
+#else
+    if (static_cast<int>(level) <= static_cast<int>(Level::Warn)) {
+        std::fflush(st.file);
     }
-
-    if (fmt) {
-        std::vfprintf(st.file, fmt, args);
-    }
-    std::fputc('\n', st.file);
+#endif
 }
 
 void Log(Level level, const char *scope, const char *fmt, ...) noexcept {

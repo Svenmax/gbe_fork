@@ -286,7 +286,9 @@ Steam_Client *get_steam_client()
             const uint32_t active_app_id = steamclient_instance->settings_client
                 ? steamclient_instance->settings_client->get_local_game_id().AppID()
                 : 0u;
-            gbe::patches::ScheduleRuntimePatches(active_app_id);
+            if (active_app_id != 0u) {
+                gbe::patches::ScheduleRuntimePatches(active_app_id);
+            }
 
             int friends_ver = get_old_interface_ver(old_friends);
             if (friends_ver != 0 && friends_ver <= 4) {

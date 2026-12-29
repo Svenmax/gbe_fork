@@ -37,11 +37,6 @@ dbg_log dbg_logger(get_full_program_path() + "STEAM_LOG_" + std::to_string(commo
 
 #ifdef __WINDOWS__
 
-static void GBE_LogDllBootstrap(const char *message)
-{
-    GBE_DIAG_INFO("DLL_BOOTSTRAP", "%s", message ? message : "DLL LOADED SUCCESSFULLY");
-}
-
 #ifndef EMU_RELEASE_BUILD
 static void GBE_WriteLoaderSafeBootstrapTrace(const char *line)
 {
@@ -737,7 +732,8 @@ BOOL WINAPI DllMain( HINSTANCE, DWORD dwReason, LPVOID lpvReserved )
 
         case DLL_PROCESS_DETACH:
             PRINT_DEBUG("experimental DLL_PROCESS_DETACH");
-            gbe::patches::ShutdownRuntimePatches(lpvReserved != nullptr);
+            // Always avoid thread::join() inside DllMain (Windows Loader Lock hazard on FreeLibrary as well as process exit).
+            gbe::patches::ShutdownRuntimePatches(true);
             if (network_functions_attached) {
                 DetourTransactionBegin();
                 DetourUpdateThread( GetCurrentThread() );
@@ -799,7 +795,8 @@ BOOL WINAPI DllMain( HINSTANCE, DWORD dwReason, LPVOID lpvReserved )
         break;
 
         case DLL_PROCESS_DETACH:
-            gbe::patches::ShutdownRuntimePatches(lpvReserved != nullptr);
+            (void)lpvReserved;
+            gbe::patches::ShutdownRuntimePatches(true);
         break;
     }
 

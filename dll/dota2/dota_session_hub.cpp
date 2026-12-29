@@ -4,9 +4,11 @@
 #include "diag/gbe_diag_log.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 std::atomic<bool> GBE_dota_reconnect_eligible{true};
@@ -485,6 +487,59 @@ void DotaSessionHub::RecordServerHello(const GBE_DotaServerHelloContext &ctx) no
     last_server_hello_ = ctx;
 }
 
+GBE_DotaServerHelloContext DotaSessionHub::last_server_hello() const noexcept {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return last_server_hello_;
+}
+
+const VpkItemSchemaCache &DotaSessionHub::EnsureVpkSchemaLoaded() {
+    if (vpk_initialized_.load(std::memory_order_acquire))
+        return vpk_schema_cache_;
+
+    std::lock_guard<std::mutex> vpk_lock(vpk_mutex_);
+    if (vpk_initialized_.load(std::memory_order_relaxed))
+        return vpk_schema_cache_;
+
+    vpk_schema_cache_.loaded = true;
+    const char *env_disable = std::getenv("GBE_DOTA_UNLOCK_ITEMS");
+    if (env_disable && std::strcmp(env_disable, "0") == 0) {
+        vpk_schema_cache_.disabled = true;
+        GBE_DIAG_DEBUG("GC_DOTA_ITEMS", "VPK item unlock disabled via GBE_DOTA_UNLOCK_ITEMS=0");
+    } else {
+        auto vpk_data = GBE_LoadAllDotaItemsFromVpk();
+        vpk_schema_cache_.item_defs = std::move(vpk_data.item_defs);
+        vpk_schema_cache_.style_unlock = vpk_data.style_unlock;
+        vpk_loot_data_ = std::move(vpk_data.loot_data);
+        GBE_DIAG_DEBUG(
+            "GC_DOTA_ITEMS",
+            "loaded %zu cosmetic item defs from VPK items_game.txt (style_unlock_attrs=%s loot_lists=%zu treasures=%zu tools=%zu bundles=%zu)",
+            vpk_schema_cache_.item_defs.size(),
+            vpk_schema_cache_.style_unlock.found ? "found" : "not_found",
+            vpk_loot_data_.loot_lists.size(),
+            vpk_loot_data_.treasure_to_loot_list.size(),
+            vpk_loot_data_.tool_to_loot_list.size(),
+            vpk_loot_data_.bundle_contents.size());
+
+        const auto &sd = vpk_data.style_diag;
+        GBE_DIAG_DEBUG("GC_DOTA_STYLES", "multi_style_items=%u locked=%u", sd.multi_style_items, sd.items_with_locked_styles);
+        for (const auto &[field_name, count] : sd.style_field_counts) {
+            GBE_DIAG_DEBUG("GC_DOTA_STYLES", "  field: %s count=%u", field_name.c_str(), count);
+        }
+        for (const auto &sample : sd.samples) {
+            GBE_DIAG_DEBUG("GC_DOTA_STYLES", "  sample def=%u styles=%u style1=[%s]",
+                           sample.def_index, sample.num_styles, sample.style1_fields.c_str());
+        }
+    }
+
+    vpk_initialized_.store(true, std::memory_order_release);
+    return vpk_schema_cache_;
+}
+
+const GBE_DotaLootListData &DotaSessionHub::GetVpkLootData() {
+    (void)EnsureVpkSchemaLoaded();
+    return vpk_loot_data_;
+}
+
 void DotaSessionHub::RecordServerPrivateIp(uint32 host_order_ip) noexcept {
     if (::gbe::net::IsPoisonLanAnnounceIPv4(host_order_ip))
         return;
@@ -542,6 +597,18 @@ bool DotaSessionHub::TryMarkMatchEquippedBroadcastSent(uint64 match_id) noexcept
 
 void DotaSessionHub::RecordLastEquipModifiedItems(uint32 hero_id, const std::vector<uint64> &item_ids) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (hero_id != 0u && last_equip_modified_hero_id_ == hero_id) {
+        // Accumulate all item IDs touched on this hero across multiple Strategy Time set swaps
+        // (e.g. Set A -> B -> C -> D) so Showcase / Pre-Game SOUpdate(26) clears every earlier
+        // unequipped set, not just the immediately preceding one.
+        for (uint64 id : item_ids) {
+            if (std::find(last_equip_modified_item_ids_.begin(), last_equip_modified_item_ids_.end(), id) ==
+                last_equip_modified_item_ids_.end()) {
+                last_equip_modified_item_ids_.push_back(id);
+            }
+        }
+        return;
+    }
     last_equip_modified_hero_id_ = hero_id;
     last_equip_modified_item_ids_ = item_ids;
 }
@@ -623,8 +690,12 @@ void DotaSessionHub::ResetAllForTests() noexcept {
     last_equip_modified_hero_id_ = 0;
     last_equip_modified_item_ids_.clear();
     ClearHostWearableOneShots();
-    vpk_loot_data_ = GBE_DotaLootListData{};
-    vpk_schema_cache_ = VpkItemSchemaCache{};
+    {
+        std::lock_guard<std::mutex> vpk_lock(vpk_mutex_);
+        vpk_initialized_.store(false, std::memory_order_relaxed);
+        vpk_loot_data_ = GBE_DotaLootListData{};
+        vpk_schema_cache_ = VpkItemSchemaCache{};
+    }
     GBE_dota_reconnect_eligible.store(true);
 }
 

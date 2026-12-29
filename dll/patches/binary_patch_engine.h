@@ -19,6 +19,10 @@ uint8_t *FindPatternInSpan(uint8_t *base, size_t size, const uint8_t *pattern, c
 size_t CountPatternInSpan(const uint8_t *base, size_t size, const uint8_t *pattern, const char *mask, size_t pattern_len) noexcept;
 uint8_t *FindUniquePatternInSpans(const std::vector<MemorySpan> &spans, const uint8_t *pattern, const char *mask, size_t pattern_len, size_t *total_matches_out = nullptr) noexcept;
 
+// Exact basename / versioned-SONAME matcher (e.g. "libc.so" matches "/lib/libc.so.6",
+// while "client.so" NEVER false-matches "/path/steamclient.so").
+bool MatchesModuleCandidateName(const char *module_path_or_name, const char *candidate) noexcept;
+
 // Query readable executable code sections (.text / ELF PT_LOAD PF_R|PF_X) and full readable module spans
 // for an already-loaded shared library without touching unmapped pages or guard holes.
 bool QueryLoadedModuleSpans(
@@ -32,12 +36,13 @@ bool QueryLoadedModuleSpans(
 bool PatchBytesSafe(uint8_t *address, const uint8_t *expected_old, const uint8_t *replacement, size_t count) noexcept;
 bool PatchByteSafe(uint8_t *address, uint8_t expected_old, uint8_t replacement) noexcept;
 
-// Idempotent, Loader-Lock-safe runtime patch scheduler (call from SteamAPI/SteamClient init, NEVER from DllMain).
-// Supports Valve GameNetworkingSockets LAN patch (Dota 2 570, CS:GO/CS2 730, etc.) and Dota 2 specific engine/client patches.
+// Idempotent, Loader-Lock-safe runtime patch scheduler (call from SteamAPI/SteamClient init or setAppID, NEVER from DllMain).
+// Dispatches based on AppRuntimePolicy (Dota 2 570, CS:GO/CS2 730) without spawning background threads for unrelated games.
 void ScheduleRuntimePatches(uint32_t app_id) noexcept;
 
-// Cleanly stop background polling worker (set process_terminating=true when called from DLL_PROCESS_DETACH with lpvReserved!=nullptr).
-void ShutdownRuntimePatches(bool process_terminating = false) noexcept;
+// Cleanly stop background polling worker.
+// Set avoid_thread_join=true whenever called under Windows DllMain / Loader Lock to prevent loader deadlocks.
+void ShutdownRuntimePatches(bool avoid_thread_join = false) noexcept;
 
 } // namespace patches
 } // namespace gbe

@@ -7,7 +7,7 @@ on:
       matrix_prj:
         required: false
         type: string
-        default: '["api_regular","api_experimental","steamclient_experimental_stub","steamclient_experimental","steamclient_experimental_loader","steamclient_experimental_extra","lib_game_overlay_renderer","lib_steam_old","tool_lobby_connect","tool_generate_interfaces"]'
+        default: '["api_regular","api_experimental","steamclient_experimental_stub","steamclient_experimental","steamclient_experimental_loader","steamclient_experimental_extra","lib_game_overlay_renderer","lib_steam_old","tool_lobby_connect","tool_generate_interfaces","test_gc_refactor","test_gc_proto"]'
       matrix_arch:
         required: false
         type: string
@@ -16,13 +16,17 @@ on:
         required: false
         type: string
         default: '["debug","release"]'
+      allow_failure:
+        required: false
+        type: boolean
+        default: true
   workflow_dispatch:
     # allows manual trigger
     inputs:
       matrix_prj:
         required: false
         type: string
-        default: '["api_regular","api_experimental","steamclient_experimental_stub","steamclient_experimental","steamclient_experimental_loader","steamclient_experimental_extra","lib_game_overlay_renderer","lib_steam_old","tool_lobby_connect","tool_generate_interfaces"]'
+        default: '["api_regular","api_experimental","steamclient_experimental_stub","steamclient_experimental","steamclient_experimental_loader","steamclient_experimental_extra","lib_game_overlay_renderer","lib_steam_old","tool_lobby_connect","tool_generate_interfaces","test_gc_refactor","test_gc_proto"]'
       matrix_arch:
         required: false
         type: string
@@ -31,6 +35,10 @@ on:
         required: false
         type: string
         default: '["debug","release"]'
+      allow_failure:
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: "write"
@@ -56,7 +64,7 @@ jobs:
     needs: ["deps"]
     runs-on: "windows-2025-vs2026"
     if: ${{ !cancelled() }}
-    continue-on-error: true
+    continue-on-error: ${{ inputs.allow_failure && !startsWith(matrix.prj, 'test_gc_') }}
 
     strategy:
       fail-fast: false
@@ -120,6 +128,14 @@ jobs:
         working-directory: "${{ github.workspace }}/build/project/vs2026/win"
         run: |
           msbuild /nologo /target:${{ matrix.prj }} /m:1 -p:CL_MPCount=${{ env.MAX_PARALLEL_JOBS }} /v:n /p:Configuration=${{ matrix.cfg }},Platform=${{ matrix.arch }} gbe.slnx
+
+      # execute GC unit/proto test targets
+      - name: "Run GC unit and proto tests"
+        if: ${{ startsWith(matrix.prj, 'test_gc_') }}
+        shell: "cmd"
+        working-directory: "${{ github.workspace }}"
+        run: |
+          "build\win\${{ env.PREMAKE_ACTION }}\${{ matrix.cfg }}\tests\gc_refactor\${{ matrix.prj }}_${{ matrix.arch }}.exe"
 
       # upload artifact/package to github Actions
       - name: "Upload target package"

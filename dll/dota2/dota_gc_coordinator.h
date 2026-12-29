@@ -18,6 +18,10 @@ class Networking;
 class SteamCallBacks;
 
 namespace gbe {
+namespace gc {
+template <typename Context>
+class GcMessageRouter;
+} // namespace gc
 namespace dota {
 
 // Standalone Dota 2 (AppID 570) Game Coordinator implementation.
@@ -57,6 +61,7 @@ public:
     // Server welcome priming & server lobby ownership query
     void MaybePrimeServerWelcomeFromCache(const char *reason);
     bool HasActiveServerLobby(uint64 lobby_id) const;
+    static const gc::GcMessageRouter<DotaGcCoordinator> &UnifiedRouter();
 
     bool is_server() const noexcept { return is_server_; }
     Steam_Game_Coordinator &host() noexcept { return host_; }
@@ -72,6 +77,9 @@ private:
     uint32 LocalAccountId() const noexcept;
     std::string LocalPlayerName() const;
     gc::GcDeliveryContext DirectDelivery() const;
+    gc::GcDeliveryContext ActiveClientDelivery() const;
+    std::function<void()> MakeLobbyStateApplyHook(uint32 msg_type, uint32 lobby_state, uint32 lobby_game_state);
+    void BroadcastEquippedItemsToGameservers(const char *reason, uint64 match_id = 0ull);
     uint32 ResolvePreferredLanServerIp(uint32 explicit_private_ip = 0u, uint32 explicit_public_ip = 0u) const;
 
     // Authoritative DotaSessionHub accessors & cursor synchronization
@@ -110,10 +118,18 @@ private:
         uint32 lobby_game_state = 0);
 
     // Post-login, Welcome & Unified Router (dota_postlogin_handlers.cpp)
-    void PushLoginSyncMessages();
+    void PushLoginSyncMessages(const gc::GcDeliveryContext *explicit_delivery = nullptr);
     bool DispatchUnifiedGcRoute(const gc::GcDecodedPacket &packet);
     bool HandleDirectPostLoginRequest(uint32 unMsgType, const void *pubData, uint32 cubData);
     bool HandleWrappedPostLoginRequest(const void *pubData, uint32 cubData);
+    std::string ResolveAccountPersonaName(uint32 target_account_id) const;
+    bool HandleBatchPlayerResourcesRequest(const gc::GcDecodedPacket &packet);
+    bool HandleConnectedPlayersRequest(const gc::GcDecodedPacket &packet);
+    bool HandleCacheSubscriptionRefreshRequest(const gc::GcDecodedPacket &packet);
+    bool HandleLeaverDetectedRequest(const gc::GcDecodedPacket &packet);
+    bool HandleLanServerAvailableRequest(const gc::GcDecodedPacket &packet);
+    bool HandleGameServerInfoRequest(const gc::GcDecodedPacket &packet);
+    bool HandleDonorTemplateReplayRequest(const gc::GcDecodedPacket &packet);
     bool ReplayHostEquippedItemsAndRefreshWearables(
         uint64 owner_steam_id,
         uint64 source_job,
@@ -223,8 +239,17 @@ private:
 
     // Economy, VPK Unlock, Store, Style, Crate & Socket Handlers (dota_econ_handlers.cpp)
     bool PatchLoginCacheSubscribedInventory(std::string &message);
-    bool HandleAddSocketRequest(const uint8 *body, size_t body_size, bool has_request_job, uint64 request_job_id);
-    bool HandleDirectEconRequest(uint32 request_emsg, const uint8 *body, size_t body_size, bool has_source_job, uint64 source_job);
+    bool HandleAddSocketRequest(const gc::GcDecodedPacket &packet);
+    bool HandleUnlockItemStyleRequest(const gc::GcDecodedPacket &packet);
+    bool HandleSetItemStyleRequest(const gc::GcDecodedPacket &packet);
+    bool HandleEquipItemsRequest(const gc::GcDecodedPacket &packet);
+    bool HandleStorePurchaseInitRequest(const gc::GcDecodedPacket &packet);
+    bool HandleRequestCrateItemsRequest(const gc::GcDecodedPacket &packet);
+    bool HandleUseItemRequest(const gc::GcDecodedPacket &packet);
+    bool HandleUnlockCrateRequest(const gc::GcDecodedPacket &packet);
+    bool HandleUnpackBundleRequest(const gc::GcDecodedPacket &packet);
+    bool HandleClaimEventActionRequest(const gc::GcDecodedPacket &packet);
+    bool HandleClaimEventActionV2Request(const gc::GcDecodedPacket &packet);
 
     Steam_Game_Coordinator &host_;
     Settings *settings_{};
@@ -233,6 +258,8 @@ private:
     bool is_server_{false};
 
     // Per-instance connection, delivery, and polling cursors ONLY:
+    bool has_last_client_delivery_{false};
+    gc::GcDeliveryContext last_client_delivery_{};
     uint64 synced_lobby_revision_{0};
     uint64 tracked_generic_lobby_id_{0};
     bool login_sync_sent_{false};

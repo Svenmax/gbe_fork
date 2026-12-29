@@ -4,12 +4,16 @@
 
 #include "patches/binary_patch_engine.h"
 #include "diag/gbe_diag_log.h"
+#include "game_profiles/app_profile_policy.h"
 #include "steam/isteamnetworkingutils.h"
 
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
-#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -36,6 +40,47 @@
 
 namespace gbe {
 namespace patches {
+
+namespace {
+
+#ifndef __WINDOWS__
+int QueryOriginalPosixPageProt(uintptr_t page_start) noexcept {
+#ifdef __linux__
+    FILE *maps = std::fopen("/proc/self/maps", "r");
+    if (maps) {
+        char line[512];
+        while (std::fgets(line, sizeof(line), maps)) {
+            unsigned long long start = 0, end = 0;
+            char perms[8]{};
+            if (std::sscanf(line, "%llx-%llx %7s", &start, &end, perms) == 3) {
+                if (page_start >= static_cast<uintptr_t>(start) && page_start < static_cast<uintptr_t>(end)) {
+                    int prot = 0;
+                    if (perms[0] == 'r') prot |= PROT_READ;
+                    if (perms[1] == 'w') prot |= PROT_WRITE;
+                    if (perms[2] == 'x') prot |= PROT_EXEC;
+                    std::fclose(maps);
+                    return prot != 0 ? prot : (PROT_READ | PROT_EXEC);
+                }
+            }
+        }
+        std::fclose(maps);
+    }
+#endif
+    return PROT_READ | PROT_EXEC;
+}
+#endif
+
+bool AsciiEqualsIgnoreCaseN(const char *a, const char *b, size_t n) noexcept {
+    for (size_t i = 0; i < n; ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
 
 uint8_t *FindPatternInSpan(uint8_t *base, size_t size, const uint8_t *pattern, const char *mask, size_t pattern_len) noexcept {
     if (!base || !pattern || !mask || pattern_len == 0 || size < pattern_len)
@@ -96,6 +141,46 @@ uint8_t *FindUniquePatternInSpans(
     return (total_matches == 1) ? first_match : nullptr;
 }
 
+bool MatchesModuleCandidateName(const char *module_path_or_name, const char *candidate) noexcept {
+    if (!module_path_or_name || !*module_path_or_name || !candidate || !*candidate)
+        return false;
+
+    const char *base_name = module_path_or_name;
+    for (const char *p = module_path_or_name; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\')
+            base_name = p + 1;
+    }
+    if (*base_name == '\0')
+        return false;
+
+    const size_t base_len = std::strlen(base_name);
+    const size_t cand_len = std::strlen(candidate);
+    if (base_len < cand_len)
+        return false;
+
+#ifdef __WINDOWS__
+    if (!AsciiEqualsIgnoreCaseN(base_name, candidate, cand_len))
+        return false;
+#else
+    if (std::strncmp(base_name, candidate, cand_len) != 0)
+        return false;
+#endif
+
+    if (base_len == cand_len)
+        return true;
+
+    // Allow versioned SONAME suffixes such as "libc.so.6" matching candidate "libc.so",
+    // while strictly rejecting prefix collisions like "steamclient.so" vs "client.so".
+    if (base_name[cand_len] != '.')
+        return false;
+    for (size_t i = cand_len + 1u; i < base_len; ++i) {
+        const char ch = base_name[i];
+        if ((ch < '0' || ch > '9') && ch != '.')
+            return false;
+    }
+    return (cand_len + 1u) < base_len;
+}
+
 bool PatchBytesSafe(uint8_t *address, const uint8_t *expected_old, const uint8_t *replacement, size_t count) noexcept {
     if (!address || !replacement || count == 0)
         return false;
@@ -118,7 +203,8 @@ bool PatchBytesSafe(uint8_t *address, const uint8_t *expected_old, const uint8_t
     }
     std::memcpy(address, replacement, count);
     FlushInstructionCache(GetCurrentProcess(), address, count);
-    VirtualProtect(address, count, old_protect, &old_protect);
+    DWORD dummy_protect = 0;
+    (void)VirtualProtect(address, count, old_protect, &dummy_protect);
     GBE_DIAG_INFO("PATCH", "Patched %zu byte(s) at %p", count, static_cast<void *>(address));
     return true;
 #else
@@ -131,16 +217,20 @@ bool PatchBytesSafe(uint8_t *address, const uint8_t *expected_old, const uint8_t
     const uintptr_t addr_val = reinterpret_cast<uintptr_t>(address);
     const uintptr_t page_start = addr_val & ~(page_size - 1);
     const size_t page_span = ((addr_val - page_start + count + page_size - 1) / page_size) * page_size;
+    const int orig_prot = QueryOriginalPosixPageProt(page_start);
 
-    if (mprotect(reinterpret_cast<void *>(page_start), page_span, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-        GBE_DIAG_ERROR("PATCH", "mprotect(RWX) failed at %p: errno=%d", reinterpret_cast<void *>(page_start), errno);
+    if (mprotect(reinterpret_cast<void *>(page_start), page_span, orig_prot | PROT_READ | PROT_WRITE) != 0) {
+        GBE_DIAG_ERROR("PATCH", "mprotect(+RW) failed at %p: errno=%d", reinterpret_cast<void *>(page_start), errno);
         return false;
     }
     std::memcpy(address, replacement, count);
 #if defined(__GNUC__) || defined(__clang__)
     __builtin___clear_cache(reinterpret_cast<char *>(address), reinterpret_cast<char *>(address + count));
 #endif
-    mprotect(reinterpret_cast<void *>(page_start), page_span, PROT_READ | PROT_EXEC);
+    if (mprotect(reinterpret_cast<void *>(page_start), page_span, orig_prot) != 0) {
+        GBE_DIAG_WARN("PATCH", "mprotect(restore=0x%x) failed at %p: errno=%d",
+                      orig_prot, reinterpret_cast<void *>(page_start), errno);
+    }
     GBE_DIAG_INFO("PATCH", "Patched %zu byte(s) at %p", count, static_cast<void *>(address));
     return true;
 #endif
@@ -183,38 +273,80 @@ bool QueryLoadedModuleSpans(
         const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
         if (dos->e_magic == IMAGE_DOS_SIGNATURE &&
             dos->e_lfanew > 0 &&
-            static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS) <= image_size) {
+            static_cast<size_t>(dos->e_lfanew) <= image_size - sizeof(IMAGE_NT_HEADERS)) {
             const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
             if (nt->Signature == IMAGE_NT_SIGNATURE) {
-                const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+                const size_t sec_table_off =
+                    static_cast<size_t>(dos->e_lfanew) +
+                    FIELD_OFFSET(IMAGE_NT_HEADERS, OptionalHeader) +
+                    static_cast<size_t>(nt->FileHeader.SizeOfOptionalHeader);
                 const WORD num_sec = nt->FileHeader.NumberOfSections;
-                for (WORD s = 0; s < num_sec; ++s) {
-                    const size_t rva = sec[s].VirtualAddress;
-                    const size_t vsize = sec[s].Misc.VirtualSize ? sec[s].Misc.VirtualSize : sec[s].SizeOfRawData;
-                    if (vsize == 0 || rva >= image_size)
-                        continue;
-                    const size_t clamped = (rva + vsize > image_size) ? (image_size - rva) : vsize;
-                    const DWORD ch = sec[s].Characteristics;
-                    if ((ch & IMAGE_SCN_MEM_READ) != 0) {
-                        readable_spans_out.push_back(MemorySpan{base + rva, clamped});
-                    }
-                    if ((ch & IMAGE_SCN_MEM_EXECUTE) != 0 && (ch & IMAGE_SCN_MEM_READ) != 0) {
-                        exec_spans_out.push_back(MemorySpan{base + rva, clamped});
+                if (sec_table_off <= image_size &&
+                    static_cast<size_t>(num_sec) <= (image_size - sec_table_off) / sizeof(IMAGE_SECTION_HEADER)) {
+                    const auto *sec = reinterpret_cast<const IMAGE_SECTION_HEADER *>(base + sec_table_off);
+                    for (WORD s = 0; s < num_sec; ++s) {
+                        const size_t rva = sec[s].VirtualAddress;
+                        const size_t vsize = sec[s].Misc.VirtualSize ? sec[s].Misc.VirtualSize : sec[s].SizeOfRawData;
+                        if (vsize == 0 || rva >= image_size)
+                            continue;
+                        const size_t max_rem = image_size - rva;
+                        const size_t clamped = (vsize > max_rem) ? max_rem : vsize;
+                        const DWORD ch = sec[s].Characteristics;
+                        if ((ch & IMAGE_SCN_MEM_READ) != 0) {
+                            readable_spans_out.push_back(MemorySpan{base + rva, clamped});
+                        }
+                        if ((ch & IMAGE_SCN_MEM_EXECUTE) != 0 && (ch & IMAGE_SCN_MEM_READ) != 0) {
+                            exec_spans_out.push_back(MemorySpan{base + rva, clamped});
+                        }
                     }
                 }
             }
         }
 
-        if (exec_spans_out.empty()) {
-            exec_spans_out.push_back(MemorySpan{base, image_size});
+        // Safe fallback using VirtualQuery over committed pages only (never scanning unmapped holes or guard pages).
+        if (exec_spans_out.empty() || readable_spans_out.empty()) {
+            const bool need_exec = exec_spans_out.empty();
+            const bool need_read = readable_spans_out.empty();
+            size_t off = 0;
+            while (off < image_size) {
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (VirtualQuery(base + off, &mbi, sizeof(mbi)) == 0 || mbi.RegionSize == 0)
+                    break;
+                auto *reg_base = static_cast<uint8_t *>(mbi.BaseAddress);
+                const size_t reg_off = (reg_base > base) ? static_cast<size_t>(reg_base - base) : 0u;
+                const size_t reg_end = reg_off + mbi.RegionSize;
+                if (mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0) {
+                    const DWORD p = mbi.Protect & 0xFFu;
+                    const bool is_exec_read =
+                        (p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY);
+                    const bool is_read =
+                        is_exec_read || (p == PAGE_READONLY || p == PAGE_READWRITE || p == PAGE_WRITECOPY);
+                    const size_t span_begin = (reg_off > off) ? reg_off : off;
+                    const size_t span_end = (reg_end < image_size) ? reg_end : image_size;
+                    if (span_end > span_begin) {
+                        if (need_read && is_read)
+                            readable_spans_out.push_back(MemorySpan{base + span_begin, span_end - span_begin});
+                        if (need_exec && is_exec_read)
+                            exec_spans_out.push_back(MemorySpan{base + span_begin, span_end - span_begin});
+                    }
+                }
+                if (reg_end <= off)
+                    break;
+                off = reg_end;
+            }
         }
-        if (readable_spans_out.empty()) {
-            readable_spans_out.push_back(MemorySpan{base, image_size});
+
+        if (exec_spans_out.empty()) {
+            readable_spans_out.clear();
+            continue;
         }
         if (matched_name_out)
             *matched_name_out = candidate_names[idx];
-        if (matched_path_out)
-            *matched_path_out = candidate_names[idx];
+        if (matched_path_out) {
+            char mod_path_buf[MAX_PATH]{};
+            const DWORD path_len = GetModuleFileNameA(mod, mod_path_buf, MAX_PATH);
+            *matched_path_out = (path_len > 0 && path_len < MAX_PATH) ? mod_path_buf : candidate_names[idx];
+        }
         return true;
     }
     return false;
@@ -224,15 +356,24 @@ bool QueryLoadedModuleSpans(
         const char *wanted = candidate_names[idx];
         for (uint32_t i = 0; i < img_count; ++i) {
             const char *img_name = _dyld_get_image_name(i);
-            if (!img_name || !std::strstr(img_name, wanted))
+            if (!MatchesModuleCandidateName(img_name, wanted))
                 continue;
             const auto *hdr = reinterpret_cast<const struct mach_header_64 *>(_dyld_get_image_header(i));
             if (!hdr || hdr->magic != MH_MAGIC_64)
                 continue;
             const intptr_t slide = _dyld_get_image_vmaddr_slide(i);
-            const auto *cmd = reinterpret_cast<const struct load_command *>(hdr + 1);
+            const auto *cmds_begin = reinterpret_cast<const uint8_t *>(hdr + 1);
+            const auto *cmds_end = cmds_begin + hdr->sizeofcmds;
+            const uint8_t *cmd_ptr = cmds_begin;
             for (uint32_t c = 0; c < hdr->ncmds; ++c) {
-                if (cmd->cmd == LC_SEGMENT_64) {
+                if (static_cast<size_t>(cmds_end - cmd_ptr) < sizeof(struct load_command))
+                    break;
+                const auto *cmd = reinterpret_cast<const struct load_command *>(cmd_ptr);
+                if (cmd->cmdsize < sizeof(struct load_command) ||
+                    cmd->cmdsize > static_cast<size_t>(cmds_end - cmd_ptr)) {
+                    break;
+                }
+                if (cmd->cmd == LC_SEGMENT_64 && cmd->cmdsize >= sizeof(struct segment_command_64)) {
                     const auto *seg = reinterpret_cast<const struct segment_command_64 *>(cmd);
                     if (seg->vmsize > 0 && (seg->initprot & VM_PROT_READ) != 0) {
                         auto *seg_base = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(seg->vmaddr) + slide);
@@ -242,7 +383,7 @@ bool QueryLoadedModuleSpans(
                         }
                     }
                 }
-                cmd = reinterpret_cast<const struct load_command *>(reinterpret_cast<const uint8_t *>(cmd) + cmd->cmdsize);
+                cmd_ptr += cmd->cmdsize;
             }
             if (!exec_spans_out.empty()) {
                 if (matched_name_out)
@@ -251,6 +392,7 @@ bool QueryLoadedModuleSpans(
                     *matched_path_out = img_name;
                 return true;
             }
+            readable_spans_out.clear();
         }
     }
     return false;
@@ -269,13 +411,9 @@ bool QueryLoadedModuleSpans(
             if (!info->dlpi_name || !*info->dlpi_name)
                 return 0;
 
-            const char *slash = std::strrchr(info->dlpi_name, '/');
-            const char *base_name = slash ? (slash + 1) : info->dlpi_name;
-
             const char *hit = nullptr;
             for (size_t i = 0; c->candidates[i]; ++i) {
-                if (std::strcmp(base_name, c->candidates[i]) == 0 ||
-                    std::strstr(base_name, c->candidates[i]) != nullptr) {
+                if (MatchesModuleCandidateName(info->dlpi_name, c->candidates[i])) {
                     hit = c->candidates[i];
                     break;
                 }
@@ -331,6 +469,26 @@ struct PatternSpec {
     const char *desc;
 };
 
+bool HasConfigIdImmediateInstruction(const uint8_t *code_begin, size_t window_len, uint8_t id_byte) noexcept {
+    const uint8_t id32[4] = {id_byte, 0u, 0u, 0u};
+    for (size_t k = 0; k < window_len; ++k) {
+        // CMP r/m, imm8 (80/83 F8..FF <id>)
+        if (k + 2 < window_len &&
+            (code_begin[k] == 0x83u || code_begin[k] == 0x80u) &&
+            (code_begin[k + 1] >= 0xF8u) &&
+            code_begin[k + 2] == id_byte) {
+            return true;
+        }
+        // MOV ECX/EDX/R8D, imm32 (B8..BF <id 0 0 0>) or CMP EAX, imm32 (3D <id 0 0 0>)
+        if (k + 4 < window_len &&
+            ((code_begin[k] >= 0xB8u && code_begin[k] <= 0xBFu) || code_begin[k] == 0x3Du) &&
+            std::memcmp(code_begin + k + 1, id32, 4) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ApplyNetworkingSocketsPatch(const std::vector<MemorySpan> &exec_spans, const std::vector<MemorySpan> &readable_spans) noexcept {
     static const PatternSpec kPatterns[] = {
         {{0x84, 0xDB, 0x75, 0x11, 0x48, 0x8B, 0x40, 0x20}, "xxxxxxxx", 8, 2, 0x75, 0x74, "TEST BL,BL + JNZ 0x11"},
@@ -338,8 +496,6 @@ bool ApplyNetworkingSocketsPatch(const std::vector<MemorySpan> &exec_spans, cons
         {{0x84, 0x00, 0x75, 0x00, 0x48, 0x8B, 0x40, 0x20}, "x?x?xxxx", 8, 2, 0x75, 0x74, "TEST ?,? + JNZ ?"},
         {{0x84, 0xDB, 0x74, 0x00, 0x48, 0x8B, 0x40, 0x20}, "xxx?xxxx", 8, 2, 0x74, 0x75, "TEST BL,BL + JZ ?"},
         {{0x84, 0x00, 0x74, 0x00, 0x48, 0x8B, 0x40, 0x20}, "x?x?xxxx", 8, 2, 0x74, 0x75, "TEST ?,? + JZ ?"},
-        {{0x84, 0xDB, 0x0F, 0x85}, "xxxx", 4, 3, 0x85, 0x84, "TEST BL,BL + JNZ near"},
-        {{0x84, 0xDB, 0x0F, 0x84}, "xxxx", 4, 3, 0x84, 0x85, "TEST BL,BL + JZ near"},
 #ifndef __WINDOWS__
         {{0x84, 0xC0, 0x75, 0x00, 0x48, 0x8B, 0x40, 0x20}, "xxx?xxxx", 8, 2, 0x75, 0x74, "Unix TEST AL,AL + JNZ ?"},
         {{0x84, 0xC9, 0x75, 0x00, 0x48, 0x8B, 0x40, 0x20}, "xxx?xxxx", 8, 2, 0x75, 0x74, "Unix TEST CL,CL + JNZ ?"},
@@ -364,9 +520,9 @@ bool ApplyNetworkingSocketsPatch(const std::vector<MemorySpan> &exec_spans, cons
         }
     }
 
-    // String + config struct xref fallback within mapped readable/executable spans only.
+    // String + config struct xref fallback within mapped readable/executable spans only (strict unique match required).
     constexpr const char kTargetStr[] = "IP_AllowWithoutAuth";
-    constexpr size_t kStrLen = sizeof(kTargetStr); // includes null terminator
+    constexpr size_t kStrLen = sizeof(kTargetStr);
     uintptr_t str_addr = 0;
     for (const MemorySpan &span : readable_spans) {
         if (span.size < kStrLen) continue;
@@ -379,7 +535,7 @@ bool ApplyNetworkingSocketsPatch(const std::vector<MemorySpan> &exec_spans, cons
         if (str_addr != 0) break;
     }
     if (str_addr == 0) {
-        GBE_DIAG_WARN("PATCH_NETSOCK", "Fallback failed: string '%s' not found", kTargetStr);
+        GBE_DIAG_DEBUG("PATCH_NETSOCK", "Fallback skipped: string '%s' not found", kTargetStr);
         return false;
     }
 
@@ -401,10 +557,12 @@ bool ApplyNetworkingSocketsPatch(const std::vector<MemorySpan> &exec_spans, cons
         if (config_id > 0) break;
     }
     if (config_id < 0) {
-        GBE_DIAG_WARN("PATCH_NETSOCK", "Fallback failed: config struct xref not found");
+        GBE_DIAG_DEBUG("PATCH_NETSOCK", "Fallback skipped: config struct xref not found");
         return false;
     }
 
+    uint8_t *unique_hit = nullptr;
+    size_t candidate_count = 0;
     for (const MemorySpan &span : exec_spans) {
         if (span.size < 8) continue;
         for (size_t i = 0; i <= span.size - 8; ++i) {
@@ -414,27 +572,27 @@ bool ApplyNetworkingSocketsPatch(const std::vector<MemorySpan> &exec_spans, cons
             if (span.base[i + 4] != 0x48 || span.base[i + 5] != 0x8B ||
                 span.base[i + 6] != 0x40 || span.base[i + 7] != 0x20) continue;
 
-            const size_t back_limit = (i > 200) ? 200 : i;
-            bool has_id_ref = false;
-            for (size_t back = 1; back <= back_limit; ++back) {
-                if (span.base[i - back] == static_cast<uint8_t>(config_id)) {
-                    has_id_ref = true;
-                    break;
-                }
-            }
-            if (!has_id_ref) continue;
+            const size_t back_limit = (i > 128) ? 128 : i;
+            if (!HasConfigIdImmediateInstruction(span.base + (i - back_limit), back_limit, static_cast<uint8_t>(config_id)))
+                continue;
 
-            const uint8_t replacement = (jmp == 0x75) ? 0x74 : 0x75;
-            if (PatchByteSafe(span.base + i + 2, jmp, replacement)) {
-                GBE_DIAG_INFO("PATCH_NETSOCK", "Applied string-xref fallback patch (configId=0x%02X) at %p",
-                              config_id, static_cast<void *>(span.base + i));
-                return true;
-            }
-            return false;
+            unique_hit = span.base + i;
+            ++candidate_count;
         }
     }
 
-    GBE_DIAG_DEBUG("PATCH_NETSOCK", "No binary pattern match for console net_option visibility (API config handles LAN auth)");
+    if (candidate_count == 1 && unique_hit) {
+        const uint8_t jmp = unique_hit[2];
+        const uint8_t replacement = (jmp == 0x75) ? 0x74 : 0x75;
+        if (PatchByteSafe(unique_hit + 2, jmp, replacement)) {
+            GBE_DIAG_INFO("PATCH_NETSOCK", "Applied unique string-xref fallback patch (configId=0x%02X) at %p",
+                          config_id, static_cast<void *>(unique_hit));
+            return true;
+        }
+    }
+
+    GBE_DIAG_DEBUG("PATCH_NETSOCK", "No unique binary pattern match for console net_option visibility (candidates=%zu; API config handles LAN auth)",
+                   candidate_count);
     return false;
 }
 
@@ -517,28 +675,27 @@ bool ApplyValveStandaloneNetworkingConfig(
 }
 
 bool ApplyDotaVacSecureFlagPatch(const std::vector<MemorySpan> &exec_spans) noexcept {
-    // 1. Exact: 85 C0 74 26 C6 05 ?? ?? ?? ?? 01 33 C0 83 F8 01
-    static const uint8_t kExact[]  = {0x85, 0xC0, 0x74, 0x26, 0xC6, 0x05, 0, 0, 0, 0, 0x01, 0x33, 0xC0, 0x83, 0xF8, 0x01};
-    static const uint8_t kFlex[]   = {0x85, 0xC0, 0x74, 0x00, 0xC6, 0x05, 0, 0, 0, 0, 0x01, 0x33, 0xC0, 0x83, 0xF8, 0x01};
-    static const uint8_t kLongJe[] = {0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0, 0xC6, 0x05, 0, 0, 0, 0, 0x01, 0x33, 0xC0, 0x83, 0xF8, 0x01};
+    static const uint8_t kExact[]         = {0x85, 0xC0, 0x74, 0x26, 0xC6, 0x05, 0, 0, 0, 0, 0x01, 0x33, 0xC0, 0x83, 0xF8, 0x01};
+    static const uint8_t kExactPatched[]  = {0x85, 0xC0, 0x74, 0x26, 0xC6, 0x05, 0, 0, 0, 0, 0x00, 0x33, 0xC0, 0x83, 0xF8, 0x01};
+    static const uint8_t kFlex[]          = {0x85, 0xC0, 0x74, 0x00, 0xC6, 0x05, 0, 0, 0, 0, 0x01, 0x33, 0xC0, 0x83, 0xF8, 0x01};
+    static const uint8_t kLongJe[]        = {0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0, 0xC6, 0x05, 0, 0, 0, 0, 0x01, 0x33, 0xC0, 0x83, 0xF8, 0x01};
 
-    for (const MemorySpan &span : exec_spans) {
-        if (uint8_t *hit = FindPatternInSpan(span.base, span.size, kExact, "xxxxxx????xxxxxx", sizeof(kExact))) {
-            return PatchByteSafe(hit + 10, 0x01, 0x00);
-        }
+    size_t matches = 0;
+    if (FindUniquePatternInSpans(exec_spans, kExactPatched, "xxxxxx????xxxxxx", sizeof(kExactPatched), &matches)) {
+        GBE_DIAG_INFO("PATCH_VAC", "VAC secure flag already patched in client module");
+        return true;
     }
-    for (const MemorySpan &span : exec_spans) {
-        if (uint8_t *hit = FindPatternInSpan(span.base, span.size, kFlex, "xxx?xx????xxxxxx", sizeof(kFlex))) {
-            return PatchByteSafe(hit + 10, 0x01, 0x00);
-        }
+    if (uint8_t *hit = FindUniquePatternInSpans(exec_spans, kExact, "xxxxxx????xxxxxx", sizeof(kExact), &matches)) {
+        return PatchByteSafe(hit + 10, 0x01, 0x00);
     }
-    for (const MemorySpan &span : exec_spans) {
-        if (uint8_t *hit = FindPatternInSpan(span.base, span.size, kLongJe, "xxxx????xx????xxxxxx", sizeof(kLongJe))) {
-            return PatchByteSafe(hit + 14, 0x01, 0x00);
-        }
+    if (uint8_t *hit = FindUniquePatternInSpans(exec_spans, kFlex, "xxx?xx????xxxxxx", sizeof(kFlex), &matches)) {
+        return PatchByteSafe(hit + 10, 0x01, 0x00);
+    }
+    if (uint8_t *hit = FindUniquePatternInSpans(exec_spans, kLongJe, "xxxx????xx????xxxxxx", sizeof(kLongJe), &matches)) {
+        return PatchByteSafe(hit + 14, 0x01, 0x00);
     }
 
-    GBE_DIAG_WARN("PATCH_VAC", "No matching VAC secure flag pattern found in client module");
+    GBE_DIAG_WARN("PATCH_VAC", "No unique VAC secure flag pattern found in client module (last_matches=%zu)", matches);
     return false;
 }
 
@@ -561,69 +718,97 @@ bool ApplyDotaHltvRelayPatch(const std::vector<MemorySpan> &exec_spans) noexcept
         return PatchBytesSafe(addr + 25, kOldTail, kNewTail, sizeof(kOldTail));
     }
 
-    // Short-tail fallback within executable segments only.
     static const uint8_t kShort[] = {0x44, 0x3B, 0xC0, 0x74, 0x04, 0x32, 0xC0, 0xEB, 0x13};
-    size_t short_matches = 0;
-    for (const MemorySpan &span : exec_spans) {
-        short_matches += CountPatternInSpan(span.base, span.size, kShort, "xxxxxxxxx", sizeof(kShort));
-    }
-    if (short_matches < 1 || short_matches > 8) {
-        GBE_DIAG_WARN("PATCH_HLTV", "No matching HLTV relay validation tail (short_matches=%zu)", short_matches);
-        return false;
-    }
-
+    uint8_t *unique_base = nullptr;
+    size_t unique_tail_off = 0;
+    size_t candidate_count = 0;
     for (const MemorySpan &span : exec_spans) {
         if (span.size < 48) continue;
-        for (size_t i = 0; i + 48 < span.size; ++i) {
+        for (size_t i = 0; i + 48 <= span.size; ++i) {
             if (std::memcmp(span.base + i, kShort, sizeof(kShort)) != 0)
                 continue;
             for (size_t off = 16; off <= 40; ++off) {
                 if (span.base[i + off] == 0x85 && span.base[i + off + 1] == 0xC0 &&
                     span.base[i + off + 2] == 0x0F && span.base[i + off + 3] == 0x94 && span.base[i + off + 4] == 0xC0) {
-                    if (span.base[i + 3] == 0x74 && !PatchByteSafe(span.base + i + 3, 0x74, 0xEB))
-                        return false;
-                    if (std::memcmp(span.base + i + off + 2, kNewTail, sizeof(kNewTail)) == 0)
-                        return true;
-                    return PatchBytesSafe(span.base + i + off + 2, kOldTail, kNewTail, sizeof(kOldTail));
+                    unique_base = span.base + i;
+                    unique_tail_off = off + 2;
+                    ++candidate_count;
+                    break;
                 }
             }
         }
     }
 
-    GBE_DIAG_WARN("PATCH_HLTV", "Fallback pattern did not match in engine2 executable sections");
+    if (candidate_count == 1 && unique_base) {
+        if (unique_base[3] == 0x74 && !PatchByteSafe(unique_base + 3, 0x74, 0xEB))
+            return false;
+        if (std::memcmp(unique_base + unique_tail_off, kNewTail, sizeof(kNewTail)) == 0)
+            return true;
+        return PatchBytesSafe(unique_base + unique_tail_off, kOldTail, kNewTail, sizeof(kOldTail));
+    }
+
+    GBE_DIAG_WARN("PATCH_HLTV", "No unique HLTV relay validation tail in engine2 executable sections (candidates=%zu)", candidate_count);
     return false;
 }
 
 class PatchCoordinator {
 public:
-    void Schedule(uint32_t app_id) noexcept {
+    void Schedule(uint32_t app_id, bool enable_netsock, bool enable_dota) noexcept {
+        if (!enable_netsock && !enable_dota)
+            return;
+
+        std::thread stale_worker;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (started_ && !worker_finished_.load(std::memory_order_acquire)) {
+                // Allow dynamic upgrade (e.g. setAppID(570) after an earlier netsock-only schedule).
+                if (enable_netsock) enable_netsock_ = true;
+                if (enable_dota) enable_dota_ = true;
+                if (app_id != 0) app_id_ = app_id;
+                return;
+            }
+            if (worker_.joinable()) {
+                stale_worker = std::move(worker_);
+            }
+        }
+        if (stale_worker.joinable()) {
+            stale_worker.join();
+        }
+
         std::lock_guard<std::mutex> lock(mtx_);
-        if (started_)
+        if (started_ && !worker_finished_.load(std::memory_order_acquire))
             return;
         started_ = true;
         stop_requested_ = false;
+        worker_finished_.store(false, std::memory_order_relaxed);
         app_id_ = app_id;
+        enable_netsock_ = enable_netsock;
+        enable_dota_ = enable_dota;
 
         try {
-            worker_ = std::thread([this]() { WorkerLoop(); });
+            worker_ = std::thread([this]() { WorkerEntry(); });
         } catch (...) {
             started_ = false;
+            worker_finished_.store(true, std::memory_order_relaxed);
             GBE_DIAG_ERROR("PATCH", "Failed to spawn runtime patch worker thread");
         }
     }
 
-    void Shutdown(bool process_terminating) noexcept {
+    void Shutdown(bool avoid_thread_join) noexcept {
         std::thread to_join;
         {
             std::lock_guard<std::mutex> lock(mtx_);
             stop_requested_ = true;
             cv_.notify_all();
-            if (!process_terminating && worker_.joinable()) {
+            if (!avoid_thread_join && worker_.joinable()) {
                 to_join = std::move(worker_);
-            } else if (process_terminating && worker_.joinable()) {
-                // On Win32 process exit (lpvReserved != nullptr), threads are already terminated by OS;
-                // joining under loader lock would deadlock, so detach safely.
+                started_ = false;
+            } else if (avoid_thread_join && worker_.joinable()) {
+                // Never call std::thread::join() while holding the Windows Loader Lock (DllMain).
                 worker_.detach();
+                started_ = false;
+            } else {
+                started_ = false;
             }
         }
         if (to_join.joinable()) {
@@ -631,19 +816,49 @@ public:
         }
     }
 
-    ~PatchCoordinator() {
-        Shutdown(false);
+private:
+    void WorkerEntry() noexcept {
+#ifdef __WINDOWS__
+        // Pin our own DLL module while the worker executes so a detached FreeLibrary unload
+        // cannot unmap our code pages before WorkerLoop returns.
+        HMODULE pinned_self = nullptr;
+        const BOOL pinned = GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(&MatchesModuleCandidateName),
+            &pinned_self);
+#endif
+        WorkerLoop();
+        worker_finished_.store(true, std::memory_order_release);
+#ifdef __WINDOWS__
+        if (pinned && pinned_self) {
+            bool is_detached = false;
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                is_detached = !worker_.joinable();
+            }
+            if (is_detached) {
+                FreeLibraryAndExitThread(pinned_self, 0);
+            }
+            FreeLibrary(pinned_self);
+        }
+#endif
     }
 
-private:
     void WorkerLoop() noexcept {
-        // Valve Source 2 / SteamNetworkingSockets games: Dota 2 (570), CS:GO/CS2 (730), or unknown (0).
-        const bool enable_dota_patches = (app_id_ == 0 || app_id_ == 570);
         bool netsock_done = false;
-        bool vac_done = !enable_dota_patches;
-        bool hltv_done = !enable_dota_patches;
+        bool vac_done = false;
+        bool hltv_done = false;
+        uint32_t cur_app_id = 0;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            cur_app_id = app_id_;
+            netsock_done = !enable_netsock_;
+            vac_done = !enable_dota_;
+            hltv_done = !enable_dota_;
+        }
 
-        GBE_DIAG_INFO("PATCH", "Patch supervisor started (app_id=%u, dota_patches=%d)", app_id_, enable_dota_patches ? 1 : 0);
+        GBE_DIAG_INFO("PATCH", "Patch supervisor started (app_id=%u, netsock=%d, dota_patches=%d)",
+                      cur_app_id, netsock_done ? 0 : 1, vac_done ? 0 : 1);
 
         static const char *const kNetSockNames[] = {
 #ifdef __WINDOWS__
@@ -678,16 +893,26 @@ private:
         std::vector<MemorySpan> exec_spans;
         std::vector<MemorySpan> readable_spans;
         ISteamNetworkingUtils *valve_net_utils = nullptr;
-        bool netsock_post_init_verified = false;
+        bool netsock_post_init_verified = netsock_done;
 
-        // Poll up to 1200 * 100ms = 120s (netsock gives up after 300 * 100ms = 30s).
         for (int tick = 0; tick < 1200; ++tick) {
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                if (stop_requested_) {
+                    GBE_DIAG_DEBUG("PATCH", "Patch supervisor stopped cleanly on shutdown");
+                    return;
+                }
+                if (enable_dota_ && cur_app_id != app_id_) {
+                    cur_app_id = app_id_;
+                }
+            }
+
             if (!netsock_done && tick < 300) {
                 const char *matched = nullptr;
                 std::string matched_path;
                 if (QueryLoadedModuleSpans(kNetSockNames, exec_spans, readable_spans, &matched, &matched_path)) {
-                    GBE_DIAG_INFO("PATCH_NETSOCK", "Found %s (exec_spans=%zu, readable_spans=%zu)",
-                                  matched, exec_spans.size(), readable_spans.size());
+                    GBE_DIAG_INFO("PATCH_NETSOCK", "Found %s path='%s' (exec_spans=%zu, readable_spans=%zu)",
+                                  matched, matched_path.c_str(), exec_spans.size(), readable_spans.size());
                     ApplyValveStandaloneNetworkingConfig(matched, matched_path, &valve_net_utils);
                     ApplyNetworkingSocketsPatch(exec_spans, readable_spans);
                     netsock_done = true;
@@ -723,8 +948,9 @@ private:
 
             if (!vac_done) {
                 const char *matched = nullptr;
-                if (QueryLoadedModuleSpans(kClientNames, exec_spans, readable_spans, &matched)) {
-                    GBE_DIAG_INFO("PATCH_VAC", "Found %s (exec_spans=%zu)", matched, exec_spans.size());
+                std::string matched_path;
+                if (QueryLoadedModuleSpans(kClientNames, exec_spans, readable_spans, &matched, &matched_path)) {
+                    GBE_DIAG_INFO("PATCH_VAC", "Found %s path='%s' (exec_spans=%zu)", matched, matched_path.c_str(), exec_spans.size());
                     ApplyDotaVacSecureFlagPatch(exec_spans);
                     vac_done = true;
                 }
@@ -732,8 +958,9 @@ private:
 
             if (!hltv_done) {
                 const char *matched = nullptr;
-                if (QueryLoadedModuleSpans(kEngine2Names, exec_spans, readable_spans, &matched)) {
-                    GBE_DIAG_INFO("PATCH_HLTV", "Found %s (exec_spans=%zu)", matched, exec_spans.size());
+                std::string matched_path;
+                if (QueryLoadedModuleSpans(kEngine2Names, exec_spans, readable_spans, &matched, &matched_path)) {
+                    GBE_DIAG_INFO("PATCH_HLTV", "Found %s path='%s' (exec_spans=%zu)", matched, matched_path.c_str(), exec_spans.size());
                     ApplyDotaHltvRelayPatch(exec_spans);
                     hltv_done = true;
                 }
@@ -758,14 +985,19 @@ private:
     std::mutex mtx_;
     std::condition_variable cv_;
     std::thread worker_;
+    std::atomic<bool> worker_finished_{true};
     uint32_t app_id_{0};
+    bool enable_netsock_{false};
+    bool enable_dota_{false};
     bool started_{false};
     bool stop_requested_{false};
 };
 
+// Intentional leaky singleton: guarantees CppRuntimeTrick / RegularRuntimeCleanup / DllMain
+// shutdown calls never lock an already-destroyed std::mutex during __cxa_finalize.
 PatchCoordinator &GetCoordinator() noexcept {
-    static PatchCoordinator coord;
-    return coord;
+    static PatchCoordinator *coord = new PatchCoordinator();
+    return *coord;
 }
 
 } // namespace
@@ -776,11 +1008,24 @@ void ScheduleRuntimePatches(uint32_t app_id) noexcept {
         GBE_DIAG_INFO("PATCH", "Runtime binary patches disabled via GBE_DISABLE_PATCHES");
         return;
     }
-    GetCoordinator().Schedule(app_id);
+
+    const profiles::AppRuntimePolicy policy = profiles::GetAppRuntimePolicy(app_id);
+    bool enable_netsock = policy.enable_netsock_lan_patch;
+    if (!enable_netsock) {
+        if (const char *force_ns = std::getenv("GBE_FORCE_NETSOCK_PATCH");
+            force_ns && (std::strcmp(force_ns, "1") == 0 || std::strcmp(force_ns, "true") == 0)) {
+            enable_netsock = true;
+        }
+    }
+    const bool enable_dota = policy.enable_dota_binary_patches;
+    if (!enable_netsock && !enable_dota)
+        return;
+
+    GetCoordinator().Schedule(app_id, enable_netsock, enable_dota);
 }
 
-void ShutdownRuntimePatches(bool process_terminating) noexcept {
-    GetCoordinator().Shutdown(process_terminating);
+void ShutdownRuntimePatches(bool avoid_thread_join) noexcept {
+    GetCoordinator().Shutdown(avoid_thread_join);
 }
 
 } // namespace patches

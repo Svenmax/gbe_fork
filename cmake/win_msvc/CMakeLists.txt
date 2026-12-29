@@ -73,9 +73,10 @@ set(GBE_COMMON_DEFINES
     CURL_STATICLIB
     CONTROLLER_SUPPORT
     "EMU_BUILD_STRING=${EMU_BUILD_STRING}"
-    NDEBUG
+    $<$<CONFIG:Release>:NDEBUG>
     $<$<CONFIG:Release>:EMU_RELEASE_BUILD>
     $<$<CONFIG:Debug>:DEBUG>
+    $<$<CONFIG:Debug>:_ITERATOR_DEBUG_LEVEL=0>
 )
 
 file(GLOB_RECURSE GBE_DLL_SRCS CONFIGURE_DEPENDS
@@ -202,7 +203,7 @@ target_compile_definitions(api_experimental PRIVATE
 target_link_libraries(api_experimental PRIVATE ${GBE_OVERLAY_STATIC_LIBS} ${GBE_DEPS_STATIC_LIBS} ${GBE_WIN_SYS_LIBS})
 target_link_options(api_experimental PRIVATE /DELAYLOAD:XINPUT9_1_0.dll)
 
-# 3. steamclient_experimental -> experimental/x64/steamclient64.dll
+# 3. steamclient_experimental -> steamclient_experimental/steamclient64.dll
 set(GBE_STEAMCLIENT_SRCS ${GBE_DLL_SRCS})
 list(FILTER GBE_STEAMCLIENT_SRCS EXCLUDE REGEX ".*/dll/flat\\.cpp$")
 add_library(steamclient_experimental SHARED
@@ -216,9 +217,9 @@ add_library(steamclient_experimental SHARED
 set_target_properties(steamclient_experimental PROPERTIES
     OUTPUT_NAME "steamclient64"
     PREFIX ""
-    RUNTIME_OUTPUT_DIRECTORY "${GBE_ROOT}/build/win/msvc/$<LOWER_CASE:$<CONFIG>>/experimental/x64"
-    LIBRARY_OUTPUT_DIRECTORY "${GBE_ROOT}/build/win/msvc/$<LOWER_CASE:$<CONFIG>>/experimental/x64"
-    ARCHIVE_OUTPUT_DIRECTORY "${GBE_ROOT}/build/win/msvc/$<LOWER_CASE:$<CONFIG>>/experimental/x64"
+    RUNTIME_OUTPUT_DIRECTORY "${GBE_ROOT}/build/win/msvc/$<LOWER_CASE:$<CONFIG>>/steamclient_experimental"
+    LIBRARY_OUTPUT_DIRECTORY "${GBE_ROOT}/build/win/msvc/$<LOWER_CASE:$<CONFIG>>/steamclient_experimental"
+    ARCHIVE_OUTPUT_DIRECTORY "${GBE_ROOT}/build/win/msvc/$<LOWER_CASE:$<CONFIG>>/steamclient_experimental"
 )
 target_include_directories(steamclient_experimental PRIVATE ${GBE_COMMON_INCLUDES} ${GBE_OVERLAY_INCLUDES})
 target_compile_definitions(steamclient_experimental PRIVATE
@@ -250,3 +251,26 @@ set_target_properties(test_gc_refactor PROPERTIES
 target_include_directories(test_gc_refactor PRIVATE "${GBE_ROOT}/dll" "${GBE_ROOT}/sdk" "${GBE_ROOT}/helpers")
 target_compile_definitions(test_gc_refactor PRIVATE GBE_NO_PROTOBUF _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
 target_link_libraries(test_gc_refactor PRIVATE psapi.lib kernel32.lib)
+
+# 5. test_gc_proto -> test_gc_proto_x64.exe (Protobuf-enabled GC protocol & SO builder tests)
+add_executable(test_gc_proto
+    "${GBE_ROOT}/dll/diag/gbe_diag_log.cpp"
+    "${GBE_ROOT}/dll/diag/gc_packet_recorder.cpp"
+    "${GBE_ROOT}/dll/gc_common/gc_wire_envelope.cpp"
+    "${GBE_ROOT}/dll/gc_common/vpk_vdf_reader.cpp"
+    "${GBE_ROOT}/dll/dota2/econ_unlock_items.cpp"
+    "${GBE_ROOT}/dll/dota2/dota_session_hub.cpp"
+    "${GBE_ROOT}/dll/dota2/dota_capture_templates.cpp"
+    "${GBE_ROOT}/dll/dota2/dota_proto_wire_patchers.cpp"
+    "${GBE_ROOT}/dll/dota2/dota_lobby_so_builders.cpp"
+    "${GBE_ROOT}/dll/dota2/dota_welcome_proto_builders.cpp"
+    "${GBE_ROOT}/tests/gc_refactor/test_gc_proto.cpp"
+    $<TARGET_OBJECTS:gbe_proto_objs>
+)
+set_target_properties(test_gc_proto PROPERTIES
+    OUTPUT_NAME "test_gc_proto_x64"
+    RUNTIME_OUTPUT_DIRECTORY "${GBE_ROOT}/build/win/msvc/$<LOWER_CASE:$<CONFIG>>/tests/gc_refactor"
+)
+target_include_directories(test_gc_proto PRIVATE ${GBE_COMMON_INCLUDES})
+target_compile_definitions(test_gc_proto PRIVATE ${GBE_COMMON_DEFINES})
+target_link_libraries(test_gc_proto PRIVATE ${GBE_PROTO_ABSL_LIBS} psapi.lib ws2_32.lib advapi32.lib bcrypt.lib dbghelp.lib kernel32.lib)

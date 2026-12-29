@@ -137,6 +137,27 @@ bool DotaGcCoordinator::HandlePracticeLobbyCreateRequest(
     return true;
 }
 
+namespace {
+
+uint32 CountActiveLobbyPlayers(const DotaLobbyState &lobby) noexcept {
+    uint32 count = 0u;
+    bool counted_owner = false;
+    for (const auto &m : lobby.members) {
+        if (m.steam_id == 0ull)
+            continue;
+        ++count;
+        if (m.steam_id == lobby.owner_steam_id)
+            counted_owner = true;
+    }
+    if (!counted_owner && lobby.owner_steam_id != 0ull)
+        ++count;
+    return count > 0u ? count : 1u;
+}
+
+constexpr uint32 kDotaJoinResultIncorrectPassword = 6u;
+
+} // namespace
+
 bool DotaGcCoordinator::HandleLobbyListRequest(
     const gc::GcDeliveryContext &delivery,
     bool has_request_job,
@@ -172,7 +193,7 @@ bool DotaGcCoordinator::HandleLobbyListRequest(
             snapshot.game_mode,
             snapshot.server_region,
             !snapshot.pass_key.empty(),
-            1u,
+            CountActiveLobbyPlayers(snapshot),
             10u,
             snapshot.lan_host_ping_location));
     }
@@ -214,7 +235,7 @@ bool DotaGcCoordinator::HandleFriendPracticeLobbyListRequest(const gc::GcDeliver
             snapshot.game_mode,
             snapshot.server_region,
             !snapshot.pass_key.empty(),
-            1u,
+            CountActiveLobbyPlayers(snapshot),
             10u,
             snapshot.lan_host_ping_location));
     }
@@ -248,6 +269,21 @@ bool DotaGcCoordinator::HandlePracticeLobbyJoinRequest(
     DotaLobbyState matched_lobby{};
     const bool matched_generic_lobby = request.has_lobby_id && request.lobby_id != 0 &&
         FindGenericLobbyByDotaLobbyId(request.lobby_id, matched_generic_lobby_id, &matched_lobby, "7044_join");
+
+    // Enforce pass_key on manual lobby joins (send_join_response == true); invite acceptance (4513) bypasses pass_key.
+    if (send_join_response && matched_generic_lobby && !matched_lobby.pass_key.empty() &&
+        request.pass_key != matched_lobby.pass_key) {
+        GBE_GC_DebugLog(
+            "GC_DOTA_LOBBY",
+            "[LOBBY] Rejecting 7044 join for password-protected lobby=%llu (incorrect pass_key)",
+            static_cast<unsigned long long>(matched_lobby.lobby_id));
+        std::string reject_7113;
+        if (GBE_BuildDotaPracticeLobbyJoinResponsePayload(
+                has_request_job, request_job_id, kDotaJoinResultIncorrectPassword, reject_7113)) {
+            SendGcPacket(delivery, GBE_kDotaPracticeLobbyJoinResponse, reject_7113);
+        }
+        return true;
+    }
 
     const uint64 local_steam_id = LocalSteamId64();
     const uint32 local_account_id = LocalAccountId();
@@ -311,7 +347,7 @@ bool DotaGcCoordinator::HandlePracticeLobbyJoinRequest(
             local_member.name = local_name;
             GBE_UpsertDotaLobbyMember(s.members, local_member);
 
-            if (request.has_pass_key)
+            if (!matched_generic_lobby && request.has_pass_key)
                 s.pass_key = request.pass_key;
         },
         /*allow_client_override=*/true);
@@ -639,7 +675,8 @@ bool DotaGcCoordinator::HandleGameMatchSignOutRequest(
     const uint64 lobby_id = lobby.lobby_id;
     const uint64 match_id = lobby.match_id;
     const uint32 game_start_time = lobby.game_start_time;
-    const uint32 duration = game_start_time != 0u ? static_cast<uint32>(std::time(nullptr)) - game_start_time : 0u;
+    const uint32 now_ts = static_cast<uint32>(std::time(nullptr));
+    const uint32 duration = (game_start_time != 0u && now_ts > game_start_time) ? (now_ts - game_start_time) : 0u;
 
     std::string response_7005;
     if (!GBE_BuildDotaGameMatchSignOutResponsePayload(match_id, duration, has_request_job, request_job_id, response_7005))
@@ -1020,17 +1057,39 @@ bool DotaGcCoordinator::HandleSpectateFriendGameRequest(
 {
     gamecoordinator::dota::CMsgSpectateFriendGame req_proto;
     (void)req_proto.ParseFromArray(request_body.data(), static_cast<int>(request_body.size()));
+    const uint64 target_friend_sid = req_proto.steam_id();
+
+    auto lobby_contains_player = [](const DotaLobbyState &lob, uint64 sid) noexcept -> bool {
+        if (sid == 0ull)
+            return true;
+        if (lob.owner_steam_id == sid)
+            return true;
+        for (const auto &m : lob.members) {
+            if (m.steam_id == sid)
+                return true;
+        }
+        return false;
+    };
 
     uint64 spectate_server_steamid = 0;
     const DotaLobbyState shared = CurrentLobby();
-    if (shared.valid && shared.server_id != 0) {
+    if (shared.valid && shared.active && shared.server_id != 0 && lobby_contains_player(shared, target_friend_sid)) {
         spectate_server_steamid = shared.server_id;
     } else {
         const std::vector<DotaLobbyState> snapshots = GetGenericLobbySnapshots("7073_spectate_friend");
         for (const auto &snap : snapshots) {
-            if (snap.game_state >= 1u && snap.server_id != 0) {
+            if (snap.active && snap.game_state >= 1u && snap.server_id != 0 &&
+                lobby_contains_player(snap, target_friend_sid)) {
                 spectate_server_steamid = snap.server_id;
                 break;
+            }
+        }
+        if (spectate_server_steamid == 0) {
+            for (const auto &snap : snapshots) {
+                if (snap.active && snap.game_state >= 1u && snap.server_id != 0) {
+                    spectate_server_steamid = snap.server_id;
+                    break;
+                }
             }
         }
     }
@@ -1052,44 +1111,68 @@ bool DotaGcCoordinator::HandleWatchGameRequest(
 {
     gamecoordinator::dota::CMsgWatchGame req_proto;
     (void)req_proto.ParseFromArray(request_body.data(), static_cast<int>(request_body.size()));
-    const uint64 watch_server_steamid = req_proto.server_steamid();
+    uint64 watch_server_steamid = req_proto.server_steamid();
+    const uint64 requested_lobby_id = req_proto.lobby_id();
 
     uint32 source_tv_addr = 0;
     uint32 source_tv_port = 27020;
+    bool has_explicit_tv_port = false;
     uint64 tv_secret_code = 0;
     std::string connect_str;
 
     const DotaLobbyState shared = CurrentLobby();
-    if (shared.valid && !shared.connect.empty()) {
+    const bool shared_matches =
+        shared.valid && shared.active && !shared.connect.empty() &&
+        ((watch_server_steamid == 0 && requested_lobby_id == 0) ||
+         (watch_server_steamid != 0 && shared.server_id == watch_server_steamid) ||
+         (requested_lobby_id != 0 && shared.lobby_id == requested_lobby_id));
+
+    if (shared_matches) {
         connect_str = shared.connect;
         tv_secret_code = shared.tv_secret_code;
-        if (shared.tv_port != 0)
+        if (watch_server_steamid == 0)
+            watch_server_steamid = shared.server_id;
+        if (shared.tv_port != 0) {
             source_tv_port = shared.tv_port;
+            has_explicit_tv_port = true;
+        }
     } else {
         const std::vector<DotaLobbyState> snapshots = GetGenericLobbySnapshots("7091_watch_game");
+        const DotaLobbyState *chosen = nullptr;
         for (const auto &snap : snapshots) {
-            if (snap.game_state >= 1u && snap.server_id != 0 && !snap.connect.empty()) {
-                connect_str = snap.connect;
-                if (snap.tv_secret_code != 0)
-                    tv_secret_code = snap.tv_secret_code;
-                if (snap.tv_port != 0)
-                    source_tv_port = snap.tv_port;
+            if (!snap.active || snap.game_state < 1u || snap.server_id == 0 || snap.connect.empty())
+                continue;
+            if ((watch_server_steamid != 0 && snap.server_id == watch_server_steamid) ||
+                (requested_lobby_id != 0 && snap.lobby_id == requested_lobby_id)) {
+                chosen = &snap;
                 break;
+            }
+            if (!chosen)
+                chosen = &snap;
+        }
+        if (chosen) {
+            connect_str = chosen->connect;
+            if (watch_server_steamid == 0)
+                watch_server_steamid = chosen->server_id;
+            if (chosen->tv_secret_code != 0)
+                tv_secret_code = chosen->tv_secret_code;
+            if (chosen->tv_port != 0) {
+                source_tv_port = chosen->tv_port;
+                has_explicit_tv_port = true;
             }
         }
     }
 
     if (!connect_str.empty()) {
-        const size_t colon = connect_str.find(':');
-        const std::string ip_str = (colon != std::string::npos) ? connect_str.substr(0, colon) : connect_str;
-        if (colon != std::string::npos && shared.tv_port == 0) {
-            const uint32 game_port = static_cast<uint32>(std::strtoul(connect_str.c_str() + colon + 1, nullptr, 10));
-            if (game_port > 0)
-                source_tv_port = game_port + 5;
-        }
-        unsigned int a = 0, b = 0, c = 0, d = 0;
-        if (std::sscanf(ip_str.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
-            source_tv_addr = (a << 24) | (b << 16) | (c << 8) | d;
+        source_tv_addr = ParseDotaConnectEndpointIPv4(connect_str);
+        if (!has_explicit_tv_port) {
+            const std::string first_ep = GBE_GetDotaPracticeLobbyFirstConnectEndpoint(connect_str);
+            const size_t colon = first_ep.find(':');
+            if (colon != std::string::npos) {
+                const unsigned long game_port = std::strtoul(first_ep.c_str() + colon + 1, nullptr, 10);
+                if (game_port > 0ul && game_port <= 65530ul)
+                    source_tv_port = static_cast<uint32>(game_port + 5ul);
+            }
         }
     }
 

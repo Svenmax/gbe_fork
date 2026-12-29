@@ -20,6 +20,10 @@ struct AppRuntimePolicy {
     bool suppress_auth_ticket_cancel_broadcast{false};
     // Intercept SteamNetworkingSocketsSerialized::SendP2PRendezvous for LAN direct-IP fallback.
     bool intercept_p2p_rendezvous_for_lan{false};
+    // Enable Valve standalone SteamNetworkingSockets LAN auth config/patch supervisor.
+    bool enable_netsock_lan_patch{false};
+    // Enable Dota 2 specific client VAC secure flag & engine2 HLTV relay binary patches.
+    bool enable_dota_binary_patches{false};
 };
 
 // Retrieve runtime policy for a given Steam AppID (centralizes game-specific quirks instead of scattering app_id checks).

@@ -74,31 +74,37 @@ static void get_broadcast_info(uint16 port)
     }
 
     if (ret == NO_ERROR) {
-        for (IP_ADAPTER_ADDRESSES *pAdapter = pAdapterInfo; pAdapter; pAdapter = pAdapter->Next) {
-            if (pAdapter->OperStatus == IfOperStatusUp &&
-                pAdapter->IfType != IF_TYPE_SOFTWARE_LOOPBACK &&
-                pAdapter->FirstUnicastAddress &&
-                pAdapter->FirstUnicastAddress->OnLinkPrefixLength <= 32) {
-                sockaddr_in *addr_ptr = (sockaddr_in *)(pAdapter->FirstUnicastAddress->Address.lpSockaddr);
-                uint32 iface_ip = ntohl(addr_ptr->sin_addr.s_addr);
-                if (is_poison_lan_announce_ipv4(iface_ip)) {
-                    continue;
-                }
+        for (IP_ADAPTER_ADDRESSES *pAdapter = pAdapterInfo; pAdapter && number_broadcasts < MAX_BROADCASTS; pAdapter = pAdapter->Next) {
+            if (pAdapter->OperStatus != IfOperStatusUp || pAdapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
+                continue;
 
-                ULONG prefix = pAdapter->FirstUnicastAddress->OnLinkPrefixLength;
-                uint32 subnet_mask = (prefix == 0) ? 0 : (0xFFFFFFFFu << (32 - prefix));
+            for (IP_ADAPTER_UNICAST_ADDRESS *ua = pAdapter->FirstUnicastAddress;
+                 ua && number_broadcasts < MAX_BROADCASTS;
+                 ua = ua->Next) {
+                if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET)
+                    continue;
+                ULONG prefix = ua->OnLinkPrefixLength;
+                // Skip /31 and /32 point-to-point addresses (e.g. Tailscale /32) to prevent self-broadcast echoes.
+                if (prefix == 0 || prefix >= 31)
+                    continue;
+
+                sockaddr_in *addr_ptr = reinterpret_cast<sockaddr_in *>(ua->Address.lpSockaddr);
+                uint32 iface_ip = ntohl(addr_ptr->sin_addr.s_addr);
+                if (is_poison_lan_announce_ipv4(iface_ip))
+                    continue;
+
+                uint32 subnet_mask = (0xFFFFFFFFu << (32 - prefix));
+                uint32 bcast_host = (iface_ip | ~subnet_mask);
+                if (bcast_host == iface_ip)
+                    continue;
 
                 IP_PORT *ip_port = &broadcasts[number_broadcasts];
-                uint32 broadcast_ip = htonl(iface_ip | ~subnet_mask);
+                uint32 broadcast_ip = htonl(bcast_host);
                 ip_port->ip = broadcast_ip;
                 ip_port->port = port;
                 lower_range_ips[number_broadcasts] = htonl(iface_ip & subnet_mask);
                 upper_range_ips[number_broadcasts] = broadcast_ip;
                 number_broadcasts++;
-
-                if (number_broadcasts >= MAX_BROADCASTS) {
-                    break;
-                }
             }
         }
     }
@@ -166,11 +172,12 @@ static void get_broadcast_info(uint16 port)
             bcast_net = sock4->sin_addr.s_addr;
         }
         // Layer-3 TUN virtual interfaces (EasyTier, WireGuard, Tailscale, n2n) are IFF_POINTOPOINT
-        // and return 0 (or unicast) for SIOCGIFBRDADDR; compute subnet broadcast (iface_ip | ~mask) like Windows.
-        if ((bcast_net == 0 || ntohl(bcast_net) == iface_ip) && mask_host != 0xFFFFFFFFu) {
+        // and return 0 (or unicast) for SIOCGIFBRDADDR; compute subnet broadcast (iface_ip | ~mask)
+        // only when subnet prefix < /31 so /32 mesh NICs never self-echo UDP broadcasts.
+        if ((bcast_net == 0 || ntohl(bcast_net) == iface_ip) && mask_host < 0xFFFFFFFEu) {
             bcast_net = htonl(iface_ip | ~mask_host);
         }
-        if (bcast_net == 0) {
+        if (bcast_net == 0 || ntohl(bcast_net) == iface_ip) {
             continue;
         }
 
@@ -660,6 +667,24 @@ struct Connection *Networking::find_connection(CSteamID search_id, uint32 appid)
     return nullptr;
 }
 
+struct Connection *Networking::find_exact_appid_connection(CSteamID search_id, uint32 exact_appid)
+{
+    auto conn = std::find_if(connections.begin(), connections.end(), [&search_id, exact_appid](struct Connection const& conn) {
+        if (conn.appid != exact_appid) return false;
+
+        for (const auto &id : conn.ids) {
+            if (search_id == id) return true;
+        }
+
+        return false;
+    });
+
+    if (connections.end() != conn)
+        return &(*conn);
+
+    return nullptr;
+}
+
 bool Networking::add_id_connection(struct Connection *connection, CSteamID steam_id)
 {
     if (!connection) return false;
@@ -722,26 +747,33 @@ bool Networking::handle_announce(Common_Message *msg, IP_PORT ip_port)
             const uint32 candidate_ip = ntohl(msg->announce().peers(i).ip());
             if (!is_poison_lan_announce_ipv4(candidate_ip)) {
                 bool remote_verified_now = false;
+                const uint32 cur_own = own_ip.load(std::memory_order_relaxed);
+                // Probe non-blocking primary local IP outside g_peer_own_ip_mutex only when needed.
+                uint32 primary_local_ip = 0u;
+                if (cur_own != candidate_ip && !is_poison_lan_announce_ipv4(cur_own)) {
+                    primary_local_ip = getPrimaryLocalIPv4();
+                }
                 {
                     std::lock_guard<std::mutex> tracker_lock(g_peer_own_ip_mutex);
                     PeerOwnIpTrackerState &tracker = g_peer_own_ip_states[this];
+                    const uint32 latest_own = own_ip.load(std::memory_order_relaxed);
                     if (!is_self_announce) {
                         std::vector<uint32> &per_peer = tracker.peer_reported_own_ips[sender_steam_id.ConvertToUint64()];
                         if (std::find(per_peer.begin(), per_peer.end(), candidate_ip) == per_peer.end()) {
                             per_peer.push_back(candidate_ip);
                         }
-                        if (!tracker.own_ip_remote_verified || is_poison_lan_announce_ipv4(own_ip)) {
-                            own_ip = candidate_ip;
+                        if (!tracker.own_ip_remote_verified || is_poison_lan_announce_ipv4(latest_own)) {
+                            own_ip.store(candidate_ip, std::memory_order_relaxed);
                             tracker.own_ip_remote_verified = true;
-                        } else if (own_ip != candidate_ip && candidate_ip == getPrimaryLocalIPv4()) {
-                            own_ip = candidate_ip;
+                        } else if (latest_own != candidate_ip && candidate_ip == primary_local_ip) {
+                            own_ip.store(candidate_ip, std::memory_order_relaxed);
                         }
                         remote_verified_now = true;
                     } else if (!tracker.own_ip_remote_verified) {
-                        if (is_poison_lan_announce_ipv4(own_ip)) {
-                            own_ip = candidate_ip;
-                        } else if (own_ip != candidate_ip && candidate_ip == getPrimaryLocalIPv4()) {
-                            own_ip = candidate_ip;
+                        if (is_poison_lan_announce_ipv4(latest_own)) {
+                            own_ip.store(candidate_ip, std::memory_order_relaxed);
+                        } else if (latest_own != candidate_ip && candidate_ip == primary_local_ip) {
+                            own_ip.store(candidate_ip, std::memory_order_relaxed);
                         }
                     }
                 }
@@ -1204,16 +1236,54 @@ void Networking::Run()
     }
 
     {
-        auto conn = std::begin(connections);
-        while (conn != std::end(connections)) {
-            if (check_timedout(conn->last_received, USER_TIMEOUT + time_extra)) {
-                if (conn->connected) for (auto &steam_id : conn->ids) run_callback_user(steam_id, false, conn->appid);
-                kill_tcp_socket(conn->tcp_socket_outgoing);
-                kill_tcp_socket(conn->tcp_socket_incoming);
-                conn = connections.erase(conn);
-                PRINT_DEBUG("USER TIMEOUT");
-            } else {
-                ++conn;
+        std::vector<uint64> timed_out_peers;
+        {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            auto conn = std::begin(connections);
+            while (conn != std::end(connections)) {
+                if (check_timedout(conn->last_received, USER_TIMEOUT + time_extra)) {
+                    for (const auto &steam_id : conn->ids) {
+                        timed_out_peers.push_back(steam_id.ConvertToUint64());
+                        if (conn->connected) {
+                            run_callback_user(steam_id, false, conn->appid);
+                        }
+                    }
+                    kill_tcp_socket(conn->tcp_socket_outgoing);
+                    kill_tcp_socket(conn->tcp_socket_incoming);
+                    conn = connections.erase(conn);
+                    PRINT_DEBUG("USER TIMEOUT");
+                } else {
+                    ++conn;
+                }
+            }
+        }
+
+        if (!timed_out_peers.empty()) {
+            std::vector<uint32> rebuilt_verified;
+            bool pruned_any = false;
+            {
+                std::lock_guard<std::mutex> tracker_lock(g_peer_own_ip_mutex);
+                auto net_it = g_peer_own_ip_states.find(this);
+                if (net_it != g_peer_own_ip_states.end()) {
+                    for (uint64 sid : timed_out_peers) {
+                        if (net_it->second.peer_reported_own_ips.erase(sid) > 0)
+                            pruned_any = true;
+                    }
+                    if (pruned_any) {
+                        for (const auto &kv : net_it->second.peer_reported_own_ips) {
+                            for (uint32 ip : kv.second) {
+                                if (!is_poison_lan_announce_ipv4(ip) &&
+                                    std::find(rebuilt_verified.begin(), rebuilt_verified.end(), ip) == rebuilt_verified.end()) {
+                                    rebuilt_verified.push_back(ip);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (pruned_any) {
+                std::lock_guard<std::recursive_mutex> lock(mutex);
+                peer_verified_own_ips = std::move(rebuilt_verified);
             }
         }
     }
@@ -1280,9 +1350,11 @@ bool Networking::sendToIPPort(Common_Message *msg, uint32 ip, uint16 port, bool 
 
 uint32 Networking::getIP(CSteamID id)
 {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
     Connection *conn = find_connection(id, this->appid);
-    if (!conn) {
-        conn = find_connection(id, 0);
+    if (!conn && this->appid != 0) {
+        // Fall back ONLY to pre-AppID handshake connections (conn.appid == 0), never cross-game peers.
+        conn = find_exact_appid_connection(id, 0);
     }
     if (conn) {
         return ntohl(conn->tcp_ip_port.ip);
@@ -1293,7 +1365,11 @@ uint32 Networking::getIP(CSteamID id)
 
 uint16 Networking::getPort(CSteamID id)
 {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
     Connection *conn = find_connection(id, this->appid);
+    if (!conn && this->appid != 0) {
+        conn = find_exact_appid_connection(id, 0);
+    }
     if (conn) {
         return ntohs(conn->tcp_ip_port.port);
     }
@@ -1447,7 +1523,7 @@ void Networking::rmCallback(Callback_Ids id, CSteamID steam_id, void (*message_c
 
 uint32 Networking::getOwnIP()
 {
-    return own_ip;
+    return own_ip.load(std::memory_order_relaxed);
 }
 
 std::vector<uint32> Networking::getPeerVerifiedOwnIPs()
@@ -1456,31 +1532,99 @@ std::vector<uint32> Networking::getPeerVerifiedOwnIPs()
     return peer_verified_own_ips;
 }
 
+uint32 GBE_GetLocalIPv4ForRemoteAddress(uint32 remote_host_order_ip);
+
 uint32 Networking::getPrimaryLocalIPv4()
 {
-    run_at_startup();
-    char host_buf[256]{};
-    if (gethostname(host_buf, sizeof(host_buf) - 1) != 0 || host_buf[0] == '\0')
-        return 0u;
+    static std::mutex s_cache_mtx;
+    static uint32 s_cached_ip = 0u;
+    static std::chrono::steady_clock::time_point s_cached_at{};
 
-    struct addrinfo hints{};
-    hints.ai_family = AF_INET;
-    struct addrinfo *result = nullptr;
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(s_cache_mtx);
+        if (s_cached_at.time_since_epoch().count() != 0 &&
+            std::chrono::duration_cast<std::chrono::seconds>(now - s_cached_at).count() < 15) {
+            return s_cached_ip;
+        }
+    }
+
+    // Non-blocking kernel routing table probes (UDP connect() sends zero packets and never touches DNS).
+    static constexpr uint32 kProbeTargets[] = {
+        0x08080808u, // 8.8.8.8 (default gateway route)
+        0xC0A80101u, // 192.168.1.1
+        0x0A000001u, // 10.0.0.1
+        0xAC100001u, // 172.16.0.1
+    };
     uint32 primary_ip = 0u;
-    if (getaddrinfo(host_buf, nullptr, &hints, &result) == 0 && result) {
-        for (struct addrinfo *res = result; res != nullptr; res = res->ai_next) {
-            if (res->ai_family == AF_INET && res->ai_addr) {
-                const auto *ipv4 = reinterpret_cast<const struct sockaddr_in *>(res->ai_addr);
-                uint32 raw_ip = 0;
-                std::memcpy(&raw_ip, &ipv4->sin_addr, sizeof(raw_ip));
-                const uint32 host_ip = ntohl(raw_ip);
-                if (!is_poison_lan_announce_ipv4(host_ip)) {
-                    primary_ip = host_ip;
-                    break;
+    for (uint32 target : kProbeTargets) {
+        const uint32 routed = GBE_GetLocalIPv4ForRemoteAddress(target);
+        if (!is_poison_lan_announce_ipv4(routed)) {
+            primary_ip = routed;
+            break;
+        }
+    }
+
+    // Offline / no-default-route fallback: inspect local active interfaces directly without DNS/getaddrinfo.
+    if (is_poison_lan_announce_ipv4(primary_ip)) {
+#if defined(STEAM_WIN32)
+        ULONG buf_len = 16384;
+        auto *adapters = static_cast<IP_ADAPTER_ADDRESSES *>(malloc(buf_len));
+        if (adapters) {
+            ULONG rc = GetAdaptersAddresses(AF_INET, 0, nullptr, adapters, &buf_len);
+            if (rc == ERROR_BUFFER_OVERFLOW) {
+                free(adapters);
+                adapters = static_cast<IP_ADAPTER_ADDRESSES *>(malloc(buf_len));
+                if (adapters) {
+                    rc = GetAdaptersAddresses(AF_INET, 0, nullptr, adapters, &buf_len);
                 }
             }
+            if (rc == NO_ERROR && adapters) {
+                for (auto *ad = adapters; ad && primary_ip == 0u; ad = ad->Next) {
+                    if (ad->OperStatus != IfOperStatusUp || ad->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
+                        continue;
+                    for (auto *ua = ad->FirstUnicastAddress; ua; ua = ua->Next) {
+                        if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET)
+                            continue;
+                        const uint32 ip = ntohl(reinterpret_cast<sockaddr_in *>(ua->Address.lpSockaddr)->sin_addr.s_addr);
+                        if (!is_poison_lan_announce_ipv4(ip)) {
+                            primary_ip = ip;
+                            break;
+                        }
+                    }
+                }
+            }
+            free(adapters);
         }
-        freeaddrinfo(result);
+#elif defined(__linux__)
+        sock_t sock = socket(AF_INET, SOCK_DGRAM, 0);
+        if (sock >= 0) {
+            struct ifreq ifaces[MAX_BROADCASTS]{};
+            struct ifconf ifc{};
+            ifc.ifc_buf = reinterpret_cast<char *>(ifaces);
+            ifc.ifc_len = sizeof(ifaces);
+            if (ioctl(sock, SIOCGIFCONF, &ifc) == 0) {
+                const int cnt = ifc.ifc_len / static_cast<int>(sizeof(struct ifreq));
+                for (int i = 0; i < cnt; ++i) {
+                    struct ifreq req = ifaces[i];
+                    if (ioctl(sock, SIOCGIFADDR, &req) == 0 && req.ifr_addr.sa_family == AF_INET) {
+                        const uint32 ip = ntohl(reinterpret_cast<const sockaddr_in *>(&req.ifr_addr)->sin_addr.s_addr);
+                        if (!is_poison_lan_announce_ipv4(ip)) {
+                            primary_ip = ip;
+                            break;
+                        }
+                    }
+                }
+            }
+            close(sock);
+        }
+#endif
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(s_cache_mtx);
+        s_cached_ip = primary_ip;
+        s_cached_at = now;
     }
     return primary_ip;
 }

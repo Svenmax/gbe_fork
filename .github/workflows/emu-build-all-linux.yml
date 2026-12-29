@@ -31,7 +31,7 @@ jobs:
     needs: ["deps"]
     runs-on: "ubuntu-24.04"
     if: ${{ !cancelled() }}
-    continue-on-error: true
+    continue-on-error: ${{ !startsWith(matrix.prj, 'test_gc_') }}
 
     strategy:
       fail-fast: false
@@ -48,9 +48,16 @@ jobs:
             "tool_generate_interfaces",
             # tests
             "test_gamepad_linux",
+            "test_gc_refactor",
+            "test_gc_proto",
           ]
         arch: ["x64", "x86"]
         cfg: ["debug", "release"]
+        exclude:
+          - prj: test_gc_refactor
+            arch: x86
+          - prj: test_gc_proto
+            arch: x86
 
     steps:
       # clone branch
@@ -118,6 +125,14 @@ jobs:
           make -n -j ${{ env.MAX_PARALLEL_JOBS }} config=${{ matrix.cfg }}_${{ matrix.arch }} ${{ matrix.prj }}
           echo "actual run..."
           make -j ${{ env.MAX_PARALLEL_JOBS }} config=${{ matrix.cfg }}_${{ matrix.arch }} ${{ matrix.prj }}
+
+      # execute GC unit/proto test targets
+      - name: "Run GC unit and proto tests"
+        if: ${{ startsWith(matrix.prj, 'test_gc_') }}
+        shell: "bash"
+        working-directory: "${{ github.workspace }}"
+        run: |
+          ./build/linux/${{ env.PREMAKE_ACTION }}/${{ matrix.cfg }}/tests/gc_refactor/${{ matrix.prj }}_${{ matrix.arch }}
 
       # upload artifact/package to github Actions
       - name: "Upload target package"

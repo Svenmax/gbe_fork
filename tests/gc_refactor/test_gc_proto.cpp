@@ -1,0 +1,529 @@
+/* Protobuf-enabled integration tests for Dota 2 GC wire/SO builders, templates & packet recorder */
+
+#include "diag/gbe_diag_log.h"
+#include "diag/gc_packet_recorder.h"
+#include "gc_common/gc_wire_envelope.h"
+#include "dota2/dota_capture_templates.h"
+#include "dota2/dota_session_hub.h"
+#include "dota2/dota_so_proto_builders.h"
+#include "dll/steam_game_coordinator.h"
+#include "dll/dll.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include <steammessages.pb.h>
+#include <tf2/base_gcmessages.pb.h>
+#include <tf2/econ_gcmessages.pb.h>
+#include <tf2/gcsdk_gcmessages.pb.h>
+#include <tf2/gcsystemmsgs.pb.h>
+#include <dota/dota_gcmessages.pb.h>
+
+#if defined(_WIN32) && !defined(__WINDOWS__)
+#define __WINDOWS__ 1
+#endif
+
+// Minimal standalone link stubs so SO/proto builders run headlessly without initializing full Steam_Client.
+std::string get_full_program_path() {
+    return "./";
+}
+
+Steam_Client *get_steam_client() {
+    return nullptr;
+}
+
+const char *Steam_Friends::GetFriendPersonaName(CSteamID) {
+    return "";
+}
+
+const char *Steam_Matchmaking::GetLobbyMemberData(CSteamID, CSteamID, const char *) {
+    return "";
+}
+
+namespace {
+struct CapturedGcPush {
+    uint32 msg_type{};
+    std::string body;
+};
+thread_local std::vector<CapturedGcPush> g_captured_gc_pushes;
+} // namespace
+
+void Steam_Game_Coordinator::push_incoming_now(uint32 msg_type, const std::string &message, std::function<void()>) {
+    g_captured_gc_pushes.push_back(CapturedGcPush{msg_type, message});
+}
+
+void Steam_Game_Coordinator::push_incoming(uint32 msg_type, const std::string &message, double, std::function<void()>) {
+    g_captured_gc_pushes.push_back(CapturedGcPush{msg_type, message});
+}
+
+std::string Steam_Game_Coordinator::item_to_gcprotobuf(const Econ_Item &item, CSteamID steam_id) {
+    gamecoordinator::tf2::CSOEconItem proto;
+    proto.set_id(item.id);
+    proto.set_account_id(steam_id.GetAccountID());
+    proto.set_def_index(item.def);
+    proto.set_inventory(item.inv_pos);
+    proto.set_quantity(item.quantity == 0 ? 1u : item.quantity);
+    proto.set_level(item.level);
+    proto.set_quality(item.quality);
+    proto.set_flags(item.flags);
+    proto.set_origin(item.origin);
+    proto.set_style(item.style);
+    for (const auto &[cls, slot] : item.equip_states) {
+        auto *eq = proto.add_equipped_state();
+        eq->set_new_class(cls);
+        eq->set_new_slot(slot);
+    }
+    return proto.SerializeAsString();
+}
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK_TRUE(expr) \
+    do { \
+        if (!(expr)) { \
+            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+            ++g_failures; \
+        } \
+    } while (0)
+
+#define CHECK_EQ(a, b) \
+    do { \
+        const auto _va = (a); \
+        const auto _vb = (b); \
+        if (!(_va == _vb)) { \
+            std::fprintf(stderr, "[FAIL] %s:%d: %s != %s\n", __FILE__, __LINE__, #a, #b); \
+            ++g_failures; \
+        } \
+    } while (0)
+
+bool StripDirectGcHeader(const std::string &payload, uint32 expected_emsg, CMsgProtoBufHeader &out_hdr, std::string &out_body) {
+    if (payload.size() < sizeof(ProtoBufMsgHeader_t))
+        return false;
+    ProtoBufMsgHeader_t hdr{};
+    std::memcpy(&hdr, payload.data(), sizeof(hdr));
+    if (GBE_GC_MaskedEMsg(hdr.m_EMsgFlagged) != expected_emsg)
+        return false;
+    if (hdr.m_cubProtoBufExtHdr > payload.size() - sizeof(hdr))
+        return false;
+    out_hdr.Clear();
+    if (hdr.m_cubProtoBufExtHdr > 0 &&
+        !out_hdr.ParseFromArray(payload.data() + sizeof(hdr), static_cast<int>(hdr.m_cubProtoBufExtHdr))) {
+        return false;
+    }
+    const size_t body_off = sizeof(hdr) + hdr.m_cubProtoBufExtHdr;
+    out_body.assign(payload.data() + body_off, payload.size() - body_off);
+    return true;
+}
+
+void TestWrappedWelcomeHandshakeAndVariableWidthVersions() {
+    constexpr uint64 kPlayerSteamId = 76561198085123456ULL;
+    constexpr uint32 kPlayerAccountId = 124857728u;
+    constexpr uint64 kSourceJobId = 0x1122334455667788ULL;
+
+    // Test 1-byte (<128), 2-byte (6763), and 3-byte (>=16384) client version varints!
+    for (uint32 client_version : {50u, 6763u, 20000u}) {
+        CMsgProtoBufHeader inner_req_hdr;
+        inner_req_hdr.set_client_steam_id(kPlayerSteamId);
+        inner_req_hdr.set_job_id_source(kSourceJobId); // field 10 (fixed64)
+        const std::string inner_hdr_bytes = inner_req_hdr.SerializeAsString();
+
+        gamecoordinator::tf2::CMsgClientHello hello_body;
+        hello_body.set_version(client_version);
+        const std::string hello_body_bytes = hello_body.SerializeAsString();
+
+        std::string inner_4006;
+        gbe::gc::AppendFixed32LE(inner_4006, GBE_kEMsgGCClientHello | GBE_kProtoMask);
+        gbe::gc::AppendFixed32LE(inner_4006, static_cast<uint32_t>(inner_hdr_bytes.size()));
+        inner_4006.append(inner_hdr_bytes);
+        inner_4006.append(hello_body_bytes);
+
+        std::string outer_hdr;
+        gbe::gc::AppendProtoFixed64(outer_hdr, 1u, kPlayerSteamId);
+        gbe::gc::AppendProtoVarInt(outer_hdr, 2u, 0x2468ACEu);
+
+        std::string outer_body;
+        gbe::gc::AppendProtoVarInt(outer_body, 1u, GBE_kDotaAppId);
+        gbe::gc::AppendProtoVarInt(outer_body, 2u, GBE_kEMsgGCClientHello | GBE_kProtoMask);
+        gbe::gc::AppendProtoString(outer_body, 3u, inner_4006);
+
+        std::string wrapped_5452;
+        gbe::gc::AppendFixed32LE(wrapped_5452, GBE_kEMsgClientToGC | GBE_kProtoMask);
+        gbe::gc::AppendFixed32LE(wrapped_5452, static_cast<uint32_t>(outer_hdr.size()));
+        wrapped_5452.append(outer_hdr);
+        wrapped_5452.append(outer_body);
+
+        GBE_DotaHelloContext ctx{};
+        CHECK_TRUE(GBE_ExtractDotaHelloContext(wrapped_5452.data(), static_cast<uint32>(wrapped_5452.size()), ctx));
+        CHECK_TRUE(ctx.valid);
+        CHECK_EQ(ctx.version, client_version);
+        CHECK_TRUE(ctx.has_source_job);
+        CHECK_EQ(ctx.source_job_id, kSourceJobId);
+
+        std::string wrapped_welcome;
+        CHECK_TRUE(GBE_BuildDotaClientWelcome(kPlayerSteamId, GBE_kDotaAppId, kPlayerAccountId, ctx, wrapped_welcome));
+
+        std::string inner_4004;
+        CHECK_TRUE(gbe::gc::ExtractWrappedClientFromGcPayload(wrapped_welcome, GBE_kEMsgGCClientWelcome, inner_4004));
+
+        CMsgProtoBufHeader resp_hdr;
+        std::string welcome_body_bytes;
+        CHECK_TRUE(StripDirectGcHeader(inner_4004, GBE_kEMsgGCClientWelcome, resp_hdr, welcome_body_bytes));
+        // Critical regression check: job_id_target MUST be field 11 fixed64 (0x59) parseable by CMsgProtoBufHeader!
+        CHECK_TRUE(resp_hdr.has_job_id_target());
+        CHECK_EQ(resp_hdr.job_id_target(), kSourceJobId);
+
+        // Verify rewritten version and account-bound SO cache (owner_soid.id == kPlayerSteamId, 2002/2012 account_id)
+        uint64 parsed_welcome_version = 0;
+        const auto *wb = reinterpret_cast<const uint8 *>(welcome_body_bytes.data());
+        CHECK_TRUE(GBE_ExtractProtoFieldUint64(
+            wb, welcome_body_bytes.size(), GBE_FindProtoField(wb, welcome_body_bytes.size(), 1u), parsed_welcome_version));
+        CHECK_EQ(parsed_welcome_version, static_cast<uint64>(client_version));
+
+        std::string cache_raw;
+        CHECK_TRUE(GBE_ExtractProtoFieldBytes(
+            wb, welcome_body_bytes.size(), GBE_FindProtoField(wb, welcome_body_bytes.size(), 3u), cache_raw));
+        gamecoordinator::tf2::CMsgSOCacheSubscribed cache;
+        CHECK_TRUE(cache.ParseFromString(cache_raw));
+        CHECK_TRUE(cache.has_owner_soid());
+        CHECK_EQ(cache.owner_soid().id(), kPlayerSteamId);
+    }
+}
+
+void TestConnectedPlayers7034RepeatedAndSignedLead() {
+    constexpr uint64 kP1 = 76561198000000001ULL;
+    constexpr uint64 kP2 = 76561198000000002ULL;
+    constexpr uint64 kP3 = 76561198000000003ULL;
+    constexpr uint64 kP4 = 76561198000000004ULL;
+
+    gamecoordinator::dota::CMsgConnectedPlayers req;
+    req.set_game_state(5u);
+    req.set_send_reason(2u);
+    req.set_first_blood_happened(true);
+    req.set_radiant_kills(8u);
+    req.set_dire_kills(14u);
+    req.set_radiant_lead(-4250); // Negative signed int32 lead when Dire leads!
+    req.set_building_state(0x1234u);
+
+    auto add_cp = [&](uint64 sid, uint32 hero) {
+        auto *p = req.add_connected_players();
+        p->set_steam_id(sid);
+        p->set_hero_id(hero);
+    };
+    add_cp(kP1, 1u);
+    add_cp(kP2, 74u);
+    add_cp(kP3, 138u);
+
+    auto *dp = req.add_disconnected_players();
+    dp->set_steam_id(kP4);
+    dp->mutable_leaver_state()->set_lobby_state(2u);
+    dp->mutable_leaver_state()->set_game_state(5u);
+
+    auto add_draft = [&](uint64 sid, uint32 team, uint32 slot0) {
+        auto *d = req.add_drafts();
+        d->set_steam_id(sid);
+        d->set_player_team(team);
+        d->set_team_slot(slot0);
+    };
+    add_draft(kP1, 0u, 0u);
+    add_draft(kP2, 0u, 1u);
+    add_draft(kP3, 1u, 0u);
+
+    const std::string req_bytes = req.SerializeAsString();
+    const GBE_Dota7034RequestShape shape = GBE_ParseDota7034RequestShape(
+        reinterpret_cast<const uint8 *>(req_bytes.data()), req_bytes.size());
+
+    CHECK_TRUE(shape.has_radiant_lead);
+    CHECK_EQ(shape.radiant_lead, -4250);
+    CHECK_EQ(shape.connected_players.size(), static_cast<size_t>(3));
+    CHECK_EQ(shape.connected_players[2].steam_id, kP3);
+    CHECK_EQ(shape.connected_players[2].hero_id, 138u);
+    CHECK_EQ(shape.disconnected_players.size(), static_cast<size_t>(1));
+    CHECK_EQ(shape.disconnected_players[0].steam_id, kP4);
+    CHECK_EQ(shape.drafts.size(), static_cast<size_t>(3));
+
+    std::vector<GBE_DotaLobbyMemberState> members(4);
+    members[0].steam_id = kP1; members[0].team = 0u; members[0].slot = 1u; members[0].hero_id = 1u; members[0].connected = true;
+    members[1].steam_id = kP2; members[1].team = 0u; members[1].slot = 2u; members[1].hero_id = 74u; members[1].connected = true;
+    members[2].steam_id = kP3; members[2].team = 1u; members[2].slot = 1u; members[2].hero_id = 138u; members[2].connected = true;
+    members[3].steam_id = kP4; members[3].team = 1u; members[3].slot = 2u; members[3].hero_id = 44u; members[3].connected = false;
+
+    std::string resp_payload;
+    CHECK_TRUE(GBE_BuildDota7034ConnectedPlayersResponsePayload(
+        kP1, 2u, 5u, 0u, 1u, members, shape, true, 0x77ULL, resp_payload));
+
+    CMsgProtoBufHeader resp_hdr;
+    std::string resp_body;
+    CHECK_TRUE(StripDirectGcHeader(resp_payload, 7034u, resp_hdr, resp_body));
+    CHECK_EQ(resp_hdr.job_id_target(), 0x77ULL);
+
+    gamecoordinator::dota::CMsgConnectedPlayers parsed_resp;
+    CHECK_TRUE(parsed_resp.ParseFromString(resp_body));
+    CHECK_EQ(parsed_resp.connected_players_size(), 3);
+    CHECK_EQ(parsed_resp.disconnected_players_size(), 1);
+    CHECK_EQ(parsed_resp.drafts_size(), 3);
+    CHECK_EQ(parsed_resp.radiant_lead(), -4250);
+}
+
+void TestPracticeLobbySoBuildersInGameAndMemberEquality() {
+    // 1. GBE_DotaLobbyMembersEqual must detect leaver_status transitions (e.g. DISCONNECTED=1 -> ABANDONED=5)!
+    GBE_DotaLobbyMemberState m1{};
+    m1.steam_id = 76561198000000001ULL;
+    m1.account_id = 40000001u;
+    m1.leaver_status = 1u;
+    GBE_DotaLobbyMemberState m2 = m1;
+    CHECK_TRUE(GBE_DotaLobbyMembersEqual({m1}, {m2}));
+    m2.leaver_status = 5u;
+    CHECK_TRUE(!GBE_DotaLobbyMembersEqual({m1}, {m2}));
+
+    // 2. In-game (state=2, game_state=4) with extra_startup_account_id=0 and owner_connected=false:
+    //    - object_2016 MUST still include Battle Pass event_points (field 3) for owner_account_id
+    //    - object_2004 MUST mark disconnected owner with leaver_status=1 (field 16) and preserve broadcast channel (field 58)
+    gbe::dota::DotaLobbyState lobby{};
+    lobby.valid = true;
+    lobby.active = true;
+    lobby.lobby_id = GBE_GenerateDotaLobbyId();
+    lobby.owner_steam_id = 76561198000000001ULL;
+    lobby.owner_account_id = CSteamID(static_cast<uint64>(lobby.owner_steam_id)).GetAccountID();
+    lobby.owner_name = "HostPlayer";
+    lobby.owner_team = 0u;
+    lobby.owner_slot = 1u;
+    lobby.owner_hero_id = 74u;
+    lobby.owner_connected = false; // Host temporarily disconnected in-game!
+    lobby.state = 2u;
+    lobby.game_state = 4u;
+    lobby.match_id = GBE_GenerateDotaMatchId();
+    lobby.server_id = 0x01400001C0A8010AULL;
+    lobby.connect = "192.168.1.10:27015";
+    lobby.room_name = "LAN Test";
+    lobby.game_mode = 1u;
+    lobby.lan = true;
+    lobby.has_broadcast_channel = true;
+    lobby.broadcast_channel_id = 2u;
+    lobby.broadcast_description = "Caster";
+
+    GBE_DotaLobbyMemberState host_m{};
+    host_m.steam_id = lobby.owner_steam_id;
+    host_m.account_id = lobby.owner_account_id;
+    host_m.team = 0u;
+    host_m.slot = 1u;
+    host_m.hero_id = 74u;
+    host_m.connected = false;
+    host_m.name = "HostPlayer";
+
+    GBE_DotaLobbyMemberState guest_m{};
+    guest_m.steam_id = 76561198000000002ULL;
+    guest_m.account_id = CSteamID(static_cast<uint64>(guest_m.steam_id)).GetAccountID();
+    guest_m.team = 1u;
+    guest_m.slot = 1u;
+    guest_m.hero_id = 1u;
+    guest_m.connected = true;
+    guest_m.name = "GuestPlayer";
+    lobby.members = {host_m, guest_m};
+
+    std::string obj_2015, obj_2016, obj_2004, obj_2014;
+    GBE_BuildDotaPracticeLobbySOObjectData(
+        lobby, "HostPlayer", /*extra_startup_account_id=*/0u, obj_2015, obj_2016, obj_2004, obj_2014);
+
+    // Verify object_2016 has field 3 (event_points) populated despite extra_startup_account_id == 0!
+    const auto *b2016 = reinterpret_cast<const uint8 *>(obj_2016.data());
+    CHECK_TRUE(GBE_FindProtoField(b2016, obj_2016.size(), 3u).found);
+
+    // Verify object_2004 has broadcast_channel (field 58) and owner member (field 120) has field 16 == 1 (DISCONNECTED)
+    const auto *b2004 = reinterpret_cast<const uint8 *>(obj_2004.data());
+    CHECK_TRUE(GBE_FindProtoField(b2004, obj_2004.size(), 58u).found);
+    std::string first_member_2004;
+    CHECK_TRUE(GBE_ExtractProtoFieldBytes(
+        b2004, obj_2004.size(), GBE_FindProtoField(b2004, obj_2004.size(), 120u), first_member_2004));
+    uint32 owner_leaver = 0;
+    CHECK_TRUE(GBE_ExtractProtoFieldUint32(
+        reinterpret_cast<const uint8 *>(first_member_2004.data()),
+        first_member_2004.size(),
+        GBE_FindProtoField(reinterpret_cast<const uint8 *>(first_member_2004.data()), first_member_2004.size(), 16u),
+        owner_leaver));
+    CHECK_EQ(owner_leaver, 1u);
+
+    // Verify GBE_BuildDotaPracticeLobbyDetailsUpdatePayload builds valid CMsgSOMultipleObjects in one pass
+    std::string msg_26;
+    CHECK_TRUE(GBE_BuildDotaPracticeLobbyDetailsUpdatePayload(lobby, "HostPlayer", msg_26));
+    CMsgProtoBufHeader hdr_26;
+    std::string body_26;
+    CHECK_TRUE(StripDirectGcHeader(msg_26, GBE_kDotaPracticeLobbyDetailsUpdate, hdr_26, body_26));
+    gamecoordinator::tf2::CMsgSOMultipleObjects so_26;
+    CHECK_TRUE(so_26.ParseFromString(body_26));
+    CHECK_TRUE(so_26.has_owner_soid());
+    CHECK_EQ(so_26.owner_soid().type(), 3u);
+    CHECK_EQ(so_26.owner_soid().id(), lobby.lobby_id);
+    CHECK_EQ(so_26.objects_size(), 5);
+}
+
+void TestLaunchCacheTemplateUnwrapOrderAndEconItemAccountPatch() {
+    // 1. GBE_GenerateDotaLobbyId invariants + GBE_ParseUint64OrZero hardening
+    for (int i = 0; i < 32; ++i) {
+        const uint64 lid = GBE_GenerateDotaLobbyId();
+        CHECK_EQ(std::to_string(lid).size(), static_cast<size_t>(17));
+        std::vector<uint8> enc;
+        CHECK_TRUE(GBE_EncodeVarUint64WithExpectedSize(lid, 8u, enc));
+    }
+    CHECK_EQ(GBE_ParseUint64OrZero("-1"), 0ULL);
+    CHECK_EQ(GBE_ParseUint64OrZero("99999999999999999999999999999"), 0ULL);
+    CHECK_EQ(GBE_ParseUint64OrZero("18446744073709551615"), UINT64_MAX);
+
+    // 2. Wrapped launch CacheSubscribed template replay must unwrap 5453 BEFORE patching identifiers
+    //    and preserve multi-member lobby state.
+    constexpr uint64 kOwnerSteamId = 76561198098765432ULL;
+    const uint32 kOwnerAccountId = CSteamID(static_cast<uint64>(kOwnerSteamId)).GetAccountID();
+
+    gbe::dota::DotaLobbyState lobby{};
+    lobby.valid = true;
+    lobby.active = true;
+    lobby.lobby_id = GBE_GenerateDotaLobbyId();
+    lobby.owner_steam_id = kOwnerSteamId;
+    lobby.owner_account_id = kOwnerAccountId;
+    lobby.owner_name = "Alice";
+    lobby.owner_connected = true;
+    lobby.state = 2u;
+    lobby.game_state = 2u;
+    lobby.match_id = GBE_GenerateDotaMatchId();
+    lobby.server_id = 0x01400001AC100001ULL;
+    lobby.connect = "172.16.0.1:27015";
+    lobby.game_start_time = 1710000000u;
+    lobby.lan = true;
+
+    GBE_DotaLobbyMemberState m_host{};
+    m_host.steam_id = kOwnerSteamId;
+    m_host.account_id = kOwnerAccountId;
+    m_host.connected = true;
+    m_host.name = "Alice";
+    GBE_DotaLobbyMemberState m_guest{};
+    m_guest.steam_id = 76561198011111111ULL;
+    m_guest.account_id = CSteamID(static_cast<uint64>(m_guest.steam_id)).GetAccountID();
+    m_guest.connected = true;
+    m_guest.name = "Bob";
+    lobby.members = {m_host, m_guest};
+
+    std::string replay_24;
+    CHECK_TRUE(GBE_BuildDotaPracticeLobbyLaunchCacheSubscribedTemplateReplay(
+        lobby, "Alice", kOwnerAccountId, replay_24));
+    CMsgProtoBufHeader hdr_24;
+    std::string body_24;
+    CHECK_TRUE(StripDirectGcHeader(replay_24, GBE_kDotaCacheSubscribed, hdr_24, body_24));
+    gamecoordinator::tf2::CMsgSOCacheSubscribed cache_24;
+    CHECK_TRUE(cache_24.ParseFromString(body_24));
+    CHECK_EQ(cache_24.owner_soid().type(), 3u);
+    CHECK_EQ(cache_24.owner_soid().id(), lobby.lobby_id);
+
+    // 3. Login GBE_kDotaCacheSubscribedTemplate (emsg=24) must patch CSOEconItem (type_id=1) account_id (field 2)!
+    std::string login_24;
+    CHECK_TRUE(GBE_BuildDotaDirectReplayMessage(
+        GBE_kDotaCacheSubscribedTemplate,
+        sizeof(GBE_kDotaCacheSubscribedTemplate),
+        kOwnerAccountId,
+        kOwnerSteamId,
+        /*replace_account=*/true,
+        /*replace_steam_id=*/true,
+        /*has_target_job=*/false,
+        0ULL,
+        24u,
+        24u,
+        0u,
+        "test_login_24",
+        login_24));
+
+    CMsgProtoBufHeader login_hdr;
+    std::string login_body;
+    CHECK_TRUE(StripDirectGcHeader(login_24, GBE_kDotaCacheSubscribed, login_hdr, login_body));
+    gamecoordinator::tf2::CMsgSOCacheSubscribed login_cache;
+    CHECK_TRUE(login_cache.ParseFromString(login_body));
+
+    int checked_econ_items = 0;
+    for (int i = 0; i < login_cache.objects_size(); ++i) {
+        const auto &sub = login_cache.objects(i);
+        if (sub.type_id() != 1)
+            continue;
+        for (int j = 0; j < sub.object_data_size(); ++j) {
+            gamecoordinator::tf2::CSOEconItem econ_item;
+            CHECK_TRUE(econ_item.ParseFromString(sub.object_data(j)));
+            CHECK_EQ(econ_item.account_id(), kOwnerAccountId);
+            ++checked_econ_items;
+        }
+    }
+    CHECK_TRUE(checked_econ_items > 10);
+}
+
+void TestPacketRecorderAppIdIsolationWithProtobuf() {
+#ifdef __WINDOWS__
+    const char *log_path = "test_gbe_proto_recorder_tmp.log";
+    _putenv_s("GBE_LOG_PATH", log_path);
+    _putenv_s("GBE_LOG", "debug");
+#else
+    const char *log_path = "/tmp/test_gbe_proto_recorder_tmp.log";
+    std::remove(log_path);
+    setenv("GBE_LOG_PATH", log_path, 1);
+    setenv("GBE_LOG", "debug", 1);
+#endif
+    gbe::diag::ResetForTesting();
+    gbe::diag::SetPacketRecorderEnabled(true);
+
+    gamecoordinator::dota::CMsgClientToGCEquipItems equip_msg;
+    auto *eq = equip_msg.add_equips();
+    eq->set_item_id(0x4000123400000001ULL);
+    eq->set_new_class(74u);
+    eq->set_new_slot(2u);
+    const std::string equip_body = equip_msg.SerializeAsString();
+
+    // App 570 -> must decode CMsgClientToGCEquipItems (new_class: 74)
+    gbe::diag::RecordGcPacket(
+        gbe::diag::PacketDir::SendToGc, false, nullptr,
+        570u, 2569u | GBE_kProtoMask, false, false, 0ULL,
+        equip_body.data(), equip_body.size());
+
+    // App 440 (TF2) with same EMsg 2569 -> must NOT fall through into Dota 2 schema!
+    gbe::diag::RecordGcPacket(
+        gbe::diag::PacketDir::SendToGc, false, nullptr,
+        440u, 2569u | GBE_kProtoMask, false, false, 0ULL,
+        equip_body.data(), equip_body.size());
+
+    gbe::diag::SetPacketRecorderEnabled(false);
+    gbe::diag::Flush();
+
+    std::ifstream in(log_path);
+    const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+
+    CHECK_TRUE(content.find("app=570 emsg=2569(k_EMsgClientToGCEquipItems)") != std::string::npos);
+    CHECK_TRUE(content.find("new_class: 74") != std::string::npos);
+    CHECK_TRUE(content.find("app=440 emsg=2569(UNKNOWN_EMSG)") != std::string::npos);
+
+    std::remove(log_path);
+#ifdef __WINDOWS__
+    _putenv_s("GBE_LOG_PATH", "");
+    _putenv_s("GBE_LOG", "");
+#else
+    unsetenv("GBE_LOG_PATH");
+    unsetenv("GBE_LOG");
+#endif
+    gbe::diag::ResetForTesting();
+}
+
+} // namespace
+
+int main() {
+    TestWrappedWelcomeHandshakeAndVariableWidthVersions();
+    TestConnectedPlayers7034RepeatedAndSignedLead();
+    TestPracticeLobbySoBuildersInGameAndMemberEquality();
+    TestLaunchCacheTemplateUnwrapOrderAndEconItemAccountPatch();
+    TestPacketRecorderAppIdIsolationWithProtobuf();
+
+    if (g_failures == 0) {
+        std::printf("[PASS] All test_gc_proto suites passed (0 failures).\n");
+        return 0;
+    }
+    std::fprintf(stderr, "[FAIL] test_gc_proto finished with %d failure(s).\n", g_failures);
+    return 1;
+}

@@ -32,7 +32,7 @@ DotaGcCoordinator::DotaGcCoordinator(
         "coordinator init host=%p is_server=%u shared_lobby=%p valid=%u active=%u lobby_id=%llu match_id=%llu state=%u game_state=%u rev=%llu",
         static_cast<void *>(&host_),
         is_server_ ? 1u : 0u,
-        static_cast<const void *>(&GetDotaSessionHub().shared_lobby()),
+        static_cast<const void *>(&GetDotaSessionHub()),
         lobby.valid ? 1u : 0u,
         lobby.active ? 1u : 0u,
         static_cast<unsigned long long>(lobby.lobby_id),
@@ -74,6 +74,81 @@ std::string DotaGcCoordinator::LocalPlayerName() const {
 
 gc::GcDeliveryContext DotaGcCoordinator::DirectDelivery() const {
     return gc::GcDeliveryContext::Direct(LocalAppId(), LocalSteamId64());
+}
+
+gc::GcDeliveryContext DotaGcCoordinator::ActiveClientDelivery() const {
+    if (!is_server_ && has_last_client_delivery_) {
+        return last_client_delivery_;
+    }
+    return DirectDelivery();
+}
+
+std::function<void()> DotaGcCoordinator::MakeLobbyStateApplyHook(uint32 msg_type, uint32 lobby_state, uint32 lobby_game_state) {
+    return [this, msg_type, lobby_state, lobby_game_state]() {
+        OnQueuedLobbyStateApplied(msg_type, lobby_state, lobby_game_state);
+    };
+}
+
+void DotaGcCoordinator::BroadcastEquippedItemsToGameservers(const char *reason, uint64 match_id) {
+    if (is_server_ || !network_)
+        return;
+
+    std::vector<const Econ_Item *> equipped_items;
+    for (const auto &item : host_.get_items()) {
+        if (!item.equip_states.empty())
+            equipped_items.push_back(&item);
+    }
+    if (equipped_items.empty())
+        return;
+
+    auto response_msg = new GameServer_Items_Messages::InventoryResponse();
+    response_msg->set_steam_api_call(0);
+
+    for (const Econ_Item *ep : equipped_items) {
+        auto new_item = response_msg->add_items();
+        new_item->set_id(ep->id);
+        new_item->set_def(ep->def);
+        new_item->set_level(ep->level);
+        new_item->set_quality(static_cast<int32>(ep->quality));
+        new_item->set_inv_pos(ep->inv_pos);
+        new_item->set_quantity(ep->quantity);
+        new_item->set_flags(ep->flags);
+        new_item->set_origin(ep->origin);
+        new_item->set_original_id(ep->original_id);
+        new_item->set_in_use(ep->in_use);
+        new_item->set_style(ep->style);
+
+        for (const auto &[class_id, slot_id] : ep->equip_states) {
+            auto new_state = new_item->add_equip_states();
+            new_state->set_class_id(class_id);
+            new_state->set_slot_id(slot_id);
+        }
+
+        for (const Econ_Item_Attribute &attr : ep->attributes) {
+            auto new_attr = new_item->add_attributes();
+            new_attr->set_def(attr.def);
+            new_attr->set_value(attr.value);
+            new_attr->set_value_bytes(attr.value_bytes);
+        }
+    }
+
+    auto gameserver_items_msg = new GameServer_Items_Messages();
+    gameserver_items_msg->set_type(GameServer_Items_Messages::Response_Inventory);
+    gameserver_items_msg->set_is_gc(true);
+    gameserver_items_msg->set_allocated_inventory_response(response_msg);
+
+    Common_Message msg{};
+    msg.set_allocated_gameserver_items_messages(gameserver_items_msg);
+    msg.set_source_id(LocalSteamId64());
+    network_->sendToAllGameservers(&msg, true);
+
+    GBE_GC_DebugLog(
+        "GC_DOTA_DIRECT",
+        "broadcast equipped items to gameservers (%s): steam64=%llu equipped_items=%zu match_id=%llu",
+        reason ? reason : "equip_sync",
+        static_cast<unsigned long long>(LocalSteamId64()),
+        equipped_items.size(),
+        static_cast<unsigned long long>(match_id));
 }
 
 uint32 DotaGcCoordinator::ResolvePreferredLanServerIp(uint32 explicit_private_ip, uint32 explicit_public_ip) const {
@@ -209,7 +284,11 @@ bool DotaGcCoordinator::SendGcPacket(
         GBE_GC_DebugLog("GC_DOTA_WIRE", "failed wrapping outbound emsg=%u wrapped=%d", inner_emsg, delivery.wrapped ? 1 : 0);
         return false;
     }
-    host_.push_incoming_immediate(wire_msg_type, wire_payload, apply_lobby_state, lobby_state, lobby_game_state);
+    std::function<void()> ready_hook;
+    if (apply_lobby_state) {
+        ready_hook = MakeLobbyStateApplyHook(wire_msg_type, lobby_state, lobby_game_state);
+    }
+    host_.push_incoming_immediate(wire_msg_type, wire_payload, std::move(ready_hook));
     return true;
 }
 
@@ -219,6 +298,8 @@ void DotaGcCoordinator::OnInitialize() {
 }
 
 void DotaGcCoordinator::OnShutdown() {
+    has_last_client_delivery_ = false;
+    last_client_delivery_ = {};
     synced_lobby_revision_ = 0;
     login_sync_sent_ = false;
     host_showcase_equip_pushed_ = false;
@@ -253,59 +334,23 @@ bool DotaGcCoordinator::OnItemsReceived(CSteamID steam_id, const std::vector<Eco
         return false;
 
     SyncInstanceCursors("callback_items_received");
-    const DotaLobbyState lobby = CurrentLobby();
 
-    if (lobby.active &&
-        lobby.lobby_id != 0 &&
-        steam_id.BIndividualAccount() &&
-        steam_id.ConvertToUint64() == GetLobbyOwnerSteamId()) {
-        if (GBE_PushDotaPlayerEquippedItemsCacheToGC(&host_, steam_id, items, false, "callback_items_received_owner_skip_server")) {
-            size_t equipped_count = 0;
-            for (const Econ_Item &item : items) {
-                if (!item.equip_states.empty())
-                    ++equipped_count;
-            }
-            GBE_GC_DebugLog(
-                "GC_DOTA_SYNC",
-                "pushed owner equipped-only CacheSubscribed for server (skipped full generic): steam_id=%llu lobby_id=%llu state=%u game_state=%u equipped=%zu total=%zu",
-                static_cast<unsigned long long>(steam_id.ConvertToUint64()),
-                static_cast<unsigned long long>(lobby.lobby_id),
-                lobby.state,
-                lobby.game_state,
-                equipped_count,
-                items.size());
-        } else {
-            GBE_GC_DebugLog(
-                "GC_DOTA_SYNC",
-                "skipping generic CacheSubscribed for active dota owner (no equipped items): steam_id=%llu lobby_id=%llu state=%u game_state=%u items=%zu",
-                static_cast<unsigned long long>(steam_id.ConvertToUint64()),
-                static_cast<unsigned long long>(lobby.lobby_id),
-                lobby.state,
-                lobby.game_state,
-                items.size());
-        }
+    // Steam_Game_Coordinator::callback_items_received is only invoked for Dota 2 inside
+    // network_callback_inventory_response(), which immediately invokes OnInventoryResponseReceived()
+    // next. Always suppress the legacy generic CacheSubscribed(24) here so neither the host nor
+    // remote LAN peers receive duplicate or unversioned/unequipped SO cache pushes.
+    if (steam_id.BIndividualAccount()) {
+        const DotaLobbyState lobby = CurrentLobby();
+        GBE_GC_DebugLog(
+            "GC_DOTA_SYNC",
+            "suppressing generic callback_items_received CacheSubscribed (delegated to OnInventoryResponseReceived): steam_id=%llu lobby_active=%d lobby_id=%llu state=%u game_state=%u items=%zu",
+            static_cast<unsigned long long>(steam_id.ConvertToUint64()),
+            lobby.active ? 1 : 0,
+            static_cast<unsigned long long>(lobby.lobby_id),
+            lobby.state,
+            lobby.game_state,
+            items.size());
         return true;
-    }
-
-    Steam_Client *steam_client = get_steam_client();
-    Steam_Game_Coordinator *client_gc = steam_client ? steam_client->steam_game_coordinator : nullptr;
-    if (client_gc) {
-        const DotaGcCoordinator *client_dota = client_gc->dota_coordinator();
-        const uint64 host_sid = client_dota ? client_dota->LocalSteamId64() : 0ull;
-        const bool is_host_by_id = (host_sid != 0ull && steam_id.ConvertToUint64() == host_sid);
-        const bool is_host_by_inventory = (!items.empty() && items.size() == client_gc->get_items().size());
-        if (is_host_by_id || is_host_by_inventory) {
-            GBE_GC_DebugLog(
-                "GC_DOTA_SYNC",
-                "skipping generic CacheSubscribed for host (fallback): steam_id=%llu lobby_active=%d lobby_id=%llu items=%zu match_by_id=%d match_by_inv=%d",
-                static_cast<unsigned long long>(steam_id.ConvertToUint64()),
-                lobby.active ? 1 : 0,
-                static_cast<unsigned long long>(lobby.lobby_id),
-                items.size(),
-                is_host_by_id ? 1 : 0,
-                is_host_by_inventory ? 1 : 0);
-            return true;
-        }
     }
 
     return false;
@@ -557,61 +602,7 @@ void DotaGcCoordinator::OnRunCallbacks() {
 
     if (!is_server_ && lobby.active && lobby.server_id != 0 && lobby.state >= 1u && network_) {
         if (GetDotaSessionHub().TryMarkMatchEquippedBroadcastSent(lobby.match_id)) {
-            std::vector<const Econ_Item *> equipped_items;
-            for (const auto &item : host_.get_items()) {
-                if (!item.equip_states.empty())
-                    equipped_items.push_back(&item);
-            }
-
-            if (!equipped_items.empty()) {
-                auto response_msg = new GameServer_Items_Messages::InventoryResponse();
-                response_msg->set_steam_api_call(0);
-
-                for (const Econ_Item *ep : equipped_items) {
-                    auto new_item = response_msg->add_items();
-                    new_item->set_id(ep->id);
-                    new_item->set_def(ep->def);
-                    new_item->set_level(ep->level);
-                    new_item->set_quality(static_cast<int32>(ep->quality));
-                    new_item->set_inv_pos(ep->inv_pos);
-                    new_item->set_quantity(ep->quantity);
-                    new_item->set_flags(ep->flags);
-                    new_item->set_origin(ep->origin);
-                    new_item->set_original_id(ep->original_id);
-                    new_item->set_in_use(ep->in_use);
-                    new_item->set_style(ep->style);
-
-                    for (const auto &[class_id, slot_id] : ep->equip_states) {
-                        auto new_state = new_item->add_equip_states();
-                        new_state->set_class_id(class_id);
-                        new_state->set_slot_id(slot_id);
-                    }
-
-                    for (const Econ_Item_Attribute &attr : ep->attributes) {
-                        auto new_attr = new_item->add_attributes();
-                        new_attr->set_def(attr.def);
-                        new_attr->set_value(attr.value);
-                        new_attr->set_value_bytes(attr.value_bytes);
-                    }
-                }
-
-                auto gameserver_items_msg = new GameServer_Items_Messages();
-                gameserver_items_msg->set_type(GameServer_Items_Messages::Response_Inventory);
-                gameserver_items_msg->set_is_gc(true);
-                gameserver_items_msg->set_allocated_inventory_response(response_msg);
-
-                Common_Message msg{};
-                msg.set_allocated_gameserver_items_messages(gameserver_items_msg);
-                msg.set_source_id(LocalSteamId64());
-                network_->sendToAllGameservers(&msg, true);
-
-                GBE_GC_DebugLog(
-                    "GC_DOTA_DIRECT",
-                    "broadcast initial equipped items to gameservers: steam64=%llu equipped_items=%zu match_id=%llu",
-                    static_cast<unsigned long long>(LocalSteamId64()),
-                    equipped_items.size(),
-                    static_cast<unsigned long long>(lobby.match_id));
-            }
+            BroadcastEquippedItemsToGameservers("initial_match_broadcast", lobby.match_id);
         }
     }
 }

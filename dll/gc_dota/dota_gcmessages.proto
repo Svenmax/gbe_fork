@@ -350,3 +350,51 @@ message CMsgLeaverDetected {
     optional uint32 leaver_status = 2;
     optional uint32 disconnect_reason = 6;
 }
+
+message CMsgAdjustItemEquippedState {
+    optional uint64 item_id = 1;
+    optional uint32 new_class = 2;
+    optional uint32 new_slot = 3;
+    optional uint32 style_index = 4;
+}
+
+message CMsgClientToGCEquipItems {
+    repeated CMsgAdjustItemEquippedState equips = 1;
+}
+
+message CMsgClientToGCEquipItemsResponse {
+    optional fixed64 so_cache_version_id = 1;
+}
+
+message CMsgLeaverState {
+    optional uint32 lobby_state = 1;
+    optional uint32 game_state = 2;
+    optional bool leaver_detected = 3;
+    optional bool first_blood_happened = 4;
+    optional bool discard_match_results = 5;
+    optional bool mass_disconnect = 6;
+}
+
+message CMsgConnectedPlayers {
+    message Player {
+        optional fixed64 steam_id = 1;
+        optional uint32 hero_id = 2;
+        optional CMsgLeaverState leaver_state = 3;
+        optional uint32 disconnect_reason = 4;
+    }
+    message PlayerDraft {
+        optional fixed64 steam_id = 1;
+        optional uint32 player_team = 2;
+        optional uint32 team_slot = 3;
+    }
+    repeated Player connected_players = 1;
+    optional uint32 game_state = 2;
+    optional bool first_blood_happened = 6;
+    repeated Player disconnected_players = 7;
+    optional uint32 send_reason = 8;
+    optional uint32 radiant_kills = 11;
+    optional uint32 dire_kills = 12;
+    optional int32 radiant_lead = 14;
+    optional uint32 building_state = 15;
+    repeated PlayerDraft drafts = 16;
+}

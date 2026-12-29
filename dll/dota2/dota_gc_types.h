@@ -64,7 +64,6 @@ inline constexpr uint32 GBE_kDotaFindTopSourceTVGames = 8009u;
 inline constexpr uint32 GBE_kDotaFindTopSourceTVGamesResponse = 8010u;
 inline constexpr uint32 GBE_kDotaLobbyList = 8011u;
 inline constexpr uint32 GBE_kDotaLobbyListResponse = 8012u;
-inline constexpr uint32 GBE_kDotaSOUpdateMultiple = 6146u;
 inline constexpr uint32 GBE_kDotaAddSocket = 1087u;
 inline constexpr uint32 GBE_kDotaAddSocketResponse = 1090u;
 inline constexpr uint32 GBE_kDotaSetItemStyle = 2577u;
@@ -83,6 +82,7 @@ inline constexpr const char *GBE_kDotaGenericLobbyDotaLobbyIdKey = "gbe_dota_lob
 inline constexpr const char *GBE_kDotaGenericLobbyRoomNameKey = "gbe_dota_room_name";
 inline constexpr const char *GBE_kDotaGenericLobbyGameModeKey = "gbe_dota_game_mode";
 inline constexpr const char *GBE_kDotaGenericLobbyServerRegionKey = "gbe_dota_server_region";
+inline constexpr const char *GBE_kDotaGenericLobbyLanKey = "gbe_dota_lan";
 inline constexpr const char *GBE_kDotaGenericLobbyLanPingKey = "gbe_dota_lan_ping";
 inline constexpr const char *GBE_kDotaGenericLobbyPassKeyKey = "gbe_dota_pass_key";
 inline constexpr const char *GBE_kDotaGenericLobbyAllowCheatsKey = "gbe_dota_allow_cheats";
@@ -121,20 +121,6 @@ inline constexpr uint32 GBE_kDotaPlusOriginalStartDate = 1522540800u; // 2018-04
 inline constexpr uint32 GBE_kDotaPlusFlags = 1u;
 inline constexpr uint32 GBE_kDotaPlusStatusActive = 1u;
 
-struct GBE_DotaGenericLobbyEntry {
-    CSteamID generic_lobby_id{};
-    uint64 dota_lobby_id{};
-    uint32 owner_account_id{};
-    std::string owner_name;
-    std::string room_name;
-    uint32 game_mode{};
-    uint32 server_region{};
-    std::string lan_host_ping_location;
-    std::string pass_key;
-    uint32 player_count{};
-    uint32 max_player_count{};
-};
-
 struct GBE_ProtoFieldView
 {
     bool found{};
@@ -151,16 +137,6 @@ struct GBE_DotaHelloContext
     std::string outer_session_field_raw;
     uint64 source_job_id{};
     bool has_source_job{};
-};
-
-struct GBE_DotaWrappedDirectContext
-{
-    bool valid{};
-    uint32 inner_emsg{};
-    std::string outer_session_field_raw;
-    std::string inner_body_raw;
-    uint64 request_job_id{};
-    bool has_request_job{};
 };
 
 struct GBE_DotaPracticeLobbyDetailsRequest
@@ -307,6 +283,31 @@ inline uint32 GBE_GC_MaskedEMsg(uint32 msg_type)
 }
 
 
+struct GBE_Dota7034ConnectedPlayer
+{
+    uint64 steam_id{};
+    uint32 hero_id{};
+    bool has_hero_id{};
+};
+
+struct GBE_Dota7034DisconnectedPlayer
+{
+    uint64 steam_id{};
+    uint32 lobby_state{};
+    uint32 game_state{};
+    bool has_lobby_state{};
+    bool has_game_state{};
+};
+
+struct GBE_Dota7034PlayerDraft
+{
+    uint64 steam_id{};
+    uint32 team{};
+    uint32 team_slot{};
+    bool has_team{};
+    bool has_team_slot{};
+};
+
 struct GBE_Dota7034RequestShape
 {
     uint32 game_state{};
@@ -314,7 +315,7 @@ struct GBE_Dota7034RequestShape
     uint32 first_blood_happened{};
     uint32 radiant_kills{};
     uint32 dire_kills{};
-    uint32 radiant_lead{};
+    int32 radiant_lead{};
     uint32 building_state{};
     uint64 connected_steam_id{};
     uint32 connected_hero_id{};
@@ -324,6 +325,9 @@ struct GBE_Dota7034RequestShape
     uint64 disconnected_steam_id{};
     uint32 disconnected_lobby_state{};
     uint32 disconnected_game_state{};
+    std::vector<GBE_Dota7034ConnectedPlayer> connected_players;
+    std::vector<GBE_Dota7034DisconnectedPlayer> disconnected_players;
+    std::vector<GBE_Dota7034PlayerDraft> drafts;
     bool has_game_state{};
     bool has_send_reason{};
     bool has_first_blood_happened{};

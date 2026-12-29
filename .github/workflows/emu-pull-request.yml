@@ -47,14 +47,15 @@ jobs:
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     uses: "./.github/workflows/emu-build-all-win.yml"
     with:
-      matrix_prj: '["api_experimental", "test_gc_refactor"]'
+      matrix_prj: '["api_experimental", "test_gc_refactor", "test_gc_proto"]'
       matrix_arch: '["x64"]'
       matrix_cfg: '["release"]'
+      allow_failure: false
 
   emu-linux-pr:
     name: "linux-tests"
     runs-on: "ubuntu-24.04"
-    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    if: ${{ !cancelled() }}
     steps:
       - name: "Checkout branch"
         uses: actions/checkout@v6
