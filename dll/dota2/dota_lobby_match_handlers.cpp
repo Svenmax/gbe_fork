@@ -24,14 +24,20 @@ namespace dota {
 
 namespace {
 
-std::string BuildListEntry(const DotaLobbyState &snapshot, uint32 local_account, const std::string &local_name)
+std::vector<std::string> BuildListEntries(const std::vector<DotaLobbyState> &snapshots,
+                                          uint32 local_account, const std::string &local_name)
 {
-    return GBE_BuildDotaPracticeLobbyListEntryBody(
-        snapshot.lobby_id,
-        snapshot.owner_account_id ? snapshot.owner_account_id : local_account,
-        snapshot.owner_name.empty() ? local_name : snapshot.owner_name,
-        snapshot.room_name, snapshot.game_mode, snapshot.server_region, !snapshot.pass_key.empty(),
-        lobby::CountPlayers(snapshot), 10u, snapshot.lan_host_ping_location);
+    std::vector<std::string> entries;
+    entries.reserve(snapshots.size());
+    for (const auto &snapshot : snapshots) {
+        entries.push_back(GBE_BuildDotaPracticeLobbyListEntryBody(
+            snapshot.lobby_id,
+            snapshot.owner_account_id ? snapshot.owner_account_id : local_account,
+            snapshot.owner_name.empty() ? local_name : snapshot.owner_name,
+            snapshot.room_name, snapshot.game_mode, snapshot.server_region, !snapshot.pass_key.empty(),
+            lobby::CountPlayers(snapshot), 10u, snapshot.lan_host_ping_location));
+    }
+    return entries;
 }
 
 constexpr uint32 kDotaJoinResultIncorrectPassword = 6u;
@@ -115,10 +121,7 @@ bool DotaGcCoordinator::HandleLobbyListRequest(
             lobby_snapshots.push_back(lobby);
     }
 
-    std::vector<std::string> entries;
-    entries.reserve(lobby_snapshots.size());
-    for (const auto &snapshot : lobby_snapshots)
-        entries.push_back(BuildListEntry(snapshot, LocalAccountId(), LocalPlayerName()));
+    const auto entries = BuildListEntries(lobby_snapshots, LocalAccountId(), LocalPlayerName());
 
     std::string response_8012;
     if (!GBE_BuildDotaLobbyListResponsePayload(entries, response_8012))
@@ -139,11 +142,8 @@ bool DotaGcCoordinator::HandleLobbyListRequest(
 
 bool DotaGcCoordinator::HandleFriendPracticeLobbyListRequest(const gc::GcDeliveryContext &delivery)
 {
-    std::vector<std::string> entries;
     const std::vector<DotaLobbyState> lobby_snapshots = GetGenericLobbySnapshots("7111_friend_lobby_list");
-    entries.reserve(lobby_snapshots.size());
-    for (const auto &snapshot : lobby_snapshots)
-        entries.push_back(BuildListEntry(snapshot, LocalAccountId(), LocalPlayerName()));
+    const auto entries = BuildListEntries(lobby_snapshots, LocalAccountId(), LocalPlayerName());
 
     std::string response_7112;
     if (!GBE_BuildDotaFriendPracticeLobbyListResponsePayload(entries, response_7112))

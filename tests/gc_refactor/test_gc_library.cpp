@@ -1,6 +1,8 @@
 // Exercise the distributed library through the SDK ABI, without linking any emulator objects.
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <vector>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -42,6 +44,19 @@ int main() {
         SteamAPI_RunCallbacks();
         uint32 size = 0;
         CHECK(!gc->IsMessageAvailable(&size));
+        // Use only the public vtable and an independent little-endian fixture.
+        // ClientHello (4006), no extended header, protobuf field 1 = version 100.
+        constexpr unsigned char hello[] = {0xa6, 0x0f, 0, 0x80, 0, 0, 0, 0, 0x08, 0x64};
+        CHECK(gc->SendMessage_(4006u | 0x80000000u, hello, sizeof(hello)) == k_EGCResultOK);
+        CHECK(gc->IsMessageAvailable(&size) && size >= 8);
+        std::vector<unsigned char> reply(size);
+        uint32 type = 0, received = 0;
+        CHECK(gc->RetrieveMessage(&type, reply.data(), size - 1, &received) == k_EGCResultBufferTooSmall);
+        CHECK(gc->IsMessageAvailable(&received) && received == size);
+        CHECK(gc->RetrieveMessage(&type, reply.data(), size, &received) == k_EGCResultOK);
+        CHECK(type == (4004u | 0x80000000u) && received == size);
+        CHECK(std::memcmp(reply.data(), &type, sizeof(type)) == 0);
+        // Shutdown must also drop any unread post-login messages.
         SteamAPI_Shutdown();
     }
 #ifdef _WIN32
@@ -49,5 +64,5 @@ int main() {
 #else
     CHECK(dlclose(library) == 0);
 #endif
-    std::puts("[PASS] regular API load, 10 SDK/GC init and shutdown cycles, unload");
+    std::puts("[PASS] regular API load, 10 SDK/GC init, hello, retry and shutdown cycles, unload");
 }
