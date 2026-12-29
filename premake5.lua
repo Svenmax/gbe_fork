@@ -1412,6 +1412,7 @@ project "test_gc_proto"
         "dll/dota2/dota_match_state.cpp",
         "dll/dota2/dota_match_state.h",
         "dll/dota2/dota_lobby_kv.cpp",
+        "dll/dota2/dota_lobby_service.cpp",
         "dll/dota2/dota_lobby_kv.h",
         "dll/dota2/dota_capture_templates.cpp",
         "dll/dota2/dota_proto_wire_patchers.cpp",

@@ -4,6 +4,7 @@
 #include "diag/gc_packet_recorder.h"
 #include "gc_common/gc_wire_envelope.h"
 #include "gc_common/gc_item_codec.h"
+#include "dota2/dota_lobby_service.h"
 #include "dota2/dota_capture_templates.h"
 #include "dota2/dota_session_hub.h"
 #include "dota2/dota_match_state.h"
@@ -76,6 +77,47 @@ int g_failures = 0;
             ++g_failures; \
         } \
     } while (0)
+
+void TestPracticeRoomOperations() {
+    using namespace gbe::dota;
+    const lobby::Player host{76561198000000001ULL, 1, "Host"};
+    const lobby::Player guest{76561198000000002ULL, 2, "Guest"};
+    GBE_DotaPracticeLobbyCreateRequest create{};
+    create.has_lobby_details = true;
+    create.lobby_details.has_pass_key = create.has_pass_key = true;
+    create.lobby_details.pass_key = "room";
+    create.pass_key = "fallback";
+    auto room = lobby::Create(101, host, create);
+    CHECK_EQ(room.pass_key, "room");
+    CHECK_EQ(lobby::CountPlayers(room), 1u);
+    CHECK_TRUE(!lobby::ApplyDetails(room, create.lobby_details));
+    room.generic_lobby_id = 102;
+    GBE_DotaPracticeLobbyJoinRequest join{};
+    join.has_lobby_id = true;
+    join.lobby_id = room.lobby_id;
+    DotaLobbyState local{};
+    lobby::Join(local, guest, join, &room);
+    CHECK_EQ(lobby::CountPlayers(local), 2u);
+    local.match_id = 777;
+    lobby::Join(local, guest, join, &room);
+    CHECK_EQ(local.match_id, 777u);
+    CHECK_EQ(local.members.size(), 2u);
+    GBE_DotaPracticeLobbySetTeamSlotRequest edit{};
+    edit.has_team = edit.has_slot = edit.has_bot_difficulty = true;
+    edit.team = GBE_kDotaTeamBadGuys;
+    edit.slot = 3;
+    edit.bot_difficulty = 2;
+    lobby::SetSlot(local, guest, edit);
+    CHECK_EQ(local.owner_slot, 1u);
+    CHECK_EQ(local.members.back().slot, 3u);
+    CHECK_EQ(local.bot_difficulty_dire, 2u);
+    CHECK_EQ(lobby::FindPlayer(local, guest.account_id), guest.steam_id);
+    lobby::VacateSlot(local, guest.steam_id);
+    CHECK_EQ(lobby::CountPlayers(local), 1u);
+    CHECK_EQ(local.members.size(), 2u);
+    CHECK_EQ(local.members.back().steam_id, 0u);
+    CHECK_EQ(lobby::FindPlayer(local, guest.account_id), 0u);
+}
 
 void TestItemWireFormats() {
     const CSteamID user(76561198000000001ULL);
@@ -756,6 +798,7 @@ void TestPacketRecorderAppIdIsolationWithProtobuf() {
 } // namespace
 
 int main() {
+    TestPracticeRoomOperations();
     TestItemWireFormats();
     TestWrappedWelcomeHandshakeAndVariableWidthVersions();
     TestConnectedPlayers7034RepeatedAndSignedLead();
