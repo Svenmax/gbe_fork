@@ -140,9 +140,11 @@ bool Steam_Game_Coordinator::gc_enabled()
     return (gc_version >= GC_MIN_VERSION && gc_profile != GC_PROFILE_INVALID);
 }
 
-Steam_User_Items *Steam_Game_Coordinator::client_items()
+gbe::dota::DotaGcCoordinator &Steam_Game_Coordinator::ensure_dota_gc()
 {
-    return get_steam_client()->steam_user_items;
+    if (!dota_gc_)
+        dota_gc_ = std::make_unique<gbe::dota::DotaGcCoordinator>(*this, settings, network, callbacks, is_server);
+    return *dota_gc_;
 }
 
 Steam_GameServer_Items *Steam_Game_Coordinator::server_items()
@@ -157,41 +159,32 @@ void Steam_Game_Coordinator::parse_gc_config()
 
     std::string file_path = Local_Storage::get_game_settings_path() + gc_config_file;
     nlohmann::json gc_json;
-    if (!local_storage->load_json(file_path, gc_json)) {
-        const uint32 app_id = settings->get_local_game_id().AppID();
-        if (app_id == kAppIdDota2) {
-            gc_profile = GC_PROFILE_DOTA2;
-            GcDebugLog("GC_CONFIG", "auto-enabled Dota2 GC profile for app %u", app_id);
-        } else if (app_id == kAppIdCsgo) {
-            gc_profile = GC_PROFILE_CSGO;
-            GcDebugLog("GC_CONFIG", "auto-enabled CSGO GC profile for app %u", app_id);
-        }
-        return;
-    }
+    is_portal2 = false;
+    if (local_storage->load_json(file_path, gc_json)) {
+        try {
+            std::string gc_profile_name = gc_json.value("gc_profile", std::string());
+            std::transform(gc_profile_name.begin(), gc_profile_name.end(), gc_profile_name.begin(),
+                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (gc_profile_name == "tf2") {
+                gc_profile = GC_PROFILE_TF2;
+            } else if (gc_profile_name == "dota2" || gc_profile_name == "dota") {
+                gc_profile = GC_PROFILE_DOTA2;
+            } else if (gc_profile_name == "csgo" || gc_profile_name == "cs2") {
+                gc_profile = GC_PROFILE_CSGO;
+            } else if (gc_profile_name == "portal2") {
+                gc_profile = GC_PROFILE_TF2;
+                is_portal2 = true;
+            } else {
+                gc_profile = GC_PROFILE_INVALID;
+            }
 
-    try {
-        std::string gc_profile_name = gc_json.value("gc_profile", std::string());
-        std::transform(gc_profile_name.begin(), gc_profile_name.end(), gc_profile_name.begin(),
-            [](auto c) { return std::tolower(c); });
-        if (gc_profile_name == "tf2") {
-            gc_profile = GC_PROFILE_TF2;
-        } else if (gc_profile_name == "dota2" || gc_profile_name == "dota") {
-            gc_profile = GC_PROFILE_DOTA2;
-        } else if (gc_profile_name == "csgo" || gc_profile_name == "cs2") {
-            gc_profile = GC_PROFILE_CSGO;
-        } else if (gc_profile_name == "portal2") {
-            gc_profile = GC_PROFILE_TF2;
-            is_portal2 = true;
-        } else {
+            gc_version = gc_json.value("gc_version", 0);
+        } catch (const std::exception &e) {
+            PRINT_DEBUG("error parsing GC config: %s", e.what());
+            is_portal2 = false;
+            gc_version = 0;
             gc_profile = GC_PROFILE_INVALID;
         }
-
-        gc_version = gc_json.value("gc_version", 0);
-    } catch (std::exception &e) {
-        const char *errorMessage = e.what();
-        PRINT_DEBUG("error parsing GC config: %s", errorMessage);
-        gc_version = 0;
-        gc_profile = GC_PROFILE_INVALID;
     }
 
     if (gc_profile == GC_PROFILE_INVALID) {
@@ -206,14 +199,14 @@ void Steam_Game_Coordinator::parse_gc_config()
     }
 }
 
-void Steam_Game_Coordinator::push_incoming(uint32 type, const std::string &body, double delay, std::function<void()> ready)
+void Steam_Game_Coordinator::push_incoming_delayed(uint32 type, std::string body, double delay, std::function<void()> ready)
 {
     using Clock = gbe::gc::MessageQueue::Clock;
     const auto duration = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(delay));
-    messages_.Schedule(type, body, Clock::now() + duration, std::move(ready));
+    messages_.Schedule(type, std::move(body), Clock::now() + duration, std::move(ready));
 }
 
-void Steam_Game_Coordinator::push_incoming_now(uint32 type, const std::string &body,
+void Steam_Game_Coordinator::push_incoming_immediate(uint32 type, const std::string &body,
                                               std::function<void()> ready, std::function<void()> retrieved)
 {
     messages_.Push(type, body, std::move(ready), std::move(retrieved));
@@ -261,7 +254,7 @@ void Steam_Game_Coordinator::callback_client_welcome()
         return;
 
     auto packet = item_codec().ClientWelcome();
-    push_incoming(packet.type, packet.body);
+    push_incoming_delayed(packet.type, std::move(packet.body));
 }
 
 void Steam_Game_Coordinator::callback_server_welcome()
@@ -270,7 +263,7 @@ void Steam_Game_Coordinator::callback_server_welcome()
         return;
 
     auto packet = item_codec().ServerWelcome();
-    push_incoming(packet.type, packet.body);
+    push_incoming_delayed(packet.type, std::move(packet.body));
 }
 
 void Steam_Game_Coordinator::callback_items_received(CSteamID steam_id, const std::vector<Econ_Item> &items)
@@ -282,7 +275,7 @@ void Steam_Game_Coordinator::callback_items_received(CSteamID steam_id, const st
         return;
 
     auto packet = item_codec().ItemsReceived(steam_id, items);
-    push_incoming(packet.type, packet.body);
+    push_incoming_delayed(packet.type, std::move(packet.body));
 }
 
 void Steam_Game_Coordinator::callback_items_removed(CSteamID steam_id)
@@ -294,7 +287,7 @@ void Steam_Game_Coordinator::callback_items_removed(CSteamID steam_id)
         return;
 
     auto packet = item_codec().ItemsRemoved(steam_id);
-    push_incoming(packet.type, packet.body);
+    push_incoming_delayed(packet.type, std::move(packet.body));
 }
 
 void Steam_Game_Coordinator::callback_item_updated(CSteamID steam_id, const Econ_Item &item)
@@ -303,7 +296,7 @@ void Steam_Game_Coordinator::callback_item_updated(CSteamID steam_id, const Econ
         return;
 
     auto packet = item_codec().ItemUpdated(steam_id, item);
-    push_incoming(packet.type, packet.body);
+    push_incoming_delayed(packet.type, std::move(packet.body));
 }
 
 void Steam_Game_Coordinator::callback_item_deleted(CSteamID steam_id, uint64 item_id)
@@ -312,7 +305,7 @@ void Steam_Game_Coordinator::callback_item_deleted(CSteamID steam_id, uint64 ite
         return;
 
     auto packet = item_codec().ItemDeleted(steam_id, item_id);
-    push_incoming(packet.type, packet.body);
+    push_incoming_delayed(packet.type, std::move(packet.body));
 }
 
 void Steam_Game_Coordinator::callback_respawn_request(CSteamID steam_id, double delay)
@@ -321,7 +314,7 @@ void Steam_Game_Coordinator::callback_respawn_request(CSteamID steam_id, double 
         return;
 
     auto packet = item_codec().RespawnRequest(steam_id);
-    push_incoming(packet.type, packet.body, delay);
+    push_incoming_delayed(packet.type, std::move(packet.body), delay);
 }
 
 void Steam_Game_Coordinator::steam_network_callback(void *object, Common_Message *msg)
@@ -354,7 +347,7 @@ Steam_Game_Coordinator::Steam_Game_Coordinator(class Settings *settings, class N
     parse_gc_config();
 
     if (gc_profile == GC_PROFILE_DOTA2) {
-        dota_gc_ = std::make_unique<gbe::dota::DotaGcCoordinator>(*this, settings, network, callbacks, is_server);
+        ensure_dota_gc();
         GcDebugLog(
             "GC_INIT",
             "eagerly initializing Dota2 GC from constructor this=%p is_server=%u",
@@ -382,10 +375,7 @@ void Steam_Game_Coordinator::initialize_gc()
     gc_initialized = true;
 
     if (gc_profile == GC_PROFILE_DOTA2) {
-        if (!dota_gc_) {
-            dota_gc_ = std::make_unique<gbe::dota::DotaGcCoordinator>(*this, settings, network, callbacks, is_server);
-        }
-        dota_gc_->OnInitialize();
+        ensure_dota_gc().OnInitialize();
         GcDebugLog("GC_INIT", "initialized Dota2 GC profile for app %u", settings->get_local_game_id().AppID());
         return;
     }
@@ -439,9 +429,6 @@ void Steam_Game_Coordinator::on_app_id_updated()
         parse_gc_config();
     }
     if (!gc_initialized && gc_profile == GC_PROFILE_DOTA2) {
-        if (!dota_gc_) {
-            dota_gc_ = std::make_unique<gbe::dota::DotaGcCoordinator>(*this, settings, network, callbacks, is_server);
-        }
         initialize_gc();
     }
 }
@@ -453,10 +440,7 @@ void Steam_Game_Coordinator::on_gc_interface_requested()
         parse_gc_config();
     }
     if (gc_profile == GC_PROFILE_DOTA2) {
-        if (!dota_gc_) {
-            dota_gc_ = std::make_unique<gbe::dota::DotaGcCoordinator>(*this, settings, network, callbacks, is_server);
-        }
-        dota_gc_->MaybePrimeServerWelcomeFromCache("gc_interface_request");
+        ensure_dota_gc().MaybePrimeServerWelcomeFromCache("gc_interface_request");
     }
 }
 

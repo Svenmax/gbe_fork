@@ -25,7 +25,6 @@
 #include <memory>
 #include <utility>
 
-class Steam_User_Items;
 class Steam_GameServer_Items;
 namespace gbe::gc { struct ItemCodec; }
 
@@ -70,14 +69,10 @@ public ISteamGameCoordinator
     gbe::gc::Inventory inventory_;
 
     bool gc_enabled();
-    Steam_User_Items *client_items();
+    gbe::dota::DotaGcCoordinator &ensure_dota_gc();
     Steam_GameServer_Items *server_items();
     void parse_gc_config();
     void trace_received(uint32 type, const std::string &body);
-    void push_incoming(uint32 msg_type, const std::string &message, double delay = 0.1, std::function<void()> on_ready = {});
-    void push_incoming_now(uint32 msg_type, const std::string &message, std::function<void()> on_ready = {},
-                           std::function<void()> on_retrieved = {});
-
     gbe::gc::ItemCodec item_codec() const;
 
     void callback_client_welcome();
@@ -134,14 +129,9 @@ public:
     std::string serialize_item_to_gcprotobuf(const Econ_Item &item, CSteamID steam_id);
 
     // Public queue management hooks for modular per-game GC coordinators
-    void push_incoming_message(uint32 msg_type, const std::string &message) { push_incoming_now(msg_type, message); }
-    void push_incoming_immediate(uint32 msg_type, const std::string &message, std::function<void()> on_ready = {},
-                                 std::function<void()> on_retrieved = {}) {
-        push_incoming_now(msg_type, message, std::move(on_ready), std::move(on_retrieved));
-    }
-    void push_incoming_delayed(uint32 msg_type, const std::string &message, double delay = 0.1, std::function<void()> on_ready = {}) {
-        push_incoming(msg_type, message, delay, std::move(on_ready));
-    }
+    void push_incoming_immediate(uint32 type, const std::string &body, std::function<void()> ready = {},
+                                 std::function<void()> retrieved = {});
+    void push_incoming_delayed(uint32 type, std::string body, double delay = 0.1, std::function<void()> ready = {});
     void clear_message_queues();
     std::pair<size_t, size_t> discard_queued_messages_if(const std::function<bool(uint32 masked_emsg)> &pred);
     bool has_queued_incoming_emsg(uint32 masked_emsg) const;

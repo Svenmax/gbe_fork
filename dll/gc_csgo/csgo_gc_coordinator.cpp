@@ -27,7 +27,7 @@ bool SendReply(CsgoRouteCtx &ctx, const gc::GcDecodedPacket &req, uint32 respons
                                   response_body, wire_msg_type, wire_payload)) {
         return false;
     }
-    ctx.gc.push_incoming_message(wire_msg_type, wire_payload);
+    ctx.gc.push_incoming_immediate(wire_msg_type, wire_payload);
     return true;
 }
 
@@ -58,7 +58,7 @@ bool HandleClientHello(CsgoRouteCtx &ctx, const gc::GcDecodedPacket &req) {
         uint32 cache_msg_type = 0;
         std::string cache_payload;
         if (gc::BuildOutboundGcReply(req.delivery, 24u, false, 0, cache.SerializeAsString(), cache_msg_type, cache_payload)) {
-            ctx.gc.push_incoming_message(cache_msg_type, cache_payload);
+            ctx.gc.push_incoming_immediate(cache_msg_type, cache_payload);
         }
     }
     return true;

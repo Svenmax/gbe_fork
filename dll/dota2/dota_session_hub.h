@@ -63,7 +63,6 @@ struct DotaPostGameChannelState {
 // structured `[LOBBY_FSM]` transition logs.
 class DotaSessionHub {
 public:
-    DotaLobbyState shared_lobby() const { return SnapshotLobby(); }
     DotaLobbyState SnapshotLobby(uint64 *revision = nullptr) const;
     uint64 lobby_revision() const noexcept;
     // Changes on session boundaries, not ordinary member/metadata updates.
@@ -154,7 +153,6 @@ public:
     uint32 known_server_private_ip() const noexcept;
     void RecordVerifiedRemoteConnectIp(uint32 host_order_ip) noexcept;
     uint32 verified_remote_connect_ip() const noexcept;
-    void RecordVerifiedPeerServerIp(uint32 host_order_ip) noexcept;
     uint32 verified_peer_server_ip() const noexcept;
 
     // Monotonic SO cache version & once-per-match equipped broadcast tracker
@@ -168,7 +166,6 @@ public:
     void MarkHostPreGameEquipPushed(uint64 lobby_id, uint64 owner_steam_id, uint32 hero_id) noexcept;
     bool HasRefreshedHostLocalWearables(uint64 lobby_id, uint64 owner_steam_id, uint32 hero_id) const noexcept;
     void MarkHostLocalWearablesRefreshed(uint64 lobby_id, uint64 owner_steam_id, uint32 hero_id) noexcept;
-    void ClearHostLocalWearablesRefreshed() noexcept;
     void ClearHostWearableOneShots() noexcept;
 
     // Thread-safe VPK schema & loot list caches (initialized once under vpk_mutex_, immutable thereafter)

@@ -73,7 +73,7 @@ void test_delivery(GC &gc) {
     gc.push_incoming_immediate(3001 | kProtoMask, "payload", [&] { ++ready; }, [&] {
         ++delivered;
         REQUIRE(!gc.has_queued_incoming_emsg(3001));
-        gc.push_incoming_message(3003, "next");
+        gc.push_incoming_immediate(3003, "next");
     });
     gc.push_incoming_immediate(3002, "discard", {}, [&] { REQUIRE(false); });
     REQUIRE(ready == 1 && delivered == 0);
@@ -480,8 +480,8 @@ void test_signout(GC &client, GC &server, bool wrapped) {
     auto &hub = GetDotaSessionHub();
     std::string inventory;
     REQUIRE(GBE_BuildDotaSOOwnerCacheUnsubscribedPayload(1, hub.SnapshotLobby().owner_steam_id, inventory));
-    client.push_incoming_message(25 | kProtoMask, inventory);
-    server.push_incoming_message(25 | kProtoMask, inventory);
+    client.push_incoming_immediate(25 | kProtoMask, inventory);
+    server.push_incoming_immediate(25 | kProtoMask, inventory);
     send_request(server, 7004, wrapped);
     REQUIRE(hub.SnapshotLobby().abandon_postgame_active);
     REQUIRE(receive(client, false) == 25);
@@ -568,7 +568,7 @@ void test_discard_on_shutdown(GC &client, GC &server) {
     REQUIRE(server.message_queue_counts().second == 0);
     std::string unsub;
     REQUIRE(GBE_BuildDotaLobbyCacheUnsubscribedPayload(hub.SnapshotLobby().lobby_id, unsub));
-    server.push_incoming_message(25 | kProtoMask, unsub);
+    server.push_incoming_immediate(25 | kProtoMask, unsub);
     REQUIRE(receive(server, false) == 25);
     REQUIRE(hub.SnapshotLobby().active);
 }
@@ -744,6 +744,18 @@ int main(int argc, char **argv) {
     REQUIRE(receive(client, false) == 4004);
     REQUIRE(receive(client, false) == 24);
     test_delivery(client);
+    // 7040 completes immediately. Listing rooms afterwards must never emit a second 25.
+    for (bool wrapped : {false, true}) {
+        send_request(client, 7038, wrapped);
+        REQUIRE(receive(client, wrapped) == 24 && receive(client, wrapped) == 7055);
+        send_request(client, 7040, wrapped);
+        REQUIRE(receive(client, wrapped) == 25);
+        send_request(client, 8011, wrapped);
+        REQUIRE(receive(client, wrapped) == 8012);
+        send_request(client, 7111, wrapped);
+        REQUIRE(receive(client, wrapped) == 7112);
+        REQUIRE(client.message_queue_counts().second == 0);
+    }
     // Exercise real teardown between rounds, without clearing queues or resetting the hub.
     std::set<uint64> lobbies, matches;
     for (int round = 0; round < 100; ++round) {

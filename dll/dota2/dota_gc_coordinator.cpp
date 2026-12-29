@@ -403,7 +403,7 @@ void DotaGcCoordinator::OnInventoryResponseReceived(uint64 user_steamid, const s
         // An explicit empty broadcast removes the last wearable. Ordinary empty inventory replies do not.
         std::string unsub;
         if (GBE_BuildDotaSOOwnerCacheUnsubscribedPayload(1u, user_steamid, unsub)) {
-            host_.push_incoming_message(GBE_kDotaCacheUnsubscribed | GBE_kProtoMask, unsub);
+            host_.push_incoming_immediate(GBE_kDotaCacheUnsubscribed | GBE_kProtoMask, unsub);
             host_.request_wearable_respawn(player_steam_id, 0.1);
             host_.request_wearable_respawn(player_steam_id, 1.5);
         }

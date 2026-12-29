@@ -525,13 +525,6 @@ uint32 DotaSessionHub::verified_remote_connect_ip() const noexcept {
     return verified_remote_connect_ip_;
 }
 
-void DotaSessionHub::RecordVerifiedPeerServerIp(uint32 host_order_ip) noexcept {
-    if (::gbe::net::IsPoisonLanAnnounceIPv4(host_order_ip))
-        return;
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    verified_peer_server_ip_ = host_order_ip;
-}
-
 uint32 DotaSessionHub::verified_peer_server_ip() const noexcept {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     return verified_peer_server_ip_;
@@ -615,13 +608,6 @@ void DotaSessionHub::MarkHostLocalWearablesRefreshed(uint64 lobby_id, uint64 own
     local_wearables_refreshed_lobby_id_ = lobby_id;
     local_wearables_refreshed_owner_steam_id_ = owner_steam_id;
     local_wearables_refreshed_hero_id_ = hero_id;
-}
-
-void DotaSessionHub::ClearHostLocalWearablesRefreshed() noexcept {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    local_wearables_refreshed_lobby_id_ = 0;
-    local_wearables_refreshed_owner_steam_id_ = 0;
-    local_wearables_refreshed_hero_id_ = 0;
 }
 
 void DotaSessionHub::ClearHostWearableOneShots() noexcept {

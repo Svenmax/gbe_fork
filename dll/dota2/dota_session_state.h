@@ -93,8 +93,6 @@ struct DotaLobbyState {
     uint64 cache_sync_version{};
     bool abandon_postgame_active{};
     uint64 abandon_pre_postgame_chat_channel_id{};
-    bool pending_leave_after_7040{};
-    uint64 pending_leave_lobby_id{};
 };
 
 // Valve's CDOTAGCClientSystem::OnLobbySOChanged auto-sends k_EMsgGCAbandonCurrentGame(7035)

@@ -24,6 +24,16 @@ namespace dota {
 
 namespace {
 
+std::string BuildListEntry(const DotaLobbyState &snapshot, uint32 local_account, const std::string &local_name)
+{
+    return GBE_BuildDotaPracticeLobbyListEntryBody(
+        snapshot.lobby_id,
+        snapshot.owner_account_id ? snapshot.owner_account_id : local_account,
+        snapshot.owner_name.empty() ? local_name : snapshot.owner_name,
+        snapshot.room_name, snapshot.game_mode, snapshot.server_region, !snapshot.pass_key.empty(),
+        lobby::CountPlayers(snapshot), 10u, snapshot.lan_host_ping_location);
+}
+
 constexpr uint32 kDotaJoinResultIncorrectPassword = 6u;
 
 } // namespace
@@ -95,17 +105,8 @@ bool DotaGcCoordinator::HandleLobbyListRequest(
     uint64 request_job_id)
 {
     const DotaLobbyState lobby = CurrentLobby();
-    const bool finishing_leave = lobby.pending_leave_after_7040 && lobby.pending_leave_lobby_id != 0;
-    const uint64 leaving_lobby_id = lobby.pending_leave_lobby_id;
-
-    std::string response_25;
-    if (finishing_leave && !GBE_BuildDotaLobbyCacheUnsubscribedPayload(leaving_lobby_id, response_25))
-        return true;
-
-    std::vector<DotaLobbyState> lobby_snapshots;
-    if (!finishing_leave)
-        lobby_snapshots = GetGenericLobbySnapshots("8011_lobby_list");
-    if (!finishing_leave && lobby.active && lobby.lobby_id != 0) {
+    auto lobby_snapshots = GetGenericLobbySnapshots("8011_lobby_list");
+    if (lobby.active && lobby.lobby_id != 0) {
         const uint64 local_lobby_id = lobby.lobby_id;
         const bool already_included = std::any_of(
             lobby_snapshots.begin(), lobby_snapshots.end(),
@@ -115,38 +116,21 @@ bool DotaGcCoordinator::HandleLobbyListRequest(
     }
 
     std::vector<std::string> entries;
-    for (const DotaLobbyState &snapshot : lobby_snapshots) {
-        entries.push_back(GBE_BuildDotaPracticeLobbyListEntryBody(
-            snapshot.lobby_id,
-            snapshot.owner_account_id != 0u ? snapshot.owner_account_id : LocalAccountId(),
-            snapshot.owner_name.empty() ? LocalPlayerName() : snapshot.owner_name,
-            snapshot.room_name,
-            snapshot.game_mode,
-            snapshot.server_region,
-            !snapshot.pass_key.empty(),
-            lobby::CountPlayers(snapshot),
-            10u,
-            snapshot.lan_host_ping_location));
-    }
+    entries.reserve(lobby_snapshots.size());
+    for (const auto &snapshot : lobby_snapshots)
+        entries.push_back(BuildListEntry(snapshot, LocalAccountId(), LocalPlayerName()));
 
     std::string response_8012;
     if (!GBE_BuildDotaLobbyListResponsePayload(entries, response_8012))
         return true;
-
-    if (finishing_leave) {
-        if (!SendGcPacket(delivery, GBE_kDotaCacheUnsubscribed, response_25))
-            return true;
-        ResetGcMemory("7040_leave_after_lobby_list", true, false);
-    }
 
     if (!SendGcPacket(delivery, GBE_kDotaLobbyListResponse, response_8012))
         return true;
 
     GBE_GC_DebugLog(
         "GC_DOTA_LOBBY",
-        "[LOBBY] Sent lobby list response 8012 entries=%zu finishing_leave=%u request_job=%llu has_job=%u wrapped=%d",
+        "[LOBBY] Sent lobby list response 8012 entries=%zu request_job=%llu has_job=%u wrapped=%d",
         entries.size(),
-        finishing_leave ? 1u : 0u,
         static_cast<unsigned long long>(request_job_id),
         has_request_job ? 1u : 0u,
         delivery.wrapped ? 1 : 0);
@@ -157,19 +141,9 @@ bool DotaGcCoordinator::HandleFriendPracticeLobbyListRequest(const gc::GcDeliver
 {
     std::vector<std::string> entries;
     const std::vector<DotaLobbyState> lobby_snapshots = GetGenericLobbySnapshots("7111_friend_lobby_list");
-    for (const DotaLobbyState &snapshot : lobby_snapshots) {
-        entries.push_back(GBE_BuildDotaPracticeLobbyListEntryBody(
-            snapshot.lobby_id,
-            snapshot.owner_account_id != 0u ? snapshot.owner_account_id : LocalAccountId(),
-            snapshot.owner_name.empty() ? LocalPlayerName() : snapshot.owner_name,
-            snapshot.room_name,
-            snapshot.game_mode,
-            snapshot.server_region,
-            !snapshot.pass_key.empty(),
-            lobby::CountPlayers(snapshot),
-            10u,
-            snapshot.lan_host_ping_location));
-    }
+    entries.reserve(lobby_snapshots.size());
+    for (const auto &snapshot : lobby_snapshots)
+        entries.push_back(BuildListEntry(snapshot, LocalAccountId(), LocalPlayerName()));
 
     std::string response_7112;
     if (!GBE_BuildDotaFriendPracticeLobbyListResponsePayload(entries, response_7112))

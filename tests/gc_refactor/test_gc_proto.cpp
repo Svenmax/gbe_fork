@@ -44,11 +44,11 @@ struct CapturedGcPush {
 thread_local std::vector<CapturedGcPush> g_captured_gc_pushes;
 } // namespace
 
-void Steam_Game_Coordinator::push_incoming_now(uint32 msg_type, const std::string &message, std::function<void()>, std::function<void()>) {
+void Steam_Game_Coordinator::push_incoming_immediate(uint32 msg_type, const std::string &message, std::function<void()>, std::function<void()>) {
     g_captured_gc_pushes.push_back(CapturedGcPush{msg_type, message});
 }
 
-void Steam_Game_Coordinator::push_incoming(uint32 msg_type, const std::string &message, double, std::function<void()>) {
+void Steam_Game_Coordinator::push_incoming_delayed(uint32 msg_type, std::string message, double, std::function<void()>) {
     g_captured_gc_pushes.push_back(CapturedGcPush{msg_type, message});
 }
 

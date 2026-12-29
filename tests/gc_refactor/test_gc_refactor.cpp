@@ -540,9 +540,9 @@ void TestDotaSessionHubFsmAndReconnect() {
     cli.game_state = 0u;
     cli.server_id = 0ULL;
     hub.PublishSharedLobby(cli, "test_client_stale", /*is_server=*/false, nullptr);
-    CHECK_EQ(hub.shared_lobby().state, 2u);
-    CHECK_EQ(hub.shared_lobby().game_state, 2u);
-    CHECK_EQ(hub.shared_lobby().server_id, 0x0140C18FCA587C01ULL);
+    CHECK_EQ(hub.SnapshotLobby().state, 2u);
+    CHECK_EQ(hub.SnapshotLobby().game_state, 2u);
+    CHECK_EQ(hub.SnapshotLobby().server_id, 0x0140C18FCA587C01ULL);
 
     // 3. Brand-new lobby_id from Client GC starts fresh at state=0/game_state=0 (no stale bleed-over!)
     GBE_SharedDotaLobbyState new_lob{};
@@ -551,9 +551,9 @@ void TestDotaSessionHubFsmAndReconnect() {
     new_lob.state = 0u;
     new_lob.game_state = 0u;
     hub.PublishSharedLobby(new_lob, "test_new_lobby", /*is_server=*/false, nullptr);
-    CHECK_EQ(hub.shared_lobby().lobby_id, 29999999999999999ULL);
-    CHECK_EQ(hub.shared_lobby().state, 0u);
-    CHECK_EQ(hub.shared_lobby().game_state, 0u);
+    CHECK_EQ(hub.SnapshotLobby().lobby_id, 29999999999999999ULL);
+    CHECK_EQ(hub.SnapshotLobby().state, 0u);
+    CHECK_EQ(hub.SnapshotLobby().game_state, 0u);
     CHECK_TRUE(!GBE_GetDotaReconnectContext(&rctx));
 
     // 4. Metadata updates preserve pending work, a different match or reused lobby must invalidate it.
@@ -846,15 +846,15 @@ void TestDotaHostWearableSessionHubLifecycle() {
     host_member.hero_id = kMuertaHeroId;
     cli.members.push_back(host_member);
     hub.PublishSharedLobby(cli, "2569_owner_hero_inferred", false, nullptr);
-    CHECK_EQ(hub.shared_lobby().owner_hero_id, kMuertaHeroId);
+    CHECK_EQ(hub.SnapshotLobby().owner_hero_id, kMuertaHeroId);
 
     GBE_SharedDotaLobbyState srv = cli;
     srv.game_state = 3u;
     srv.owner_hero_id = 0u;
     srv.members[0].hero_id = 0u;
     hub.PublishSharedLobby(srv, "7034_strategy_poll_before_player_hero", true, nullptr);
-    CHECK_EQ(hub.shared_lobby().owner_hero_id, kMuertaHeroId);
-    CHECK_EQ(hub.shared_lobby().members[0].hero_id, kMuertaHeroId);
+    CHECK_EQ(hub.SnapshotLobby().owner_hero_id, kMuertaHeroId);
+    CHECK_EQ(hub.SnapshotLobby().members[0].hero_id, kMuertaHeroId);
 
     // 2. Last 2569 modified items tracking & PRE_GAME / wearable one-shots
     hub.RecordLastEquipModifiedItems(kMuertaHeroId, {0x400078F502EA1D44ULL, 0x400078F602EA1D44ULL});
