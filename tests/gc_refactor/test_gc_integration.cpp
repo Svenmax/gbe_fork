@@ -144,6 +144,29 @@ void test_other_profiles(Steam_Client &sc, uint32 app) {
         REQUIRE(cache.ParseFromString(packet.body) && cache.owner() == owner);
         REQUIRE(cache.objects_size() == 1 && cache.objects(0).type_id() == 1);
     }
+    // The same local item must survive mapping to network IDs and back.
+    auto &item = client.mutable_items().emplace_back();
+    const uint64 account = sc.settings_client->get_local_steam_id().GetAccountID();
+    const uint64 id = sc.settings_client->use_32bit_inventory_item_ids
+        ? (7ull << 20) | (account & 0xfffffu) : (7ull << 32) | account;
+    item.id = item.original_id = id;
+    item.def = 407;
+    item.quantity = 1;
+    item.equip_states[2] = 3;
+    std::string change(18, '\0');
+    change.append(reinterpret_cast<const char *>(&id), sizeof(id));
+    const uint32 position = 31;
+    change.append(reinterpret_cast<const char *>(&position), sizeof(position));
+    REQUIRE(client.SendMessage_(1001, change.data(), change.size()) == k_EGCResultOK);
+    wait_for(client);
+    REQUIRE(receive(client, false) == 22);
+    client.shutdown_gc();
+    client.initialize_gc();
+    const auto &saved = client.get_items();
+    REQUIRE(saved.size() == 1 && saved.front().id == id && saved.front().original_id == id);
+    REQUIRE(saved.front().inv_pos == position && saved.front().equip_states.at(2) == 3);
+    REQUIRE(client.delete_item(id, true));
+    REQUIRE(client.get_items().empty());
     std::printf("[PASS] TF2 %s welcome and inventory\n", legacy ? "legacy" : "protobuf");
 }
 

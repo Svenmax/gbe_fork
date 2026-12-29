@@ -3,6 +3,7 @@
 #include "diag/gbe_diag_log.h"
 #include "diag/gc_packet_recorder.h"
 #include "gc_common/gc_wire_envelope.h"
+#include "gc_common/gc_item_codec.h"
 #include "dota2/dota_capture_templates.h"
 #include "dota2/dota_session_hub.h"
 #include "dota2/dota_match_state.h"
@@ -50,24 +51,8 @@ void Steam_Game_Coordinator::push_incoming(uint32 msg_type, const std::string &m
     g_captured_gc_pushes.push_back(CapturedGcPush{msg_type, message});
 }
 
-std::string Steam_Game_Coordinator::item_to_gcprotobuf(const Econ_Item &item, CSteamID steam_id) {
-    gamecoordinator::tf2::CSOEconItem proto;
-    proto.set_id(item.id);
-    proto.set_account_id(steam_id.GetAccountID());
-    proto.set_def_index(item.def);
-    proto.set_inventory(item.inv_pos);
-    proto.set_quantity(item.quantity == 0 ? 1u : item.quantity);
-    proto.set_level(item.level);
-    proto.set_quality(item.quality);
-    proto.set_flags(item.flags);
-    proto.set_origin(item.origin);
-    proto.set_style(item.style);
-    for (const auto &[cls, slot] : item.equip_states) {
-        auto *eq = proto.add_equipped_state();
-        eq->set_new_class(cls);
-        eq->set_new_slot(slot);
-    }
-    return proto.SerializeAsString();
+std::string Steam_Game_Coordinator::serialize_item_to_gcprotobuf(const Econ_Item &item, CSteamID steam_id) {
+    return gbe::gc::ItemCodec{steam_id, 570, 0, false, false}.ProtoItem(item, steam_id);
 }
 
 namespace {
@@ -91,6 +76,28 @@ int g_failures = 0;
             ++g_failures; \
         } \
     } while (0)
+
+void TestItemWireFormats() {
+    const CSteamID user(76561198000000001ULL);
+    Econ_Item item{};
+    item.id = 123;
+    item.def = 407;
+    item.equip_states[2] = 3;
+    item.attributes.push_back({6, 1.0f, "encoded"});
+    const gbe::gc::ItemCodec tf2{user, 440, 20130319, false, true};
+    const gbe::gc::ItemCodec dota{user, 570, 0, false, false};
+    const gbe::gc::ItemCodec portal{user, 620, 20130319, true, true};
+    gamecoordinator::tf2::CSOEconItem wire;
+    CHECK_TRUE(wire.ParseFromString(tf2.ProtoItem(item, user)));
+    CHECK_TRUE(wire.contains_equipped_state() && wire.contains_equipped_state_v2());
+    CHECK_EQ(wire.attribute(0).value_bytes(), "encoded");
+    CHECK_TRUE(wire.ParseFromString(dota.ProtoItem(item, user)));
+    CHECK_TRUE(!wire.has_contains_equipped_state() && !wire.has_contains_equipped_state_v2());
+    CHECK_EQ(wire.equipped_state_size(), 1);
+    CHECK_TRUE(wire.ParseFromString(portal.ProtoItem(item, user)));
+    CHECK_EQ(wire.attribute(0).value(), 0x3f800000u);
+    CHECK_TRUE(!wire.attribute(0).has_value_bytes());
+}
 
 bool StripDirectGcHeader(const std::string &payload, uint32 expected_emsg, CMsgProtoBufHeader &out_hdr, std::string &out_body) {
     if (payload.size() < sizeof(ProtoBufMsgHeader_t))
@@ -749,6 +756,7 @@ void TestPacketRecorderAppIdIsolationWithProtobuf() {
 } // namespace
 
 int main() {
+    TestItemWireFormats();
     TestWrappedWelcomeHandshakeAndVariableWidthVersions();
     TestConnectedPlayers7034RepeatedAndSignedLead();
     TestLanLobbySnapshots();

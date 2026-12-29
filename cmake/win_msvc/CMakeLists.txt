@@ -257,6 +257,7 @@ target_link_libraries(test_gc_refactor PRIVATE psapi.lib kernel32.lib)
 add_executable(test_gc_proto
     "${GBE_ROOT}/dll/diag/gbe_diag_log.cpp"
     "${GBE_ROOT}/dll/diag/gc_packet_recorder.cpp"
+    "${GBE_ROOT}/dll/gc_common/gc_item_codec.cpp"
     "${GBE_ROOT}/dll/gc_common/gc_wire_envelope.cpp"
     "${GBE_ROOT}/dll/gc_common/vpk_vdf_reader.cpp"
     "${GBE_ROOT}/dll/dota2/econ_unlock_items.cpp"

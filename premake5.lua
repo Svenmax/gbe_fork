@@ -1404,6 +1404,7 @@ project "test_gc_proto"
         "proto_gen/" .. os_iden .. "/csgo/*.pb.cc",
         "dll/diag/gbe_diag_log.cpp",
         "dll/diag/gc_packet_recorder.cpp",
+        "dll/gc_common/gc_item_codec.cpp",
         "dll/gc_common/gc_wire_envelope.cpp",
         "dll/gc_common/vpk_vdf_reader.cpp",
         "dll/dota2/econ_unlock_items.cpp",
