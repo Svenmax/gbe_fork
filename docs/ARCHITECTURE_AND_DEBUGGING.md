@@ -109,6 +109,18 @@ make -C build/project/gmake/linux -j$(nproc) config=release_x64 api_regular stea
 ./build/linux/gmake/release/tests/gc_refactor/test_gc_proto_x64
 
 # 4. 用 api_regular 的目标文件运行双 GC 集成测试（Linux x64，需要 libasound.so.2）
-# 覆盖连续两局的阶段顺序、重复开局、迟到报文、房主重连和 10 人重复轮询时的大厅版本号
+# 覆盖连续两局、重复开局、迟到报文、房主重连和 10 人轮询
+# 访客用例在独立的 Matchmaking 实例中模拟邀请、加入、房间设置刷新和聊天成员同步
 bash tests/gc_refactor/run_gc_integration.sh
 ```
+
+Windows x64 交叉构建环境准备好后，可在 Linux 上用 Wine 运行同一组双 GC 集成用例。脚本复用 `api_regular` 的目标文件，在临时目录中禁用联网并隔离存档。默认使用 `wine` 命令，设置 `WINE` 环境变量可指定其他 Wine 可执行文件。
+
+```bash
+./build_win_cross.sh --release test_gc_refactor test_gc_proto test_gc_integration
+wine build/win/msvc/release/tests/gc_refactor/test_gc_refactor_x64.exe
+wine build/win/msvc/release/tests/gc_refactor/test_gc_proto_x64.exe
+bash tests/gc_refactor/run_gc_integration.sh --wine release
+```
+
+排查跨机器同步时，先核对 Dota 大厅 ID、Steam 大厅 ID 和比赛 ID。访客收到缺失的字段时保留原值，收到显式空字符串时会清空房间密码或 `lan_host_ping_location`。比赛进行中，房主采用服务器 `7034` 已确认的队伍、英雄与连接状态。离线测试覆盖快照合并和协议收发，实际网络时序与游戏界面仍需多机联测。
