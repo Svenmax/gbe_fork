@@ -1,12 +1,15 @@
+#define STEAM_API_FUNCTIONS_IMPL
 #include "dll/steam_game_coordinator.h"
 #include "dll/dll.h"
 #include "dota2/dota_gc_coordinator.h"
 #include "dota2/dota_lobby_kv.h"
 #include "dota2/dota_so_proto_builders.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <thread>
 #include <dota/dota_gcmessages.pb.h>
 #include <tf2/gcsdk_gcmessages.pb.h>
@@ -108,7 +111,7 @@ void expect_lobby_update(GC &gc, bool wrapped, uint32 state, uint32 game_state) 
     REQUIRE(false);
 }
 
-void test_launch(GC &client, GC &server, bool wrapped) {
+std::pair<uint64, uint64> test_launch(GC &client, GC &server, bool wrapped) {
     auto &hub = GetDotaSessionHub();
     gamecoordinator::dota::CMsgPracticeLobbyCreate create;
     create.mutable_lobby_details()->set_game_name("New room");
@@ -199,7 +202,12 @@ void test_launch(GC &client, GC &server, bool wrapped) {
     send_request(client, 7272, wrapped, leave);
     REQUIRE(receive(client, wrapped) == 7014);
     REQUIRE(!hub.GetPostGameChannel().active);
-    REQUIRE(client.message_queue_counts().second == 0);
+    const std::pair<size_t, size_t> empty{};
+    REQUIRE(client.message_queue_counts() == empty);
+    REQUIRE(server.message_queue_counts() == empty);
+    REQUIRE(get_steam_client()->settings_client->get_lobby() == k_steamIDNil);
+    REQUIRE(get_steam_client()->steam_matchmaking->GetLobbyListSnapshot().empty());
+    return {setup.lobby_id, setup.match_id};
 }
 
 void test_guest_join(GC &client) {
@@ -463,6 +471,8 @@ void test_discard_on_shutdown(GC &client, GC &server) {
 }
 
 void test_stale_work(GC &client, GC &server) {
+    // Control the fallback tick explicitly while the SDK background worker is live.
+    std::lock_guard<std::recursive_mutex> lock(global_mutex);
     start_match(client, server);
     auto &hub = GetDotaSessionHub();
     auto original = hub.SnapshotLobby();
@@ -490,10 +500,131 @@ void test_stale_work(GC &client, GC &server) {
         REQUIRE(server.message_queue_counts().second == (reset ? 0u : 1u));
     }
 }
+
+// Each peer has its own Steam client, storage, sockets and session hub. Advance
+// only after observing the peer's change through the real matchmaking transport.
+void test_lan_peer(Steam_Client &sc, bool host) {
+    using namespace std::chrono;
+    auto &gc = *sc.steam_game_coordinator;
+    auto &mm = *sc.steam_matchmaking;
+    auto &hub = GetDotaSessionHub();
+    const auto self = sc.settings_client->get_local_steam_id().ConvertToUint64();
+    REQUIRE(!sc.settings_client->disable_networking);
+    auto wait_for = [&](const char *event, auto condition) {
+        const auto deadline = steady_clock::now() + seconds(15);
+        do {
+            sc.RunCallbacks(true, false);
+            while (gc.message_queue_counts().second)
+                receive(gc, false);
+            if (condition(hub.SnapshotLobby()))
+                return;
+            std::this_thread::sleep_for(milliseconds(10));
+        } while (steady_clock::now() < deadline);
+        const auto room = hub.SnapshotLobby();
+        std::fprintf(stderr, "%s timed out waiting for %s (room=%s owner=%llu members=%zu visible=%zu)\n",
+            host ? "host" : "guest", event, room.room_name.c_str(),
+            static_cast<unsigned long long>(room.owner_steam_id), room.members.size(), mm.GetLobbyListSnapshot().size());
+        std::exit(EXIT_FAILURE);
+    };
+    auto join = [&](uint64 id) {
+        std::string request;
+        AppendProtoVarInt(request, 1, id);
+        send_request(gc, 7044, false, request);
+        REQUIRE(receive(gc, false) == 24);
+        REQUIRE(receive(gc, false) == 7113);
+        REQUIRE(hub.SnapshotLobby().lobby_id == id);
+    };
+    auto rename = [&](const char *name) {
+        gamecoordinator::dota::CMsgPracticeLobbySetDetails edit;
+        edit.set_lobby_id(hub.SnapshotLobby().lobby_id);
+        edit.set_game_name(name);
+        send_request(gc, 7046, false, edit.SerializeAsString());
+        expect_lobby_update(gc, false, 0, 0);
+    };
+    auto select_slot = [&](uint32 slot) {
+        gamecoordinator::dota::CMsgPracticeLobbySetTeamSlot edit;
+        edit.set_team(GBE_kDotaTeamBadGuys);
+        edit.set_slot(slot);
+        send_request(gc, 7047, false, edit.SerializeAsString());
+        expect_lobby_update(gc, false, 0, 0);
+    };
+    // An empty SO slot survives a transfer to keep surviving member indices stable.
+    auto alone = [&](const DotaLobbyState &room) {
+        return room.owner_steam_id == self && mm.GetNumLobbyMembers(CSteamID(room.generic_lobby_id)) == 1 &&
+            std::count_if(room.members.begin(), room.members.end(), [](const auto &m) { return m.steam_id != 0; }) == 1;
+    };
+    auto peer_in_slot = [&](const DotaLobbyState &room, uint32 slot) {
+        for (const auto &m : room.members)
+            if (m.steam_id != self && m.team == GBE_kDotaTeamBadGuys && m.slot == slot)
+                return room.members.size() == 2;
+        return false;
+    };
+    auto leave = [&] {
+        send_request(gc, 7040, false);
+        REQUIRE(receive(gc, false) == 25);
+        REQUIRE(!hub.SnapshotLobby().active);
+    };
+    if (host) {
+        gamecoordinator::dota::CMsgPracticeLobbyCreate create;
+        create.mutable_lobby_details()->set_game_name("Initial");
+        send_request(gc, 7038, false, create.SerializeAsString());
+        REQUIRE(receive(gc, false) == 24);
+        REQUIRE(receive(gc, false) == 7055);
+        const auto initial = hub.SnapshotLobby();
+        wait_for("guest slot", [&](const auto &s) { return peer_in_slot(s, 2); });
+        rename("Updated");
+        wait_for("guest confirmation", [&](const auto &s) { return peer_in_slot(s, 3); });
+        leave();
+        wait_for("new owner's publication", [&](const auto &) {
+            Lobby room;
+            DotaLobbyState view;
+            return mm.GetLobbySnapshot(CSteamID(initial.generic_lobby_id), room) &&
+                lan::Discover(room, {}, view) && view.lobby_id == initial.lobby_id &&
+                view.owner_steam_id != self && view.room_name == "Transferred";
+        });
+        join(initial.lobby_id);
+        REQUIRE(hub.SnapshotLobby().owner_steam_id != self);
+        select_slot(4);
+        wait_for("rejoin confirmation", [](const auto &s) { return s.room_name == "Rejoined"; });
+        leave();
+    } else {
+        DotaLobbyState found;
+        wait_for("discovery", [&](const auto &) {
+            for (auto id : mm.GetLobbyListSnapshot()) {
+                Lobby room;
+                if (mm.GetLobbySnapshot(id, room) && lan::Discover(room, {}, found) && found.room_name == "Initial")
+                    return true;
+            }
+            return false;
+        });
+        join(found.lobby_id);
+        select_slot(2);
+        wait_for("room edit", [](const auto &s) { return s.room_name == "Updated" && s.members.size() == 2; });
+        select_slot(3);
+        wait_for("ownership transfer", alone);
+        REQUIRE(hub.SnapshotLobby().owner_slot == 3);
+        rename("Transferred");
+        wait_for("old owner rejoining", [&](const auto &s) { return peer_in_slot(s, 4); });
+        REQUIRE(hub.SnapshotLobby().owner_steam_id == self);
+        rename("Rejoined");
+        wait_for("old owner leaving", alone);
+        leave();
+        REQUIRE(mm.GetLobbyListSnapshot().empty());
+    }
+}
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    REQUIRE(SteamAPI_Init());
     auto *sc = get_steam_client();
+    if (argc == 2) {
+        const std::string role = argv[1];
+        REQUIRE(role == "host" || role == "guest");
+        test_lan_peer(*sc, role == "host");
+        SteamAPI_Shutdown();
+        std::printf("[PASS] LAN %s\n", role.c_str());
+        return 0;
+    }
     REQUIRE(sc->settings_client->disable_networking);
     auto &client = *sc->steam_game_coordinator;
     auto &server = *sc->steam_gameserver_game_coordinator;
@@ -503,8 +634,15 @@ int main() {
     send_request(client, 4006, false, hello);
     REQUIRE(receive(client, false) == 4004);
     REQUIRE(receive(client, false) == 24);
-    test_launch(client, server, false);
-    test_launch(client, server, true);
+    // Exercise real teardown between rounds, without clearing queues or resetting the hub.
+    std::set<uint64> lobbies, matches;
+    for (int round = 0; round < 100; ++round) {
+        sc->RunCallbacks(true, false);
+        std::lock_guard<std::recursive_mutex> lock(global_mutex);
+        const auto [lobby, match] = test_launch(client, server, round % 2 != 0);
+        REQUIRE(lobbies.insert(lobby).second && matches.insert(match).second);
+    }
+    std::puts("[PASS] 100 consecutive GC matches (50 direct, 50 wrapped)");
     test_guest_join(client);
     test_roster_commits(client, server);
     test_reconnect(client, server);
@@ -516,6 +654,20 @@ int main() {
     }
     test_discard_on_shutdown(client, server);
     test_stale_work(client, server);
+
+    // Shut down mid-match. Unlike a server-only GC restart, a new Steam client
+    // in the same process must not inherit a lobby or replay its queued work.
+    auto &hub = GetDotaSessionHub();
+    REQUIRE(hub.SnapshotLobby().active);
+    const auto generation = hub.session_generation();
+    SteamAPI_Shutdown();
+    REQUIRE(!hub.SnapshotLobby().active && !hub.GetPostGameChannel().active);
+    REQUIRE(hub.session_generation() != generation);
+    REQUIRE(SteamAPI_Init());
+    sc = get_steam_client();
+    REQUIRE(sc->steam_game_coordinator->message_queue_counts().second == 0);
+    REQUIRE(sc->steam_gameserver_game_coordinator->message_queue_counts().second == 0);
+    SteamAPI_Shutdown();
     std::puts("[PASS] GC lifecycle integration tests");
     return 0;
 }

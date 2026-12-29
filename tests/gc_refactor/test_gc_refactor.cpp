@@ -694,6 +694,48 @@ void TestDotaReconnectRearmAndThreadSafety() {
     hub.ResetAllForTests();
 }
 
+void TestConcurrentLobbyCommits() {
+    auto &hub = gbe::dota::GetDotaSessionHub();
+    hub.ResetAllForTests();
+    gbe::dota::DotaLobbyState room{};
+    room.active = true;
+    room.lobby_id = 123;
+    room.room_name = "revision-0";
+    hub.PublishSharedLobby(room, "initial", true);
+    const uint64 base = hub.lobby_revision();
+    constexpr int iterations = 1000;
+    std::atomic<int> ready{0}, failures{0};
+    auto worker = [&](bool writer) {
+        ++ready;
+        while (ready.load() != 4)
+            std::this_thread::yield();
+        for (int i = 0; i < iterations; ++i) {
+            if (writer) {
+                hub.TryMutateLobby("concurrent", true, nullptr, [i](auto &next) {
+                    next.room_name = "revision-" + std::to_string(++next.tv_port);
+                    return i % 2 == 0; // Rejected candidates must not leak to readers.
+                });
+            } else {
+                uint64 revision = 0;
+                const auto snapshot = hub.SnapshotLobby(&revision);
+                if (snapshot.tv_port != revision - base ||
+                    snapshot.room_name != "revision-" + std::to_string(snapshot.tv_port))
+                    ++failures;
+            }
+        }
+    };
+    std::thread writer1(worker, true), writer2(worker, true);
+    std::thread reader1(worker, false), reader2(worker, false);
+    writer1.join();
+    writer2.join();
+    reader1.join();
+    reader2.join();
+    CHECK_EQ(failures.load(), 0);
+    CHECK_EQ(hub.lobby_revision(), base + iterations);
+    CHECK_EQ(hub.SnapshotLobby().tv_port, iterations);
+    hub.ResetAllForTests();
+}
+
 void TestEconItemVpkPersistenceFilter() {
     struct MockAttr { uint32_t def{}; };
     struct MockItem {
@@ -1359,6 +1401,7 @@ int main() {
     TestDotaSessionHubFsmAndReconnect();
     TestLanIpFilterPreservesVirtualLan();
     TestDotaReconnectRearmAndThreadSafety();
+    TestConcurrentLobbyCommits();
     TestEconItemVpkPersistenceFilter();
     TestDotaHostWearableSessionHubLifecycle();
     TestDotaP2PRedirectAndCertDelayNoPopup();

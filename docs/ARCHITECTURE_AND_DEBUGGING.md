@@ -108,10 +108,30 @@ make -C build/project/gmake/linux -j$(nproc) config=release_x64 api_regular stea
 ./build/linux/gmake/release/tests/gc_refactor/test_gc_refactor_x64
 ./build/linux/gmake/release/tests/gc_refactor/test_gc_proto_x64
 
-# 4. 用 api_regular 的目标文件运行双 GC 集成测试（Linux x64，需要 libasound.so.2）
-# 覆盖连续两局、重复开局、迟到报文、房主重连和 10 人轮询
-# 访客用例在独立的 Matchmaking 实例中模拟邀请、加入、房间设置刷新和聊天成员同步
+# 4. 直接加载 release 库，调用公开 SDK 接口，连续初始化和关闭 10 次
+ldd -r build/linux/gmake/release/regular/x64/libsteam_api.so
+bash tests/gc_refactor/run_gc_integration.sh --library build/linux/gmake/release/regular/x64/libsteam_api.so
+
+# 5. 复用 api_regular 目标文件，运行双 GC 集成测试和隔离的双进程联机测试
 bash tests/gc_refactor/run_gc_integration.sh
+LAN_ROUNDS=5 bash tests/gc_refactor/run_gc_integration.sh --lan
+```
+
+离线用例在同一客户端连续运行 100 局，交替发送 Direct 和 Wrapped 请求。每局检查比赛 ID、队列、房间列表和赛后频道。单个 GC 暂时关闭时保留对局，整个 Steam 客户端销毁时清理共享会话。最后一项测试在比赛中途关闭 SDK，再在原进程初始化。
+
+`--lan` 需要 Linux 的 `unshare`、`ip` 和创建用户及网络命名空间的权限。每轮两个进程使用各自的身份、端口和存档，只在回环网络通信。用例依次验证发现房间、加入、换位、房间修改、房主离开、接任和原房主重进。房主转移后，SO 中保留的空槽位不计入在线人数。命名空间创建失败时脚本会退出。
+
+`--sanitize` 使用独立目录 `build/gc-sanitizers`。首次构建会在该目录用 ASan 编译 Protobuf 和配套的 Abseil，避免容器注解及内存布局不一致。可用 `ABSL_SOURCE_DIR` 指向与 Protobuf 匹配的本地 Abseil 源码。模拟器和集成测试同时启用 ASan 与 UBSan。ThreadSanitizer 单独运行，覆盖共享会话的并发写入、快照与重连信息读取。
+
+```bash
+JOBS=2 bash tests/gc_refactor/run_gc_integration.sh --sanitize
+JOBS=2 bash tests/gc_refactor/run_gc_integration.sh --sanitize --lan
+
+out="$PWD/build/gc-sanitizers/tsan"
+make -C build/project/gmake/linux/test_gc_refactor -j2 config=release_x64 \
+    OBJDIR="$out/obj" TARGETDIR="$out" TARGET="$out/test" \
+    CXXFLAGS="-fsanitize=thread -g1 -fno-omit-frame-pointer" LDFLAGS="-fsanitize=thread -no-pie"
+TSAN_OPTIONS=halt_on_error=1 "$out/test"
 ```
 
 Windows x64 交叉构建环境准备好后，可在 Linux 上用 Wine 运行同一组双 GC 集成用例。脚本复用 `api_regular` 的目标文件，在临时目录中禁用联网并隔离存档。默认使用 `wine` 命令，设置 `WINE` 环境变量可指定其他 Wine 可执行文件。
@@ -121,6 +141,9 @@ Windows x64 交叉构建环境准备好后，可在 Linux 上用 Wine 运行同�
 wine build/win/msvc/release/tests/gc_refactor/test_gc_refactor_x64.exe
 wine build/win/msvc/release/tests/gc_refactor/test_gc_proto_x64.exe
 bash tests/gc_refactor/run_gc_integration.sh --wine release
+
+# 检查已构建的 DLL，需要 x86_64-w64-mingw32-g++ 编译 SDK 测试程序
+bash tests/gc_refactor/run_gc_integration.sh --library build/win/msvc/release/regular/x64/steam_api64.dll
 ```
 
 排查跨机器同步时，先核对 Dota 大厅 ID、Steam 大厅 ID 和比赛 ID。访客收到缺失的字段时保留原值，收到显式空字符串时会清空房间密码或 `lan_host_ping_location`。比赛进行中，房主采用服务器 `7034` 已确认的队伍、英雄与连接状态。离线测试覆盖快照合并和协议收发，实际网络时序与游戏界面仍需多机联测。

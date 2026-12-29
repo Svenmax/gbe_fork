@@ -52,6 +52,13 @@ jobs:
       matrix_cfg: '["release"]'
       allow_failure: false
 
+  emu-linux-gc:
+    name: "linux-gc"
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    uses: "./.github/workflows/emu-build-all-linux.yml"
+    with:
+      gc_only: true
+
   emu-linux-pr:
     name: "linux-tests"
     runs-on: "ubuntu-24.04"
@@ -69,5 +76,8 @@ jobs:
         run: |
           chmod +x ./third-party/common/linux/premake/premake5
           ./third-party/common/linux/premake/premake5 --file=premake5.lua --os=linux gmake
-          make -C build/project/gmake/linux -j4 config=release_x64 test_gc_refactor
+          make -C build/project/gmake/linux -j4 config=release_x64 test_gc_refactor \
+            CXXFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            LDFLAGS="-fsanitize=address,undefined -no-pie"
+          export UBSAN_OPTIONS=halt_on_error=1
           ./build/linux/gmake/release/tests/gc_refactor/test_gc_refactor_x64
