@@ -209,7 +209,8 @@ static void GBE_BuildDotaServerStaticLobbyObject2016(
     for (const GBE_DotaLobbyMemberState &member : effective_members) {
         const uint64 member_steam_id = member.steam_id;
         if (member_steam_id == 0ull) {
-            GBE_AppendProtoBytesField(object_2016, 1u, std::string(1u, '\0'));
+            // A vacant slot is an empty nested message. A NUL byte would be an invalid field tag.
+            GBE_AppendProtoBytesField(object_2016, 1u, {});
             continue;
         }
 
@@ -252,10 +253,8 @@ static void GBE_BuildDotaServerStaticLobbyObject2016(
 static void GBE_BuildDotaLobbyMemberObject2004(const GBE_DotaLobbyMemberState &member, uint32 lobby_state, uint32 lobby_game_state, std::string &member_state)
 {
     member_state.clear();
-    if (member.steam_id == 0ull) {
-        member_state.assign(1u, '\0');
+    if (member.steam_id == 0ull)
         return;
-    }
 
     GBE_AppendProtoFixed64Field(member_state, 1u, member.steam_id);
     if (member.hero_id != 0u)
@@ -1687,8 +1686,8 @@ void GBE_BuildDotaPracticeLobbySOObjectData(
     for (const GBE_DotaLobbyMemberState &member : effective_members) {
         std::string member_state;
         GBE_BuildDotaLobbyMemberObject2004(member, lobby.state, lobby.game_state, member_state);
-        if (!member_state.empty())
-            GBE_AppendProtoBytesField(object_2004, 120, member_state);
+        // Keep empty entries aligned with 2016 and the active/left/free indices below.
+        GBE_AppendProtoBytesField(object_2004, 120, member_state);
     }
 
     for (size_t i = 0; i < effective_members.size(); ++i) {

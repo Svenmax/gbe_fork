@@ -1830,6 +1830,9 @@ void Steam_Matchmaking::Callback(Common_Message *msg)
 
                         if (we_are_in_lobby) {
                             if (!member) {
+                                // The owner's snapshot can arrive before the targeted leave.
+                                if (m.id() == settings->get_local_steam_id().ConvertToUint64())
+                                    self_lobby_member_data.erase(lobby->room_id());
                                 trigger_lobby_member_join_leave((uint64)lobby->room_id(), (uint64)m.id(), true, true, 0.2);
                             } else if (!protobuf_message_equal(*member, m)) {
                                 trigger_lobby_dataupdate((uint64)lobby->room_id(), (uint64)m.id(), true);
@@ -1936,8 +1939,12 @@ void Steam_Matchmaking::Callback(Common_Message *msg)
                 PRINT_DEBUG("LOBBY MESSAGE: LEAVE " "%" PRIu64 "", msg->source_id());
                 CSteamID leaving_member((uint64)(msg->lobby_messages().idata() != 0 ? msg->lobby_messages().idata() : msg->source_id()));
                 const bool member_removed = leave_lobby(lobby, leaving_member);
-                if (leaving_member == settings->get_local_steam_id())
+                if (leaving_member == settings->get_local_steam_id()) {
+                    // A kick ends this membership just like LeaveLobby. Rejoining must
+                    // publish fresh member data even if the player picks the same slot.
+                    self_lobby_member_data.erase(lobby->room_id());
                     on_self_enter_leave_lobby((uint64)lobby->room_id(), lobby->type(), true);
+                }
                 if (member_removed && we_are_in_lobby) trigger_lobby_member_join_leave((uint64)lobby->room_id(), leaving_member, true, true, 0.2);
             }
 

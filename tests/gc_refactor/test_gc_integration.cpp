@@ -604,6 +604,41 @@ void test_stale_work(GC &client, GC &server) {
     }
 }
 
+void expect_kick_update(GC &gc, uint64 host_id, uint64 lobby_id) {
+    std::string frame;
+    REQUIRE(receive(gc, false, &frame) == 26);
+    GcDecodedPacket packet;
+    REQUIRE(DecodeDirectGcPacket(570, 0, 26 | kProtoMask, frame.data(), frame.size(), packet));
+    gamecoordinator::tf2::CMsgSOMultipleObjects update;
+    REQUIRE(update.ParseFromString(packet.body) && update.owner_soid().id() == lobby_id);
+    for (const auto &object : update.objects()) {
+        if (object.type_id() != 2004)
+            continue;
+        const auto *data = reinterpret_cast<const uint8 *>(object.object_data().data());
+        const auto size = object.object_data().size();
+        auto expect_index = [&](uint32 tag, uint32 expected) {
+            const auto field = GBE_FindProtoField(data, size, tag);
+            uint32 index = 0;
+            REQUIRE(GBE_ExtractProtoFieldUint32(data, size, field, index) && index == expected);
+            const size_t end = field.value_offset + field.value_size;
+            REQUIRE(!GBE_FindProtoField(data + end, size - end, tag).found);
+        };
+        expect_index(121, 0); // Only the host is active.
+        expect_index(123, 1); // Keep the guest's original index as a free slot.
+        const auto owner = GBE_FindProtoField(data, size, 120);
+        REQUIRE(owner.found && owner.wire_type == 2);
+        const auto *member = data + owner.value_offset;
+        uint64 id = 0;
+        REQUIRE(GBE_ExtractProtoFieldUint64(member, owner.value_size,
+                GBE_FindProtoField(member, owner.value_size, 1), id) && id == host_id);
+        const size_t next = owner.value_offset + owner.value_size;
+        const auto vacant = GBE_FindProtoField(data + next, size - next, 120);
+        REQUIRE(vacant.found && vacant.wire_type == 2 && vacant.value_size == 0);
+        return;
+    }
+    REQUIRE(false);
+}
+
 // Each peer has its own Steam client, storage, sockets and session hub. Advance
 // only after observing the peer's change through the real matchmaking transport.
 void test_lan_peer(Steam_Client &sc, bool host) {
@@ -613,11 +648,12 @@ void test_lan_peer(Steam_Client &sc, bool host) {
     auto &hub = GetDotaSessionHub();
     const auto self = sc.settings_client->get_local_steam_id().ConvertToUint64();
     REQUIRE(!sc.settings_client->disable_networking);
-    auto wait_for = [&](const char *event, auto condition) {
+    auto wait_for = [&](const char *event, auto condition, uint32 keep_from = 0) {
         const auto deadline = steady_clock::now() + seconds(15);
         do {
             sc.RunCallbacks(true, false);
-            while (gc.message_queue_counts().second)
+            uint32 type = 0;
+            while (gc.peek_front_incoming_message(&type, nullptr) && type != keep_from)
                 receive(gc, false);
             if (condition(hub.SnapshotLobby()))
                 return;
@@ -636,6 +672,14 @@ void test_lan_peer(Steam_Client &sc, bool host) {
         REQUIRE(receive(gc, false) == 24);
         REQUIRE(receive(gc, false) == 7113);
         REQUIRE(hub.SnapshotLobby().lobby_id == id);
+    };
+    auto join_chat = [&] {
+        gamecoordinator::dota::CMsgDOTAJoinChatChannel chat;
+        chat.set_channel_name("Lobby_" + std::to_string(hub.SnapshotLobby().lobby_id));
+        chat.set_channel_type(3);
+        send_request(gc, 7009, false, chat.SerializeAsString());
+        REQUIRE(receive(gc, false) == 7010);
+        REQUIRE(hub.SnapshotLobby().has_chat_channel);
     };
     auto rename = [&](const char *name) {
         gamecoordinator::dota::CMsgPracticeLobbySetDetails edit;
@@ -677,6 +721,16 @@ void test_lan_peer(Steam_Client &sc, bool host) {
         wait_for("guest slot", [&](const auto &s) { return peer_in_slot(s, 2); });
         rename("Updated");
         wait_for("guest confirmation", [&](const auto &s) { return peer_in_slot(s, 3); });
+        join_chat();
+        const auto before = hub.SnapshotLobby();
+        REQUIRE(before.members.size() == 2 && before.members.front().steam_id == self);
+        gamecoordinator::dota::CMsgPracticeLobbyKick kick;
+        kick.set_account_id(before.members.back().account_id);
+        send_request(gc, 7081, false, kick.SerializeAsString());
+        expect_kick_update(gc, self, initial.lobby_id);
+        REQUIRE(alone(hub.SnapshotLobby()));
+        wait_for("kicked guest rejoining", [&](const auto &s) { return peer_in_slot(s, 5); });
+        REQUIRE(hub.SnapshotLobby().members.back().steam_id == before.members.back().steam_id);
         leave();
         wait_for("new owner's publication", [&](const auto &) {
             Lobby room;
@@ -703,9 +757,24 @@ void test_lan_peer(Steam_Client &sc, bool host) {
         join(found.lobby_id);
         select_slot(2);
         wait_for("room edit", [](const auto &s) { return s.room_name == "Updated" && s.members.size() == 2; });
+        join_chat();
+        // Let the GC observe a confirmed generic membership before signalling readiness.
+        wait_for("guest membership", [&](const auto &s) {
+            return mm.GetNumLobbyMembers(CSteamID(s.generic_lobby_id)) == 2;
+        });
         select_slot(3);
+        wait_for("kick", [](const auto &s) { return !s.active; }, 25);
+        std::string frame, unsub;
+        REQUIRE(GBE_BuildDotaLobbyCacheUnsubscribedPayload(found.lobby_id, unsub));
+        REQUIRE(receive(gc, false, &frame) == 25 && frame == unsub);
+        REQUIRE(receive(gc, false, &frame) == 7102);
+        GcDecodedPacket popup;
+        REQUIRE(DecodeDirectGcPacket(570, 0, 7102 | kProtoMask, frame.data(), frame.size(), popup));
+        REQUIRE(popup.body == "\x08\x01");
+        join(found.lobby_id);
+        select_slot(5); // A fresh slot distinguishes rejoining from stale member data.
         wait_for("ownership transfer", alone);
-        REQUIRE(hub.SnapshotLobby().owner_slot == 3);
+        REQUIRE(hub.SnapshotLobby().owner_slot == 5);
         rename("Transferred");
         wait_for("old owner rejoining", [&](const auto &s) { return peer_in_slot(s, 4); });
         REQUIRE(hub.SnapshotLobby().owner_steam_id == self);

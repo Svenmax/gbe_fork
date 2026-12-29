@@ -608,7 +608,7 @@ void TestPracticeLobbySoBuildersInGameAndMemberEquality() {
     guest_m.hero_id = 1u;
     guest_m.connected = true;
     guest_m.name = "GuestPlayer";
-    lobby.members = {host_m, guest_m};
+    lobby.members = {host_m, {}, guest_m}; // A kick left the middle slot vacant.
 
     std::string obj_2015, obj_2016, obj_2004, obj_2014;
     GBE_BuildDotaPracticeLobbySOObjectData(
@@ -621,6 +621,36 @@ void TestPracticeLobbySoBuildersInGameAndMemberEquality() {
     // Verify object_2004 has broadcast_channel (field 58) and owner member (field 120) has field 16 == 1 (DISCONNECTED)
     const auto *b2004 = reinterpret_cast<const uint8 *>(obj_2004.data());
     CHECK_TRUE(GBE_FindProtoField(b2004, obj_2004.size(), 58u).found);
+    uint32 vacant = 0;
+    CHECK_TRUE(GBE_ExtractProtoFieldUint32(
+        b2004, obj_2004.size(), GBE_FindProtoField(b2004, obj_2004.size(), 123u), vacant));
+    CHECK_EQ(vacant, 1u);
+
+    // Both SO arrays must keep the same indices. A single NUL is an invalid protobuf tag.
+    auto check_slots = [&](const uint8 *data, size_t size, uint32 field) {
+        for (uint64 expected : {host_m.steam_id, uint64{0}, guest_m.steam_id}) {
+            const auto slot = GBE_FindProtoField(data, size, field);
+            CHECK_TRUE(slot.found && slot.wire_type == 2u);
+            if (!slot.found)
+                return;
+            const auto *member = data + slot.value_offset;
+            if (expected == 0) {
+                CHECK_EQ(slot.value_size, 0u);
+            } else {
+                uint64 id = 0;
+                CHECK_TRUE(GBE_ExtractProtoFieldUint64(
+                    member, slot.value_size, GBE_FindProtoField(member, slot.value_size, 1u), id));
+                CHECK_EQ(id, expected);
+            }
+            const size_t consumed = slot.value_offset + slot.value_size;
+            data += consumed;
+            size -= consumed;
+        }
+        CHECK_TRUE(!GBE_FindProtoField(data, size, field).found);
+    };
+    check_slots(b2004, obj_2004.size(), 120u);
+    check_slots(b2016, obj_2016.size(), 1u);
+
     std::string first_member_2004;
     CHECK_TRUE(GBE_ExtractProtoFieldBytes(
         b2004, obj_2004.size(), GBE_FindProtoField(b2004, obj_2004.size(), 120u), first_member_2004));
