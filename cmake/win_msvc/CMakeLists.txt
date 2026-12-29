@@ -237,6 +237,7 @@ add_executable(test_gc_refactor
     "${GBE_ROOT}/dll/diag/gbe_diag_log.cpp"
     "${GBE_ROOT}/dll/diag/gc_packet_recorder.cpp"
     "${GBE_ROOT}/dll/gc_common/gc_wire_envelope.cpp"
+    "${GBE_ROOT}/dll/gc_common/gc_message_queue.cpp"
     "${GBE_ROOT}/dll/gc_common/vpk_vdf_reader.cpp"
     "${GBE_ROOT}/dll/dota2/econ_unlock_items.cpp"
     "${GBE_ROOT}/dll/dota2/dota_session_hub.cpp"

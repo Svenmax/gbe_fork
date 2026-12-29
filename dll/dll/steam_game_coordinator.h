@@ -20,6 +20,7 @@
 
 #include "base.h"
 #include "econ_item.h"
+#include "gc_common/gc_message_queue.h"
 #include <functional>
 #include <memory>
 #include <utility>
@@ -51,21 +52,10 @@ public ISteamGameCoordinator
     class RunEveryRunCB *run_every_runcb{};
     bool is_server{};
 
-    struct GC_Message
-    {
-        uint32 msg_type{};
-        std::string msg_body;
-        std::chrono::high_resolution_clock::time_point created{};
-        double post_in{};
-        uint64 sequence{};
-        std::function<void()> on_ready;
-        // Runs only after a successful copy and pop, never on discard or buffer retry.
-        std::function<void()> on_retrieved;
+    gbe::gc::MessageQueue messages_{
+        [this](uint32 size) { post_message_available_callback(size); },
+        [this](uint32 type, const std::string &body) { trace_received(type, body); }
     };
-
-    std::vector<GC_Message> pending_messages;
-    std::queue<GC_Message> incoming_messages;
-    uint64 pending_message_sequence{};
 
     enum GC_Profile
     {
@@ -79,10 +69,6 @@ public ISteamGameCoordinator
     GC_Profile gc_profile{};
     bool is_portal2{};
     bool gc_initialized{};
-    bool delay_init{};
-    bool welcome_received{};
-    std::chrono::high_resolution_clock::time_point welcome_time{};
-
     std::unique_ptr<gbe::dota::DotaGcCoordinator> dota_gc_;
 
     std::vector<Econ_Item> items;
@@ -103,8 +89,7 @@ public ISteamGameCoordinator
     Steam_User_Items *client_items();
     Steam_GameServer_Items *server_items();
     void parse_gc_config();
-    bool is_welcome_message(const GC_Message &message);
-    void apply_ready_hook(GC_Message &message);
+    void trace_received(uint32 type, const std::string &body);
     void push_incoming(uint32 msg_type, const std::string &message, double delay = 0.1, std::function<void()> on_ready = {});
     void push_incoming_now(uint32 msg_type, const std::string &message, std::function<void()> on_ready = {},
                            std::function<void()> on_retrieved = {});
@@ -158,7 +143,7 @@ public:
 
     bool is_server_gc() const noexcept { return is_server; }
     bool is_gc_initialized() const noexcept { return gc_initialized; }
-    bool has_welcome_received() const noexcept { return welcome_received; }
+    bool has_welcome_received() const noexcept { return messages_.WelcomeReceived(); }
 
     gbe::dota::DotaGcCoordinator *dota_coordinator() noexcept { return dota_gc_.get(); }
     const gbe::dota::DotaGcCoordinator *dota_coordinator() const noexcept { return dota_gc_.get(); }
@@ -192,7 +177,7 @@ public:
     std::pair<size_t, size_t> discard_queued_messages_if(const std::function<bool(uint32 masked_emsg)> &pred);
     bool has_queued_incoming_emsg(uint32 masked_emsg) const;
     bool peek_front_incoming_message(uint32 *out_masked_emsg, uint32 *out_size) const;
-    std::pair<size_t, size_t> message_queue_counts() const noexcept { return {pending_messages.size(), incoming_messages.size()}; }
+    std::pair<size_t, size_t> message_queue_counts() const noexcept { return messages_.Sizes(); }
 
     const std::vector<Econ_Item> &load_items_from_file();
     void save_items_to_file();

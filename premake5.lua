@@ -1357,6 +1357,7 @@ project "test_gc_refactor"
         "dll/diag/gc_packet_recorder.cpp",
         "dll/diag/gc_packet_recorder.h",
         "dll/gc_common/gc_wire_envelope.cpp",
+        "dll/gc_common/gc_message_queue.cpp",
         "dll/gc_common/gc_wire_envelope.h",
         "dll/gc_common/gc_message_router.h",
         "dll/gc_common/vpk_vdf_reader.cpp",

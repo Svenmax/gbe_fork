@@ -2,6 +2,7 @@
 #include "diag/gc_packet_recorder.h"
 #include "gc_common/gc_wire_envelope.h"
 #include "gc_common/gc_message_router.h"
+#include "gc_common/gc_message_queue.h"
 #include "gc_common/vpk_vdf_reader.h"
 #include "dota2/econ_unlock_items.h"
 #include "dota2/dota_session_hub.h"
@@ -692,6 +693,44 @@ void TestDotaReconnectRearmAndThreadSafety() {
     CHECK_EQ(bad_reads.load(), 0);
 
     hub.ResetAllForTests();
+}
+
+void TestMessageQueueDeadlines() {
+    using Queue = gbe::gc::MessageQueue;
+    using namespace std::chrono;
+    std::vector<uint32_t> notifications;
+    Queue queue([&](auto size) { notifications.push_back(size); });
+    const auto t = Queue::Clock::time_point{};
+    int ready = 0;
+    queue.WaitForWelcome();
+    queue.Schedule(42, "first", t, [&] { ++ready; });
+    queue.Schedule(43, "second", t);
+    queue.Schedule(4004 | gbe::gc::kProtoMask, "ok", t + milliseconds(1));
+    queue.Poll(t);
+    CHECK_EQ(queue.Sizes().second, 0u);
+    queue.Poll(t + milliseconds(1));
+    uint32_t type = 0, size = 0;
+    char buf[8]{};
+    CHECK_TRUE(queue.Read(type, buf, 1, size, t) == Queue::ReadResult::BufferTooSmall);
+    CHECK_TRUE(!queue.WelcomeReceived());
+    CHECK_TRUE(queue.Read(type, buf, sizeof(buf), size, t + milliseconds(1)) == Queue::ReadResult::Delivered);
+    queue.Poll(t + milliseconds(200));
+    CHECK_EQ(ready, 0);
+    queue.Poll(t + milliseconds(202));
+    CHECK_EQ(ready, 1);
+    CHECK_TRUE(queue.Read(type, buf, sizeof(buf), size, t) == Queue::ReadResult::Delivered);
+    CHECK_EQ(type, 42u);
+    CHECK_TRUE(queue.Read(type, buf, sizeof(buf), size, t) == Queue::ReadResult::Delivered);
+    CHECK_EQ(type, 43u);
+    CHECK_TRUE((notifications == std::vector<uint32_t>{2, 5, 6, 6}));
+    queue.Schedule(44, "a", t, [&] { queue.Discard([](auto id) { return id == 45; }); });
+    queue.Schedule(45, "b", t, [&] { CHECK_TRUE(false); });
+    queue.Poll(t);
+    CHECK_EQ(queue.Sizes().second, 1u);
+    queue.Clear();
+    CHECK_TRUE(queue.WelcomeReceived());
+    queue.Reset();
+    CHECK_TRUE(!queue.WelcomeReceived());
 }
 
 void TestConcurrentLobbyCommits() {
@@ -1401,6 +1440,7 @@ int main() {
     TestDotaSessionHubFsmAndReconnect();
     TestLanIpFilterPreservesVirtualLan();
     TestDotaReconnectRearmAndThreadSafety();
+    TestMessageQueueDeadlines();
     TestConcurrentLobbyCommits();
     TestEconItemVpkPersistenceFilter();
     TestDotaHostWearableSessionHubLifecycle();
