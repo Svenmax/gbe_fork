@@ -142,7 +142,6 @@ void DotaGcCoordinator::MaybePrimeServerWelcomeFromCache(const char *reason)
     std::string runtime_cache_message;
     const bool built_runtime_cache = BuildAuthoritativePracticeLobbyCacheSubscribed(
         lobby,
-        lobby.owner_name,
         runtime_cache_message,
         true);
 
@@ -268,172 +267,56 @@ bool DotaGcCoordinator::HandleConnectedPlayersRequest(const gc::GcDecodedPacket 
 {
     const auto *body = reinterpret_cast<const uint8 *>(packet.body.data());
     const size_t body_size = packet.body.size();
-    const uint32 request_emsg = packet.inner_emsg;
     const bool has_source_job = packet.has_source_job;
     const uint64 source_job = packet.source_job_id;
 
     const GBE_Dota7034RequestShape request_shape = GBE_ParseDota7034RequestShape(body, body_size);
     DotaLobbyState lobby = CurrentLobby();
 
-    if (lobby.active && lobby.lobby_id != 0 && lobby.match_id != 0 && (lobby.server_id != 0 || !lobby.connect.empty())) {
-        const uint64 owner_steam64 = GetLobbyOwnerSteamId();
-
-        // Process ALL repeated player drafts (not just index 0).
-        for (const auto &draft : request_shape.drafts) {
-            if (draft.steam_id == 0ull)
-                continue;
-            const uint32 slot_1based = draft.has_team_slot ? (draft.team_slot + 1u) : 0u;
-            bool need_draft_mutate = false;
-            if (draft.steam_id == owner_steam64) {
-                if ((draft.has_team && lobby.owner_team != draft.team) ||
-                    (slot_1based != 0u && lobby.owner_slot != slot_1based)) {
-                    need_draft_mutate = true;
+    if (match::CanProgress(lobby) && !ShouldSuppressAbandonedLobby(lobby.lobby_id) &&
+        (lobby.server_id != 0 || !lobby.connect.empty())) {
+        auto &hub = GetDotaSessionHub();
+        if (!request_shape.connected_players.empty() || !request_shape.disconnected_players.empty() ||
+            !request_shape.drafts.empty()) {
+            const uint32 previous_hero = lobby.owner_hero_id;
+            auto updated = hub.TryMutateLobby("7034_roster", is_server_, &host_, [&](DotaLobbyState &s) {
+                return match::UpdateRoster(s, request_shape, GetLobbyOwnerSteamId(s));
+            });
+            if (updated) {
+                lobby = std::move(*updated);
+                OnLobbyCommitted(lobby, "7034_roster", true);
+                const uint64 owner = GetLobbyOwnerSteamId(lobby);
+                if (is_server_ && lobby.owner_hero_id && lobby.owner_hero_id != previous_hero) {
+                    const bool replayed = ReplayHostEquippedItemsAndRefreshWearables(
+                        owner, source_job, "7034_owner_hero_known_server", true);
+                    if (replayed && request_shape.has_game_state && request_shape.game_state == 4u)
+                        hub.MarkHostPreGameEquipPushed(lobby.lobby_id, owner, lobby.owner_hero_id);
                 }
-            }
-            for (const auto &m : lobby.members) {
-                if (m.steam_id == draft.steam_id) {
-                    if ((draft.has_team && m.team != draft.team) ||
-                        (slot_1based != 0u && m.slot != slot_1based)) {
-                        need_draft_mutate = true;
-                    }
-                    break;
-                }
-            }
-            if (need_draft_mutate) {
-                lobby = MutateAuthoritativeLobby("7034_draft_team_slot", [&](DotaLobbyState &s) {
-                    if (draft.steam_id == owner_steam64) {
-                        if (draft.has_team)
-                            s.owner_team = draft.team;
-                        if (slot_1based != 0u)
-                            s.owner_slot = slot_1based;
-                    }
-                    for (auto &m : s.members) {
-                        if (m.steam_id == draft.steam_id) {
-                            if (draft.has_team)
-                                m.team = draft.team;
-                            if (slot_1based != 0u)
-                                m.slot = slot_1based;
-                        }
-                    }
-                });
             }
         }
 
-        // Process ALL repeated connected players (hero assignments + connection status).
-        for (const auto &cp : request_shape.connected_players) {
-            if (cp.steam_id == 0ull)
-                continue;
-            if (cp.has_hero_id && cp.hero_id != 0u) {
-                bool hero_changed = (cp.steam_id == owner_steam64 && lobby.owner_hero_id != cp.hero_id);
-                if (!hero_changed) {
-                    for (const auto &m : lobby.members) {
-                        if (m.steam_id == cp.steam_id && m.hero_id != cp.hero_id) {
-                            hero_changed = true;
-                            break;
-                        }
-                    }
-                }
-                if (hero_changed) {
-                    lobby = MutateAuthoritativeLobby("7034_connected_player_hero", [&](DotaLobbyState &s) {
-                        if (cp.steam_id == owner_steam64)
-                            s.owner_hero_id = cp.hero_id;
-                        for (auto &member : s.members) {
-                            if (member.steam_id == cp.steam_id)
-                                member.hero_id = cp.hero_id;
-                        }
-                    });
-
-                    if (is_server_ && cp.steam_id == owner_steam64) {
-                        if (ReplayHostEquippedItemsAndRefreshWearables(owner_steam64, source_job, "7034_owner_hero_known_server", true)) {
-                            if (request_shape.has_game_state && request_shape.game_state == 4u) {
-                                GetDotaSessionHub().MarkHostPreGameEquipPushed(lobby.lobby_id, owner_steam64, lobby.owner_hero_id);
-                            }
-                        }
-                    }
-                }
-            }
-            if (SetLobbyMemberConnected(cp.steam_id, true, "7034_connected_player"))
-                lobby = CurrentLobby();
+        const auto steps = progression_.OnPlayers(lobby, request_shape, GetLobbyOwnerSteamId(lobby),
+                                                   hub.session_generation(), match::Progression::Clock::now());
+        for (auto step : steps) {
+            if (!TryQueueMatchStep(step, "7034_launch"))
+                break;
         }
 
-        // Process ALL repeated disconnected players.
-        for (const auto &dp : request_shape.disconnected_players) {
-            if (dp.steam_id == 0ull)
-                continue;
-            if (SetLobbyMemberConnected(dp.steam_id, false, "7034_disconnected_player"))
-                lobby = CurrentLobby();
-        }
-
-        if (lobby.state == 1u &&
-            lobby.game_state == 0u &&
-            lobby.launch_phase >= GBE_kDotaLaunchPhaseSetupSynced &&
-            lobby.launch_4511_seen) {
-            if (TryAdvanceLaunchToRun("runtime packet after matched 4511/7034", request_emsg, source_job, "7034_launch_run_after_4511"))
-                lobby = CurrentLobby();
-        }
-
-        const bool request_advances_to_hero_selection = request_shape.has_game_state && request_shape.game_state >= 2u;
-        const bool request_advances_to_strategy_time =
-            (request_shape.has_game_state && request_shape.game_state >= 3u) ||
-            (request_shape.has_send_reason && request_shape.send_reason == 10u);
-
-        if (lobby.state == 2u && lobby.game_state == 1u) {
-            if (!TryQueueRuntimeLobbyDetailsUpdate("runtime packet after 8870/7034 wait_for_players", request_emsg, source_job, 2u, 1u))
-                return true;
+        // A stable standalone poll already has the committed roster. LAN polls
+        // must still merge the current matchmaking snapshot before replying.
+        if ((!steps.empty() || lobby.generic_lobby_id != 0) && !CaptureCurrentLobbyState("7034_launch_poll", lobby))
             lobby = CurrentLobby();
-            if (request_advances_to_hero_selection) {
-                uint32 remote_count = 0u;
-                uint32 connected_remote_count = 0u;
-                if (!ShouldHoldLanLaunchForRemoteMembers(2u, &remote_count, &connected_remote_count)) {
-                    (void)TryQueueRuntimeLobbyDetailsUpdate("runtime packet after 8870/7034 hero_selection", request_emsg, source_job, 2u, 2u);
-                    lobby = CurrentLobby();
-                }
-            }
-        }
-
-        if (lobby.state == 2u && lobby.game_state == 0u && lobby.launch_phase >= GBE_kDotaLaunchPhaseRunQueued) {
-            (void)TryQueuePrelaunch021("runtime wait_for_players after 7034", request_emsg, source_job);
-            lobby = CurrentLobby();
-        }
-
-        if (lobby.state == 2u && lobby.game_state == 2u && request_advances_to_strategy_time) {
-            uint32 remote_count = 0u;
-            uint32 connected_remote_count = 0u;
-            if (!ShouldHoldLanLaunchForRemoteMembers(3u, &remote_count, &connected_remote_count)) {
-                (void)TryQueueRuntimeLobbyDetailsUpdate("runtime packet after 8330/7034 strategy_time", request_emsg, source_job, 2u, 3u);
-                lobby = CurrentLobby();
-            }
-        }
-
-        if (lobby.state == 2u &&
-            lobby.game_state == 2u &&
-            request_shape.has_game_state && request_shape.game_state == 2u &&
-            request_shape.has_send_reason && request_shape.send_reason == 2u &&
-            lobby.game_mode == 1u) {
-            uint32 remote_count = 0u;
-            uint32 connected_remote_count = 0u;
-            if (!ShouldHoldLanLaunchForRemoteMembers(3u, &remote_count, &connected_remote_count)) {
-                // Rebuild the payload from live state when due. Repeated polls must not extend the deadline.
-                const uint64 generation = GetDotaSessionHub().session_generation();
-                if (strategy_fallback_due_ == std::chrono::steady_clock::time_point{} ||
-                    strategy_fallback_generation_ != generation) {
-                    strategy_fallback_generation_ = generation;
-                    strategy_fallback_due_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-                }
-            }
-        }
-
-        if (!(lobby.state == 2u && lobby.game_state == 10u)) {
-            (void)SendPracticeLobbyDetailsUpdate(packet.delivery, "7034_launch_poll");
-            lobby = CurrentLobby();
+        if (lobby.active && !(lobby.state == 2u && lobby.game_state == 10u)) {
+            std::string details;
+            if (BuildAuthoritativePracticeLobbyDetailsUpdate(lobby, details))
+                SendGcPacket(packet.delivery, GBE_kDotaPracticeLobbyDetailsUpdate, details);
         }
     }
 
-    lobby = CurrentLobby();
     DotaGcCoordinator *client_dota = PeerCoordinator();
-    const uint64 owner_steam64 = GetLobbyOwnerSteamId();
+    const uint64 owner_steam64 = GetLobbyOwnerSteamId(lobby);
 
-    if (is_server_ && lobby.active && lobby.lobby_id != 0 &&
+    if (is_server_ && match::CanProgress(lobby) &&
         lobby.owner_hero_id != 0u && owner_steam64 != 0ull &&
         !GetDotaSessionHub().HasRefreshedHostLocalWearables(lobby.lobby_id, owner_steam64, lobby.owner_hero_id)) {
         (void)ReplayHostEquippedItemsAndRefreshWearables(owner_steam64, source_job, "7034_shared_owner_hero_equip_replay", false);
@@ -465,7 +348,6 @@ bool DotaGcCoordinator::HandleConnectedPlayersRequest(const gc::GcDecodedPacket 
         }
     }
 
-    lobby = CurrentLobby();
     std::string response_message;
     if (!GBE_BuildDota7034ConnectedPlayersResponsePayload(
             owner_steam64,
@@ -630,6 +512,8 @@ bool DotaGcCoordinator::HandleGameServerInfoRequest(const gc::GcDecodedPacket &p
                     s.connect = runtime_connect;
                 }
             }
+            if (match::HasServerSetup(s) && s.launch_phase < GBE_kDotaLaunchPhaseSetupSynced)
+                s.launch_phase = GBE_kDotaLaunchPhaseSetupSynced;
             if (tv_secret_code != 0)
                 s.tv_secret_code = tv_secret_code;
             if (tv_port != 0)
@@ -642,15 +526,7 @@ bool DotaGcCoordinator::HandleGameServerInfoRequest(const gc::GcDecodedPacket &p
         PublishPracticeLobbyMetadata("4508_game_server_info");
     }
 
-    lobby = CurrentLobby();
-    if (HasLaunchServerSetupSync(lobby))
-        MarkLaunchPhase(GBE_kDotaLaunchPhaseSetupSynced, "4508_game_server_info");
-
-    lobby = CurrentLobby();
-    if (lobby.state == 1u && lobby.game_state == 0u && HasLaunchServerSetupSync(lobby)) {
-        (void)TryAdvanceLaunchToRun("runtime packet after 4508", packet.inner_emsg, packet.source_job_id, "4508_launch_run");
-    }
-
+    TryQueueMatchStep(match::Step::Run, "4508_launch_run");
     return true;
 }
 
@@ -1036,18 +912,12 @@ const gc::GcMessageRouter<DotaGcCoordinator> &DotaGcCoordinator::UnifiedRouter()
         r.Register(7034u, "ConnectedPlayers(7034)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
             return gc.HandleConnectedPlayersRequest(p);
         });
-        r.Register(4506u, "GameServerInfo4506", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            const DotaLobbyState lobby = gc.CurrentLobby();
-            if (lobby.state == 1u && lobby.game_state == 0u && gc.HasLaunchServerSetupSync(lobby)) {
-                (void)gc.TryAdvanceLaunchToRun("runtime packet after 4506 stall recovery", p.inner_emsg, p.source_job_id, "4506_launch_run");
-            }
+        r.Register(4506u, "GameServerInfo4506", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &) {
+            gc.TryQueueMatchStep(match::Step::Run, "4506_launch_run");
             return true;
         });
-        r.Register(GBE_kSteamTicketAuthComplete, "TicketAuthComplete(5429)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &p) {
-            const DotaLobbyState lobby = gc.CurrentLobby();
-            if (lobby.state == 1u && lobby.game_state == 0u && gc.HasLaunchServerSetupSync(lobby)) {
-                (void)gc.TryAdvanceLaunchToRun("runtime packet after 5429", p.inner_emsg, p.source_job_id, "5429_launch_run");
-            }
+        r.Register(GBE_kSteamTicketAuthComplete, "TicketAuthComplete(5429)", [](DotaGcCoordinator &gc, const gc::GcDecodedPacket &) {
+            gc.TryQueueMatchStep(match::Step::Run, "5429_launch_run");
             return true;
         });
         r.Register(8870u, "ServerRuntime8870", [](DotaGcCoordinator &, const gc::GcDecodedPacket &) {
@@ -1134,7 +1004,7 @@ bool DotaGcCoordinator::HandleMessage(uint32 unMsgType, const void *pubData, uin
         const DotaLobbyState lobby = CurrentLobby();
         if (is_server_ && lobby.active && lobby.lobby_id != 0) {
             std::string runtime_cache_message;
-            if (BuildAuthoritativePracticeLobbyCacheSubscribed(lobby, lobby.owner_name, runtime_cache_message, true)) {
+            if (BuildAuthoritativePracticeLobbyCacheSubscribed(lobby, runtime_cache_message, true)) {
                 RecordLobbyCacheSubscriptionState(runtime_cache_message, "server_welcome_current_cache_subscribed");
                 host_.push_incoming_immediate(GBE_kDotaCacheSubscribed | GBE_kProtoMask, runtime_cache_message);
             }

@@ -5,6 +5,7 @@
 #include "gc_common/gc_wire_envelope.h"
 #include "dota2/dota_capture_templates.h"
 #include "dota2/dota_session_hub.h"
+#include "dota2/dota_match_state.h"
 #include "dota2/dota_so_proto_builders.h"
 #include "dll/steam_game_coordinator.h"
 #include "dll/dll.h"
@@ -247,6 +248,30 @@ void TestConnectedPlayers7034RepeatedAndSignedLead() {
     CHECK_EQ(shape.disconnected_players[0].steam_id, kP4);
     CHECK_EQ(shape.drafts.size(), static_cast<size_t>(3));
 
+    // The first update for a newcomer already carries a draft and a hero.
+    gbe::dota::DotaLobbyState roster{};
+    roster.owner_steam_id = kP1;
+    roster.members.resize(2);
+    roster.members[0].steam_id = kP1;
+    roster.members[0].leaver_status = 1;
+    roster.members[1].steam_id = kP4;
+    roster.members[1].connected = true;
+    CHECK_TRUE(gbe::dota::match::UpdateRoster(roster, shape, kP1));
+    CHECK_TRUE(roster.owner_connected);
+    CHECK_EQ(roster.owner_slot, 1u);
+    CHECK_EQ(roster.owner_hero_id, 1u);
+    CHECK_EQ(roster.members[0].leaver_status, 0u);
+    CHECK_TRUE(!roster.members[1].connected);
+    CHECK_EQ(roster.members.size(), 4u);
+    if (roster.members.size() == 4) {
+        CHECK_EQ(roster.members[2].steam_id, kP2);
+        CHECK_EQ(roster.members[2].slot, 2u);
+        CHECK_EQ(roster.members[2].hero_id, 74u);
+        CHECK_EQ(roster.members[3].team, 1u);
+        CHECK_EQ(roster.members[3].hero_id, 138u);
+    }
+    CHECK_TRUE(!gbe::dota::match::UpdateRoster(roster, shape, kP1));
+
     std::vector<GBE_DotaLobbyMemberState> members(4);
     members[0].steam_id = kP1; members[0].team = 0u; members[0].slot = 1u; members[0].hero_id = 1u; members[0].connected = true;
     members[1].steam_id = kP2; members[1].team = 0u; members[1].slot = 2u; members[1].hero_id = 74u; members[1].connected = true;
@@ -268,6 +293,75 @@ void TestConnectedPlayers7034RepeatedAndSignedLead() {
     CHECK_EQ(parsed_resp.disconnected_players_size(), 1);
     CHECK_EQ(parsed_resp.drafts_size(), 3);
     CHECK_EQ(parsed_resp.radiant_lead(), -4250);
+}
+
+void TestMatchProgression() {
+    using namespace gbe::dota;
+    using namespace gbe::dota::match;
+    DotaLobbyState lobby{};
+    lobby.active = true;
+    lobby.lobby_id = 11;
+    lobby.owner_steam_id = 22;
+    lobby.lan = true;
+    lobby.game_mode = 1;
+    CHECK_TRUE(CanLaunch(lobby));
+    lobby.match_id = 33;
+    lobby.game_start_time = 123;
+    BeginSetup(lobby);
+    CHECK_TRUE(!CanLaunch(lobby));
+    CHECK_TRUE(!ApplyStep(lobby, Step::Run, 22));
+    lobby.connect = "192.168.1.10:27015";
+    BeginSetup(lobby);
+    CHECK_EQ(lobby.launch_phase, GBE_kDotaLaunchPhaseSetupSynced);
+    Progression progression;
+    const auto start = Progression::Clock::time_point{};
+    GBE_Dota7034RequestShape poll{};
+    poll.has_game_state = true;
+    poll.game_state = 3;
+    auto plan = [&] { return progression.OnPlayers(lobby, poll, 22, 1, start); };
+    CHECK_TRUE(plan().empty()); // Waiting for 4511.
+    lobby.launch_4511_seen = true;
+    CHECK_TRUE((plan() == std::vector<Step>{Step::Run, Step::WaitForPlayers}));
+    for (auto step : plan())
+        CHECK_TRUE(ApplyStep(lobby, step, 22));
+    CHECK_EQ(lobby.game_state, 1u);
+    CHECK_TRUE(!ApplyStep(lobby, Step::StrategyTime, 22));
+    lobby.members.emplace_back().steam_id = 44;
+    CHECK_TRUE((plan() == std::vector<Step>{Step::WaitForPlayers}));
+    CHECK_TRUE(!ApplyStep(lobby, Step::HeroSelection, 22));
+    lobby.members[0].connected = true;
+    CHECK_TRUE((plan() == std::vector<Step>{Step::WaitForPlayers, Step::HeroSelection, Step::StrategyTime}));
+    CHECK_TRUE(ApplyStep(lobby, Step::HeroSelection, 22));
+
+    poll.game_state = 2;
+    poll.has_send_reason = true;
+    poll.send_reason = 2;
+    CHECK_TRUE(plan().empty());
+    const auto early = start + std::chrono::milliseconds(999);
+    const auto due = start + std::chrono::seconds(1);
+    CHECK_TRUE(!progression.TakeStrategyFallback(lobby, 1, early));
+    progression.OnPlayers(lobby, poll, 22, 1, early);
+    CHECK_TRUE(progression.TakeStrategyFallback(lobby, 1, due)); // A second poll doesn't extend it.
+    CHECK_TRUE(!progression.TakeStrategyFallback(lobby, 1, due));
+    plan();
+    CHECK_TRUE(!progression.TakeStrategyFallback(lobby, 2, due)); // Session changed.
+    plan();
+    poll.send_reason = 10;
+    CHECK_TRUE((plan() == std::vector<Step>{Step::StrategyTime}));
+    CHECK_TRUE(!progression.TakeStrategyFallback(lobby, 1, due)); // Explicit transition cancels timer.
+    lobby.members[0].connected = false;
+    CHECK_TRUE(!ApplyStep(lobby, Step::StrategyTime, 22));
+    lobby.members[0].connected = true;
+    CHECK_TRUE(ApplyStep(lobby, Step::StrategyTime, 22));
+    CHECK_TRUE(!ApplyStep(lobby, Step::HeroSelection, 22));
+    BeginSignout(lobby);
+    CHECK_EQ(lobby.state, 2u);
+    CHECK_EQ(lobby.game_state, 6u);
+    EnterPostGame(lobby);
+    CHECK_TRUE(!CanLaunch(lobby));
+    CHECK_TRUE(plan().empty());
+    for (auto step : {Step::Run, Step::WaitForPlayers, Step::HeroSelection, Step::StrategyTime})
+        CHECK_TRUE(!ApplyStep(lobby, step, 22));
 }
 
 void TestPracticeLobbySoBuildersInGameAndMemberEquality() {
@@ -516,6 +610,7 @@ void TestPacketRecorderAppIdIsolationWithProtobuf() {
 int main() {
     TestWrappedWelcomeHandshakeAndVariableWidthVersions();
     TestConnectedPlayers7034RepeatedAndSignedLead();
+    TestMatchProgression();
     TestPracticeLobbySoBuildersInGameAndMemberEquality();
     TestLaunchCacheTemplateUnwrapOrderAndEconItemAccountPatch();
     TestPacketRecorderAppIdIsolationWithProtobuf();

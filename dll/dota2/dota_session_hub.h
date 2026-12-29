@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 struct GBE_DotaReconnectContext;
@@ -79,14 +80,28 @@ public:
         const void *gc_inst,
         Fn &&mutator,
         bool allow_client_override = false) {
+        auto updated = TryMutateLobby(reason, is_server, gc_inst, [&](DotaLobbyState &next) {
+            std::forward<Fn>(mutator)(next);
+            return true;
+        }, allow_client_override);
+        return std::move(*updated);
+    }
+
+    // A false result discards the candidate without incrementing the revision or publishing KV.
+    template <typename Fn>
+    std::optional<DotaLobbyState> TryMutateLobby(
+        const char *reason,
+        bool is_server,
+        const void *gc_inst,
+        Fn &&mutator,
+        bool allow_client_override = false) {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
-        const DotaLobbyState prev = shared_lobby_;
-        DotaLobbyState next = prev;
-        std::forward<Fn>(mutator)(next);
-        if (next.active && next.lobby_id != 0) {
+        DotaLobbyState next = shared_lobby_;
+        if (!std::forward<Fn>(mutator)(next))
+            return std::nullopt;
+        if (next.active && next.lobby_id != 0)
             next.valid = true;
-        }
-        CommitLobbyLocked(prev, std::move(next), reason, is_server, gc_inst, allow_client_override);
+        CommitLobbyLocked(std::move(next), reason, is_server, gc_inst, allow_client_override);
         return shared_lobby_;
     }
 
@@ -164,7 +179,6 @@ public:
 
 private:
     void CommitLobbyLocked(
-        const DotaLobbyState &prev,
         DotaLobbyState &&next,
         const char *reason,
         bool is_server,

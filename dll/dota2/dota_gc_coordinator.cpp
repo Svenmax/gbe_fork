@@ -72,10 +72,12 @@ std::string DotaGcCoordinator::LocalPlayerName() const {
     return settings_ ? std::string(settings_->get_local_name()) : std::string("Player");
 }
 
-std::function<void()> DotaGcCoordinator::MakeLobbyStateApplyHook(uint32 msg_type, uint32 lobby_state, uint32 lobby_game_state) {
-    return [this, msg_type, lobby_state, lobby_game_state]() {
-        OnQueuedLobbyStateApplied(msg_type, lobby_state, lobby_game_state);
-    };
+void DotaGcCoordinator::OnLobbyCommitted(const DotaLobbyState &updated, const char *reason, bool publish_server_lan_kv) {
+    UpdateGenericLobbyTrackingFlags(updated.generic_lobby_id);
+    if (is_server_ && publish_server_lan_kv && updated.active && updated.lobby_id && updated.generic_lobby_id &&
+        !ShouldSuppressAbandonedLobby(updated.lobby_id)) {
+        PublishPracticeLobbyMetadata(reason ? reason : "authoritative_lobby_mutation");
+    }
 }
 
 void DotaGcCoordinator::BroadcastEquippedItemsToGameservers(const char *reason, uint64 match_id, bool send_empty) {
@@ -290,8 +292,7 @@ void DotaGcCoordinator::OnInitialize() {
 
 void DotaGcCoordinator::OnShutdown() {
     client_welcome_queued_ = false;
-    strategy_fallback_due_ = {};
-    strategy_fallback_generation_ = 0;
+    progression_.Reset();
     UpdateGenericLobbyTrackingFlags(0);
     last_launch_persona_signature_.clear();
     last_direct_connect_callback_signature_.clear();
@@ -357,7 +358,7 @@ bool DotaGcCoordinator::ShouldSuppressItemsRemoved(CSteamID steam_id) const {
         lobby.lobby_id != 0 &&
         lobby.state < 3u &&
         steam_id.BIndividualAccount() &&
-        steam_id.ConvertToUint64() == GetLobbyOwnerSteamId()) {
+        steam_id.ConvertToUint64() == GetLobbyOwnerSteamId(lobby)) {
         GBE_GC_DebugLog(
             "GC_DOTA_SYNC",
             "skipping generic CacheUnsubscribed for active dota owner steam_id=%llu lobby_id=%llu state=%u game_state=%u launch_phase=%s is_server=%u",
@@ -396,7 +397,7 @@ void DotaGcCoordinator::OnInventoryResponseReceived(uint64 user_steamid, const s
             host_.request_wearable_respawn(player_steam_id, 1.5);
         }
     } else if (!equipped_items.empty()) {
-        const bool is_owner = (user_steamid == GetLobbyOwnerSteamId());
+        const bool is_owner = (user_steamid == GetLobbyOwnerSteamId(lobby));
 
         GBE_PushDotaPlayerEquippedItemsCacheToGC(
             &host_,
@@ -424,38 +425,27 @@ bool DotaGcCoordinator::OnClientConnected(CSteamID steam_id, bool gc_initialized
     SyncInstanceCursors("on_client_connected");
     const DotaLobbyState lobby = CurrentLobby();
     const uint64 connected_steam_id = steam_id.ConvertToUint64();
-    const uint64 owner_steam_id = GetLobbyOwnerSteamId();
+    const uint64 owner_steam_id = GetLobbyOwnerSteamId(lobby);
 
-    if (lobby.active && lobby.lobby_id != 0 && connected_steam_id != 0 && connected_steam_id == owner_steam_id) {
-        if (ShouldSuppressAbandonedLobby(lobby.lobby_id)) {
-            GBE_GC_DebugLog(
-                "GC_DOTA_SYNC",
-                "ignoring owner reconnect for suppressed abandoned lobby steam_id=%llu lobby_id=%llu state=%u game_state=%u",
-                static_cast<unsigned long long>(connected_steam_id),
-                static_cast<unsigned long long>(lobby.lobby_id),
-                lobby.state,
-                lobby.game_state);
-            return false;
-        }
-        if (!lobby.owner_connected) {
-            MutateAuthoritativeLobby("owner_connected", [](DotaLobbyState &s) {
-                s.owner_connected = true;
-            });
-        }
-    } else if (lobby.active && lobby.lobby_id != 0 && connected_steam_id != 0) {
-        if (SetLobbyMemberConnected(connected_steam_id, true, "member_connected")) {
-            const DotaLobbyState updated = CurrentLobby();
-            GBE_GC_DebugLog(
-                "GC_DOTA_SYNC",
-                "marked Dota lobby member connected steam_id=%llu lobby_id=%llu state=%u game_state=%u members=%zu",
-                static_cast<unsigned long long>(connected_steam_id),
-                static_cast<unsigned long long>(updated.lobby_id),
-                updated.state,
-                updated.game_state,
-                updated.members.size());
-        }
+    if (!lobby.active || !lobby.lobby_id || !connected_steam_id)
+        return true;
+    const bool owner = connected_steam_id == owner_steam_id;
+    if (owner && ShouldSuppressAbandonedLobby(lobby.lobby_id)) {
+        GBE_GC_DebugLog("GC_DOTA_SYNC", "ignoring suppressed owner reconnect lobby=%llu",
+                        static_cast<unsigned long long>(lobby.lobby_id));
+        return false;
     }
 
+    const char *reason = owner ? "owner_connected" : "member_connected";
+    auto updated = GetDotaSessionHub().TryMutateLobby(reason, is_server_, &host_, [&](DotaLobbyState &s) {
+        return match::SetConnected(s, GetLobbyOwnerSteamId(s), connected_steam_id, true);
+    });
+    if (updated) {
+        OnLobbyCommitted(*updated, reason, true);
+        GBE_GC_DebugLog("GC_DOTA_SYNC", "%s player=%llu lobby=%llu", reason,
+                        static_cast<unsigned long long>(connected_steam_id),
+                        static_cast<unsigned long long>(updated->lobby_id));
+    }
     return true;
 }
 
@@ -464,64 +454,22 @@ bool DotaGcCoordinator::OnClientDisconnected(CSteamID steam_id) {
         return false;
 
     const DotaLobbyState lobby = CurrentLobby();
-    if (!lobby.active || lobby.lobby_id == 0)
+    const uint64 id = steam_id.ConvertToUint64();
+    if (!lobby.active || !lobby.lobby_id || !id)
         return false;
 
-    const uint64 disconnected_steam_id = steam_id.ConvertToUint64();
-    if (disconnected_steam_id == 0)
-        return false;
-
-    const uint64 owner_steam_id = GetLobbyOwnerSteamId();
-    const bool postgame_suppress_publish = lobby.state >= 3u;
-
-    if (disconnected_steam_id == owner_steam_id) {
-        MutateAuthoritativeLobby(
-            "owner_disconnected",
-            [](DotaLobbyState &s) { s.owner_connected = false; },
-            /*allow_client_override=*/false,
-            /*publish_server_lan_kv=*/!postgame_suppress_publish);
-
-        GBE_GC_DebugLog(
-            "GC_DOTA_SYNC",
-            "preserving owner inventory cache across dota reconnect steam_id=%llu lobby_id=%llu state=%u game_state=%u launch_phase=%s abandon_postgame=%u postgame_suppress=%u",
-            static_cast<unsigned long long>(disconnected_steam_id),
-            static_cast<unsigned long long>(lobby.lobby_id),
-            lobby.state,
-            lobby.game_state,
-            GBE_DescribeDotaLaunchPhase(lobby.launch_phase),
-            lobby.abandon_postgame_active ? 1u : 0u,
-            postgame_suppress_publish ? 1u : 0u);
-        return true;
+    const bool owner = id == GetLobbyOwnerSteamId(lobby);
+    const char *reason = owner ? "owner_disconnected" : "member_disconnected";
+    auto updated = GetDotaSessionHub().TryMutateLobby(reason, is_server_, &host_, [&](DotaLobbyState &s) {
+        return match::SetConnected(s, GetLobbyOwnerSteamId(s), id, false);
+    });
+    if (updated) {
+        OnLobbyCommitted(*updated, reason, updated->state < 3u);
+        GBE_GC_DebugLog("GC_DOTA_SYNC", "%s player=%llu lobby=%llu preserve_inventory=%d", reason,
+                        static_cast<unsigned long long>(id),
+                        static_cast<unsigned long long>(updated->lobby_id), owner ? 1 : 0);
     }
-
-    bool member_changed = false;
-    const DotaLobbyState updated = MutateAuthoritativeLobby(
-        "member_disconnected",
-        [&](DotaLobbyState &s) {
-            for (auto &member : s.members) {
-                if (member.steam_id == disconnected_steam_id && member.connected) {
-                    member.connected = false;
-                    member_changed = true;
-                    break;
-                }
-            }
-        },
-        /*allow_client_override=*/false,
-        /*publish_server_lan_kv=*/!postgame_suppress_publish);
-
-    if (member_changed) {
-        GBE_GC_DebugLog(
-            "GC_DOTA_SYNC",
-            "marked Dota lobby member disconnected steam_id=%llu lobby_id=%llu state=%u game_state=%u members=%zu postgame_suppress=%u",
-            static_cast<unsigned long long>(disconnected_steam_id),
-            static_cast<unsigned long long>(updated.lobby_id),
-            updated.state,
-            updated.game_state,
-            updated.members.size(),
-            postgame_suppress_publish ? 1u : 0u);
-    }
-
-    return false;
+    return owner; // Preserve the host inventory cache for reconnect.
 }
 
 bool DotaGcCoordinator::HandleFriendMessage(Common_Message *msg) {
@@ -544,21 +492,18 @@ void DotaGcCoordinator::OnPeerLowLevelDisconnect() {
 }
 
 void DotaGcCoordinator::OnRunCallbacks() {
+    if (is_server_ && !progression_.HasFallback())
+        return;
     DotaLobbyState lobby = CurrentLobby();
-    if (strategy_fallback_due_ != std::chrono::steady_clock::time_point{} &&
-        std::chrono::steady_clock::now() >= strategy_fallback_due_) {
-        strategy_fallback_due_ = {};
-        if (strategy_fallback_generation_ == GetDotaSessionHub().session_generation() &&
-            lobby.active && lobby.state == 2u && lobby.game_state == 2u && lobby.game_mode == 1u &&
-            !ShouldHoldLanLaunchForRemoteMembers(3u, nullptr, nullptr)) {
-            TryQueueRuntimeLobbyDetailsUpdate("AP strategy time fallback", 7034u, gc::kJobIdNil, 2u, 3u);
-            lobby = CurrentLobby();
-        }
+    if (progression_.HasFallback() &&
+        progression_.TakeStrategyFallback(lobby, GetDotaSessionHub().session_generation(), match::Progression::Clock::now()) &&
+        TryQueueMatchStep(match::Step::StrategyTime, "AP strategy time fallback")) {
+        lobby = CurrentLobby();
     }
 
-    {
+    if (!is_server_ && lobby.active && lobby.generic_lobby_id) {
         bool skip_lobby_poll = false;
-        if (!is_server_ && lobby.active && lobby.lan && lobby.state == 2u && lobby.match_id != 0ull) {
+        if (lobby.lan && lobby.state == 2u && lobby.match_id != 0ull) {
             if (!check_timedout(last_lobby_poll_time_, 0.5))
                 skip_lobby_poll = true;
             else

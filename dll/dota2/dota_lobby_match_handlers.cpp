@@ -115,7 +115,7 @@ bool DotaGcCoordinator::HandlePracticeLobbyCreateRequest(
         created.pass_key.size());
 
     std::string response_24;
-    if (!BuildCurrentPracticeLobbyCacheSubscribedTemplateReplay(GetLobbyOwnerName(), response_24)) {
+    if (!BuildCurrentPracticeLobbyCacheSubscribedTemplateReplay(GetLobbyOwnerName(created), response_24)) {
         GBE_GC_DebugLog("GC_DOTA_LOBBY", "[LOBBY] Failed building template 24 cache update for LobbyID=%llu",
                         static_cast<unsigned long long>(created.lobby_id));
         return true;
@@ -369,7 +369,7 @@ bool DotaGcCoordinator::HandlePracticeLobbyJoinRequest(
     PublishPracticeLobbyLocalMemberData("7044_join");
 
     std::string response_24;
-    if (!BuildAuthoritativePracticeLobbyCacheSubscribed(joined, GetLobbyOwnerName(), response_24))
+    if (!BuildAuthoritativePracticeLobbyCacheSubscribed(joined, response_24))
         return true;
 
     std::string response_7113;
@@ -627,8 +627,7 @@ bool DotaGcCoordinator::QueuePostGameTeardown(
     const DotaLobbyState updated = MutateAuthoritativeLobby(
         reason ? reason : "postgame_teardown",
         [&](DotaLobbyState &s) {
-            s.state = 3u;
-            s.game_state = 6u;
+            match::EnterPostGame(s);
             s.has_chat_channel = true;
             s.chat_channel_id = postgame_channel_id;
             s.chat_channel_name = postgame_channel_name;
@@ -641,7 +640,6 @@ bool DotaGcCoordinator::QueuePostGameTeardown(
             s.cache_service_list.clear();
             s.has_cache_sync_version = false;
             s.cache_sync_version = 0;
-            s.abandon_postgame_active = true;
         });
 
     std::string response_7010_postgame;
@@ -681,12 +679,7 @@ bool DotaGcCoordinator::HandleGameMatchSignOutRequest(
         return true;
 
     if (lobby.active && lobby.lobby_id != 0) {
-        lobby = MutateAuthoritativeLobby("7004_signout_post_game", [](DotaLobbyState &s) {
-            if (s.game_state < 6u)
-                s.game_state = 6u;
-            if (s.state < 2u)
-                s.state = 2u;
-        });
+        lobby = MutateAuthoritativeLobby("7004_signout_post_game", match::BeginSignout);
         SendPracticeLobbyDetailsUpdate(delivery, "7004_signout_run_post_game");
     }
 
@@ -735,8 +728,8 @@ bool DotaGcCoordinator::HandlePracticeLobbyLaunchRequest(
     bool has_request_job,
     uint64 request_job_id)
 {
-    const DotaLobbyState initial_lobby = CurrentLobby();
-    if (!initial_lobby.active || initial_lobby.lobby_id == 0)
+    DotaLobbyState launched = CurrentLobby();
+    if (!match::CanLaunch(launched))
         return true;
 
     if (delivery.wrapped && delivery.outer_session_field_raw.empty())
@@ -744,26 +737,32 @@ bool DotaGcCoordinator::HandlePracticeLobbyLaunchRequest(
 
     ResetPracticeLobbyLaunchPeripheralState();
 
-    const uint32 launch_ip = initial_lobby.lan
+    const uint32 launch_ip = launched.lan
         ? ResolvePreferredLanServerIp()
         : (network_ ? network_->getOwnIP() : 0u);
     const std::string launch_connect = GBE_FormatDotaPracticeLobbyConnectFromIp(launch_ip);
 
-    const DotaLobbyState launched = MutateAuthoritativeLobby("7041_launch_init", [&](DotaLobbyState &s) {
-        s.match_id = GBE_GenerateDotaMatchId();
-        s.server_id = GBE_BuildDotaPracticeLobbyIpServerId(launch_ip);
-        if (!launch_connect.empty())
-            s.connect = launch_connect;
-        s.game_start_time = static_cast<uint32>(std::time(nullptr));
-        s.launch_phase = GBE_kDotaLaunchPhaseRequested;
-    });
+    launched.match_id = GBE_GenerateDotaMatchId();
+    launched.server_id = GBE_BuildDotaPracticeLobbyIpServerId(launch_ip);
+    if (!launch_connect.empty())
+        launched.connect = launch_connect;
+    launched.game_start_time = static_cast<uint32>(std::time(nullptr));
+    match::BeginSetup(launched);
 
     std::string stage1_message;
-    if (!BuildAuthoritativePracticeLobbyDetailsUpdate(launched, launched.owner_name, stage1_message, true))
+    if (!BuildAuthoritativePracticeLobbyDetailsUpdate(launched, stage1_message, true))
         return true;
 
-    if (!SendGcPacket(delivery, GBE_kDotaPracticeLobbyDetailsUpdate, stage1_message, {},
-                      MakeLobbyStateApplyHook(GBE_kDotaPracticeLobbyDetailsUpdate, 1u, 0u)))
+    if (!SendGcPacket(delivery, GBE_kDotaPracticeLobbyDetailsUpdate, stage1_message, {}, [this, launched = std::move(launched)] {
+            MutateAuthoritativeLobby("7041_launch_init", [&](DotaLobbyState &s) {
+                s.match_id = launched.match_id;
+                s.server_id = launched.server_id;
+                s.connect = launched.connect;
+                s.game_start_time = launched.game_start_time;
+                match::BeginSetup(s);
+            });
+            ReapplyPracticeLobbyLaunchRichPresence("7041_launch_init");
+        }))
         return true;
 
     (void)has_request_job;
@@ -780,7 +779,7 @@ bool DotaGcCoordinator::SendPracticeLobbyDetailsUpdate(const gc::GcDeliveryConte
         return false;
 
     std::string response_26;
-    if (!BuildAuthoritativePracticeLobbyDetailsUpdate(lobby, GetLobbyOwnerName(), response_26))
+    if (!BuildAuthoritativePracticeLobbyDetailsUpdate(std::move(lobby), response_26))
         return false;
 
     return SendGcPacket(delivery, GBE_kDotaPracticeLobbyDetailsUpdate, response_26);

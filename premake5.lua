@@ -1395,6 +1395,8 @@ project "test_gc_proto"
         "dll/gc_common/vpk_vdf_reader.cpp",
         "dll/dota2/econ_unlock_items.cpp",
         "dll/dota2/dota_session_hub.cpp",
+        "dll/dota2/dota_match_state.cpp",
+        "dll/dota2/dota_match_state.h",
         "dll/dota2/dota_capture_templates.cpp",
         "dll/dota2/dota_proto_wire_patchers.cpp",
         "dll/dota2/dota_lobby_so_builders.cpp",

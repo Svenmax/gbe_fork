@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <tf2/gcsdk_gcmessages.pb.h>
 
 namespace {
 using namespace gbe::gc;
@@ -20,7 +21,14 @@ using GC = Steam_Game_Coordinator;
 
 void send_request(GC &gc, uint32 emsg, bool wrapped, const std::string &body = {}) {
     std::string packet;
-    REQUIRE(BuildInnerGcProtoPayload(emsg, false, 0, body, packet));
+    if (emsg == 7038) {
+        AppendFixed32LE(packet, emsg | kProtoMask);
+        AppendFixed32LE(packet, 9);
+        AppendProtoFixed64(packet, 10, 123);
+        packet += body;
+    } else {
+        REQUIRE(BuildInnerGcProtoPayload(emsg, false, 0, body, packet));
+    }
     if (wrapped) {
         std::string outer;
         AppendProtoVarInt(outer, 1, 570);
@@ -36,7 +44,7 @@ void send_request(GC &gc, uint32 emsg, bool wrapped, const std::string &body = {
     REQUIRE(gc.SendMessage_(emsg | kProtoMask, packet.data(), packet.size()) == k_EGCResultOK);
 }
 
-uint32 receive(GC &gc, bool wrapped) {
+uint32 receive(GC &gc, bool wrapped, std::string *frame = nullptr) {
     uint32 size = 0, type = 0;
     REQUIRE(gc.IsMessageAvailable(&size));
     std::string bytes(size, '\0');
@@ -47,7 +55,10 @@ uint32 receive(GC &gc, bool wrapped) {
         REQUIRE(ExtractWrappedClientFromGcPayload(bytes, 0, inner));
         REQUIRE(inner.size() >= sizeof(type));
         std::memcpy(&type, inner.data(), sizeof(type));
+        bytes = std::move(inner);
     }
+    if (frame)
+        *frame = std::move(bytes);
     return MaskEMsg(type);
 }
 
@@ -71,6 +82,126 @@ void start_match(GC &client, GC &server) {
     lobby.has_chat_channel = true;
     lobby.chat_channel_id = 1234;
     hub.PublishSharedLobby(lobby, "test", true);
+}
+
+void expect_lobby_update(GC &gc, bool wrapped, uint32 state, uint32 game_state) {
+    std::string frame;
+    REQUIRE(receive(gc, wrapped, &frame) == 26);
+    GcDecodedPacket packet;
+    REQUIRE(DecodeDirectGcPacket(570, 0, 26 | kProtoMask, frame.data(), frame.size(), packet));
+    gamecoordinator::tf2::CMsgSOMultipleObjects update;
+    REQUIRE(update.ParseFromString(packet.body));
+    for (const auto &object : update.objects()) {
+        if (object.type_id() != 2004)
+            continue;
+        const auto *data = reinterpret_cast<const uint8 *>(object.object_data().data());
+        const auto size = object.object_data().size();
+        uint32 actual_state = 0, actual_game = 0;
+        REQUIRE(GBE_ExtractProtoFieldUint32(data, size, GBE_FindProtoField(data, size, 4), actual_state));
+        GBE_ExtractProtoFieldUint32(data, size, GBE_FindProtoField(data, size, 22), actual_game);
+        REQUIRE(actual_state == state);
+        REQUIRE(actual_game == game_state);
+        return;
+    }
+    REQUIRE(false);
+}
+
+void test_launch(GC &client, GC &server, bool wrapped) {
+    auto &hub = GetDotaSessionHub();
+    send_request(client, 7038, wrapped);
+    REQUIRE(receive(client, wrapped) == 24);
+    REQUIRE(receive(client, wrapped) == 7055);
+    send_request(client, 7041, wrapped);
+    expect_lobby_update(client, wrapped, 1, 0);
+    const auto setup = hub.SnapshotLobby();
+    REQUIRE(setup.match_id && setup.state == 1 && setup.game_state == 0);
+    send_request(client, 7041, wrapped);
+    REQUIRE(hub.SnapshotLobby().match_id == setup.match_id);
+    REQUIRE(client.message_queue_counts().second == 0);
+
+    std::string available;
+    AppendProtoVarInt(available, 1, setup.lobby_id);
+    send_request(server, 4511, false, available);
+    std::string poll;
+    AppendProtoVarInt(poll, 2, 3);
+    send_request(server, 7034, false, poll);
+    expect_lobby_update(server, false, 2, 0);
+    expect_lobby_update(server, false, 2, 1);
+    expect_lobby_update(server, false, 2, 1);
+    REQUIRE(receive(server, false) == 7034);
+    REQUIRE(hub.SnapshotLobby().game_state == 1);
+    REQUIRE(client.message_queue_counts().second == 0); // LAN owner signon.
+    send_request(server, 7034, false, poll);
+    for (uint32 phase : {1u, 2u, 3u, 3u})
+        expect_lobby_update(server, false, 2, phase);
+    REQUIRE(receive(server, false) == 7034);
+    REQUIRE(hub.SnapshotLobby().game_state == 3);
+    for (uint32 phase : {2u, 3u}) {
+        REQUIRE(receive(client, false) == 24);
+        expect_lobby_update(client, false, 2, phase);
+    }
+    REQUIRE(client.message_queue_counts().second == 0);
+    const auto revision = hub.lobby_revision();
+    send_request(server, 7034, false, poll);
+    expect_lobby_update(server, false, 2, 3);
+    REQUIRE(receive(server, false) == 7034);
+    REQUIRE(hub.lobby_revision() == revision);
+    send_request(server, 4506, false); // A late setup event cannot rewind the match.
+    REQUIRE(hub.SnapshotLobby().game_state == 3);
+    REQUIRE(server.message_queue_counts().second == 0);
+    send_request(server, 7004, false);
+    while (server.message_queue_counts().second)
+        receive(server, false);
+    REQUIRE(!hub.SnapshotLobby().active);
+    REQUIRE(receive(client, false) == 25);
+    std::string leave;
+    AppendProtoVarInt(leave, 1, hub.GetPostGameChannel().chat_channel_id);
+    send_request(client, 7272, wrapped, leave);
+    REQUIRE(receive(client, wrapped) == 7014);
+    REQUIRE(!hub.GetPostGameChannel().active);
+    REQUIRE(client.message_queue_counts().second == 0);
+}
+
+void test_roster_commits(GC &client, GC &server) {
+    start_match(client, server);
+    auto &hub = GetDotaSessionHub();
+    std::string poll;
+    for (uint64 id = 76561198000000001ULL; id <= 76561198000000010ULL; ++id) {
+        std::string player;
+        AppendProtoFixed64(player, 1, id);
+        AppendProtoVarInt(player, 2, 74);
+        AppendProtoString(poll, 1, player);
+    }
+    const auto before = hub.lobby_revision();
+    send_request(server, 7034, false, poll);
+    REQUIRE(hub.SnapshotLobby().members.size() == 10);
+    REQUIRE(hub.lobby_revision() == before + 1);
+    send_request(server, 7034, false, poll);
+    REQUIRE(hub.lobby_revision() == before + 1);
+}
+
+void test_reconnect(GC &client, GC &server) {
+    start_match(client, server);
+    auto &hub = GetDotaSessionHub();
+    const auto owner = hub.SnapshotLobby().owner_steam_id;
+    hub.MutateLobby("seed owner", true, nullptr, [&](auto &lobby) {
+        auto &member = lobby.members.emplace_back();
+        member.steam_id = owner;
+        member.connected = true;
+        member.hero_id = lobby.owner_hero_id = 74;
+    });
+    auto *dota = server.dota_coordinator();
+    REQUIRE(dota->OnClientDisconnected(CSteamID(owner)));
+    const auto disconnected = hub.SnapshotLobby();
+    REQUIRE(!disconnected.owner_connected && !disconnected.members.front().connected);
+    const auto rev = hub.lobby_revision();
+    REQUIRE(dota->OnClientDisconnected(CSteamID(owner)));
+    REQUIRE(hub.lobby_revision() == rev);
+    REQUIRE(dota->OnClientConnected(CSteamID(owner), true));
+    const auto rejoined = hub.SnapshotLobby();
+    REQUIRE(rejoined.owner_connected && rejoined.members.front().connected);
+    REQUIRE(rejoined.owner_hero_id == 74 && rejoined.members.front().hero_id == 74);
+    REQUIRE(hub.lobby_revision() == rev + 1);
 }
 
 void test_signout(GC &client, GC &server, bool wrapped) {
@@ -207,6 +338,15 @@ int main() {
     auto &client = *sc->steam_game_coordinator;
     auto &server = *sc->steam_gameserver_game_coordinator;
     REQUIRE(client.is_gc_initialized() && server.is_gc_initialized());
+    std::string hello;
+    AppendProtoVarInt(hello, 1, 100);
+    send_request(client, 4006, false, hello);
+    REQUIRE(receive(client, false) == 4004);
+    REQUIRE(receive(client, false) == 24);
+    test_launch(client, server, false);
+    test_launch(client, server, true);
+    test_roster_commits(client, server);
+    test_reconnect(client, server);
     for (bool wrapped : {false, true}) {
         test_signout(client, server, wrapped);
         test_abandon(client, server, wrapped);
@@ -216,4 +356,5 @@ int main() {
     test_discard_on_shutdown(client, server);
     test_stale_work(client, server);
     std::puts("[PASS] GC lifecycle integration tests");
+    return 0;
 }

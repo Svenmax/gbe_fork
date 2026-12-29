@@ -557,6 +557,17 @@ void TestDotaSessionHubFsmAndReconnect() {
 
     // 4. Metadata updates preserve pending work, a different match or reused lobby must invalidate it.
     const auto before = hub.session_generation();
+    const auto revision = hub.lobby_revision();
+    const auto rejected = hub.TryMutateLobby("reject", true, nullptr, [](auto &candidate) {
+        candidate.match_id = 123;
+        candidate.owner_name = "discarded";
+        return false;
+    });
+    CHECK_TRUE(!rejected);
+    CHECK_EQ(hub.lobby_revision(), revision);
+    CHECK_EQ(hub.session_generation(), before);
+    CHECK_EQ(hub.SnapshotLobby().match_id, 0u);
+    CHECK_EQ(hub.SnapshotLobby().owner_name, new_lob.owner_name);
     hub.MutateLobby("metadata", true, nullptr, [](auto &l) { l.owner_name = "host"; });
     CHECK_EQ(hub.session_generation(), before);
     hub.MutateLobby("launch", true, nullptr, [](auto &l) { l.match_id = 1; });

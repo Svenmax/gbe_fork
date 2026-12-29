@@ -18,9 +18,10 @@
 | `dll/gc_common/vpk_vdf_reader.{h,cpp}` | Source 1/2 通用 VPK v1/v2 解包器与 Valve KeyValues (VDF) 文本解析器 |
 | `dll/game_profiles/app_profile_policy.{h,cpp}` | 按 AppID 隔离的运行期策略表（登录态覆盖、票据取消广播抑制、LAN P2P 重连拦截等），消除散落硬编码 `570` |
 | `dll/steam_game_coordinator.{h,cpp}` | 纯净通用 GC 协调器网关（零 Dota 2 / CS:GO 私有成员：仅管理消息队列、通用/TF2 物品持久化与生命周期回调，通过 `std::unique_ptr<DotaGcCoordinator>` 委托 Dota 2） |
-| `dll/dota2/dota_gc_coordinator.{h,cpp}` | 独立 `DotaGcCoordinator` 协调器类（仅持有本实例连接与轮询游标，通过宿主队列接口与 `Steam_Game_Coordinator` 解耦） |
-| `dll/dota2/dota_session_hub.{h,cpp}` & `dota_session_state.h` | Dota 2 进程内唯一权威状态源 `DotaLobbyState`（同进程 `CLIENT_GC` 与 `SERVER_GC` 受锁直连读写，彻底消除双份 `GBE_LocalLobby` 与 `Publish`/`Restore` 互拷，内置防回退守卫与 `[LOBBY_FSM]` 流转审计） |
-| `dll/dota2/dota_lobby_lan_sync.cpp` | Dota 2 运行期开局推进与跨机器 `Steam_Matchmaking` 局域网 `"gbe_dota_*"` KV 序列化器 |
+| `dll/dota2/dota_gc_coordinator.{h,cpp}` | `DotaGcCoordinator` 负责本实例的连接事件、轮询与消息投递，通过宿主队列接口与 `Steam_Game_Coordinator` 解耦 |
+| `dll/dota2/dota_session_hub.{h,cpp}` & `dota_session_state.h` | 同进程 `CLIENT_GC` 与 `SERVER_GC` 共享唯一的 `DotaLobbyState`，通过锁保护读写并记录 `[LOBBY_FSM]`。当 `TryMutateLobby` 的回调返回 `false` 时，丢弃候选状态并保留原版本号 |
+| `dll/dota2/dota_match_state.{h,cpp}` | 定义本地开局、等待玩家、选人、策略时间和赛后阶段的转换规则，按比赛代次管理全英雄选择模式的计时器，合并同一条 `7034` 中的连接、英雄与队伍信息 |
+| `dll/dota2/dota_lobby_lan_sync.cpp` | 按阶段构造大厅 SO 并在提交前复核转换条件，处理客户端补发以及跨机器 `Steam_Matchmaking` 局域网 `"gbe_dota_*"` KV 同步 |
 | `dll/dota2/dota_lobby_match_handlers.cpp` | Dota 2 房间创建/列表/加入/邀请、开局、放弃比赛（Abandon）、正常结算（SignOut）及 SourceTV 观战处理器（全量统一于 `GcDeliveryContext`） |
 | `dll/dota2/dota_chat_presence.cpp` | Dota 2 聊天频道（7009/7010/7272/7273）、解说席广播频道及 Rich Presence 状态栏同步（全量统一于 `GcDeliveryContext`） |
 | `dll/dota2/dota_econ_handlers.cpp` | Dota 2 登录饰品注入、VPK 全饰品解锁、商店购买（2510）、宝箱/捆绑包、款式解锁与宝石打孔（1087） |
@@ -106,5 +107,6 @@ make -C build/project/gmake/linux -j$(nproc) config=release_x64 api_regular stea
 ./build/linux/gmake/release/tests/gc_refactor/test_gc_proto_x64
 
 # 4. 用 api_regular 的目标文件运行双 GC 集成测试（Linux x64，需要 libasound.so.2）
+# 覆盖连续两局的阶段顺序、重复开局、迟到报文、房主重连和 10 人重复轮询时的大厅版本号
 bash tests/gc_refactor/run_gc_integration.sh
 ```

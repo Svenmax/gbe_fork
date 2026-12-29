@@ -4,6 +4,7 @@
 #include "dll/base.h"
 #include "dll/econ_item.h"
 #include "gc_common/gc_wire_envelope.h"
+#include "dota2/dota_match_state.h"
 #include "dota2/dota_session_hub.h"
 #include "dota2/dota_session_state.h"
 
@@ -43,7 +44,6 @@ public:
     void OnShutdown();
     void OnRunCallbacks();
     bool HandleMessage(uint32 unMsgType, const void *pubData, uint32 cubData);
-    void OnQueuedLobbyStateApplied(uint32 msg_type, uint32 lobby_state, uint32 lobby_game_state);
 
     // Player connection & inventory hooks
     bool OnClientConnected(CSteamID steam_id, bool gc_initialized);
@@ -75,7 +75,6 @@ private:
     uint64 LocalSteamId64() const noexcept;
     uint32 LocalAccountId() const noexcept;
     std::string LocalPlayerName() const;
-    std::function<void()> MakeLobbyStateApplyHook(uint32 msg_type, uint32 lobby_state, uint32 lobby_game_state);
     void BroadcastEquippedItemsToGameservers(const char *reason, uint64 match_id, bool send_empty = false);
     uint32 ResolvePreferredLanServerIp(uint32 explicit_private_ip = 0u, uint32 explicit_public_ip = 0u) const;
 
@@ -97,13 +96,11 @@ private:
             static_cast<const void *>(&host_),
             std::forward<Fn>(mutator),
             allow_client_override);
-        UpdateGenericLobbyTrackingFlags(updated.generic_lobby_id);
-        if (is_server_ && publish_server_lan_kv && updated.active && updated.lobby_id != 0 &&
-            !ShouldSuppressAbandonedLobby(updated.lobby_id)) {
-            PublishPracticeLobbyMetadata(reason ? reason : "authoritative_lobby_mutation");
-        }
+        OnLobbyCommitted(updated, reason, publish_server_lan_kv);
         return updated;
     }
+
+    void OnLobbyCommitted(const DotaLobbyState &updated, const char *reason, bool publish_server_lan_kv);
 
     // Unified outbound GC packet delivery (Direct & Wrapped 5453)
     bool SendGcPacket(
@@ -193,8 +190,6 @@ private:
     void ClearAbandonedLobbySuppression(uint64 lobby_id, const char *reason);
     bool ShouldDiscardQueuedLaunchMessageForAbandon(uint32 masked_emsg) const noexcept;
     void DiscardQueuedLaunchMessagesForAbandon(const char *reason);
-    bool SetLobbyMemberConnected(uint64 steam_id, bool connected, const char *reason);
-    bool ShouldHoldLanLaunchForRemoteMembers(uint32 next_game_state, uint32 *remote_count_out, uint32 *connected_remote_count_out) const;
     bool CaptureCurrentLobbyState(const char *reason, DotaLobbyState &snapshot, bool sync_cursors = true);
     bool CaptureCurrentLobbyStateWithPreviousSlots(
         const char *reason,
@@ -202,20 +197,14 @@ private:
         uint64 previous_owner_steam_id,
         DotaLobbyState &snapshot);
     void MaybeReplayCurrentPrivateLobbySnapshot(const char *reason);
-    bool BuildAuthoritativePracticeLobbyCacheSubscribed(const DotaLobbyState &lobby, const std::string &player_name, std::string &message, bool preserve_server_id = false);
-    bool BuildAuthoritativePracticeLobbyDetailsUpdate(const DotaLobbyState &lobby, const std::string &player_name, std::string &message, bool preserve_server_id = false);
+    void PrepareLobbyForSerialization(DotaLobbyState &lobby, bool preserve_server_id) const;
+    bool BuildAuthoritativePracticeLobbyCacheSubscribed(DotaLobbyState lobby, std::string &message, bool preserve_server_id = false);
+    bool BuildAuthoritativePracticeLobbyDetailsUpdate(DotaLobbyState lobby, std::string &message, bool preserve_server_id = false);
     bool BuildCurrentPracticeLobbyCacheSubscribedTemplateReplay(const DotaLobbyState &lobby, const std::string &player_name, std::string &message);
     bool BuildCurrentPracticeLobbyCacheSubscribedTemplateReplay(const std::string &player_name, std::string &message);
-    bool BuildCurrentPracticeLobbyCacheSubscribedPayload(const DotaLobbyState &lobby, const std::string &player_name, std::string &message);
-    bool BuildCurrentPracticeLobbyCacheSubscribedPayload(const std::string &player_name, std::string &message);
-    bool BuildCurrentPracticeLobbyDetailsUpdate(const DotaLobbyState &lobby, const std::string &player_name, std::string &message);
+    bool QueueLaunchSnapshot(const DotaLobbyState &lobby, bool preserve_server_id, const char *reason);
     void PushLaunchStateToClientPeer(const char *reason);
-    bool TryQueuePrelaunch021(const char *note, uint32 trigger_emsg, uint64 source_job);
-    bool TryQueueRuntimeLobbyDetailsUpdate(const char *note, uint32 trigger_emsg, uint64 source_job, uint32 next_state, uint32 next_game_state);
-    bool HasLaunchServerSetupSync() const;
-    bool HasLaunchServerSetupSync(const DotaLobbyState &lobby) const noexcept;
-    void MarkLaunchPhase(uint32 phase, const char *reason);
-    bool TryAdvanceLaunchToRun(const char *note, uint32 trigger_emsg, uint64 source_job, const char *reason);
+    bool TryQueueMatchStep(match::Step step, const char *reason);
     void RecordLobbyCacheSubscriptionState(const std::string &message, const char *reason);
     bool MaybeNotifyPracticeLobbyMembersChanged(const char *reason);
     bool MaybeHandlePracticeLobbyKicked(const char *reason);
@@ -229,9 +218,8 @@ private:
     void SyncSettingsLobbyFromGenericLobby(const DotaLobbyState &lobby, const char *reason);
     bool SyncGenericLobbyGameServer(const char *reason);
     bool TrySyncLobbyServerIdFromGameServer(const char *reason);
-    uint64 GetLobbyOwnerSteamId() const;
-    uint32 GetLobbyOwnerAccountId() const;
-    std::string GetLobbyOwnerName() const;
+    uint64 GetLobbyOwnerSteamId(const DotaLobbyState &lobby) const noexcept;
+    std::string GetLobbyOwnerName(const DotaLobbyState &lobby) const;
 
     // Economy, VPK Unlock, Store, Style, Crate & Socket Handlers (dota_econ_handlers.cpp)
     bool PatchLoginCacheSubscribedInventory(std::string &message);
@@ -255,8 +243,7 @@ private:
 
     // Per-instance connection, delivery, and polling cursors ONLY:
     bool client_welcome_queued_{false};
-    uint64 strategy_fallback_generation_{0};
-    std::chrono::steady_clock::time_point strategy_fallback_due_{};
+    match::Progression progression_;
     uint64 synced_lobby_revision_{0};
     uint64 tracked_generic_lobby_id_{0};
     bool login_sync_sent_{false};

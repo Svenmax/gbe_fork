@@ -734,7 +734,7 @@ void DotaGcCoordinator::MaybeQueuePracticeLobbyDirectConnectCallback(const char 
         return;
 
     const uint64 local_steam_id = LocalSteamId64();
-    const uint64 owner_steam_id = lobby.owner_steam_id != 0 ? lobby.owner_steam_id : GetLobbyOwnerSteamId();
+    const uint64 owner_steam_id = GetLobbyOwnerSteamId(lobby);
     if (local_steam_id != 0ull && owner_steam_id != 0ull && local_steam_id == owner_steam_id) {
         GBE_GC_DebugLog(
             "GC_DOTA_SYNC",

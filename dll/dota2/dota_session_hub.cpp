@@ -183,13 +183,12 @@ bool DotaSessionHub::FillReconnectContext(GBE_DotaReconnectContext *out) const n
 }
 
 void DotaSessionHub::CommitLobbyLocked(
-    const DotaLobbyState &prev,
-    DotaLobbyState &&candidate,
+    DotaLobbyState &&next,
     const char *reason,
     bool is_server,
     const void *gc_inst,
     bool allow_client_override) {
-    DotaLobbyState next = std::move(candidate);
+    const DotaLobbyState &prev = shared_lobby_;
 
     // Preserve monotonic state/game_state/server_id when Client GC updates onto the same active lobby.
     if (!is_server && !allow_client_override && prev.valid && prev.lobby_id != 0 && prev.lobby_id == next.lobby_id) {
@@ -255,6 +254,8 @@ void DotaSessionHub::CommitLobbyLocked(
         (next.abandon_postgame_active && next.chat_channel_id && prev.chat_channel_id != next.chat_channel_id))
         ++session_generation_;
 
+    // Move the old state only after all potentially allocating merges have succeeded.
+    const DotaLobbyState previous = std::move(shared_lobby_);
     shared_lobby_ = std::move(next);
     if (shared_lobby_.valid && shared_lobby_.active && shared_lobby_.state == 2u &&
         HasConnectedRemoteLobbyMember(shared_lobby_)) {
@@ -276,17 +277,17 @@ void DotaSessionHub::CommitLobbyLocked(
             gc_inst,
             "LOBBY_FSM",
             "transition lobby=%llu->%llu active:%u->%u state:%u->%u game_state:%u->%u phase:%s->%s server:0x%llx->0x%llx connect='%s' rev=%llu reason=%s",
-            static_cast<unsigned long long>(prev.lobby_id),
+            static_cast<unsigned long long>(previous.lobby_id),
             static_cast<unsigned long long>(shared_lobby_.lobby_id),
-            prev.active ? 1u : 0u,
+            previous.active ? 1u : 0u,
             shared_lobby_.active ? 1u : 0u,
-            prev.state,
+            previous.state,
             shared_lobby_.state,
-            prev.game_state,
+            previous.game_state,
             shared_lobby_.game_state,
-            GBE_DescribeDotaLaunchPhase(prev.launch_phase),
+            GBE_DescribeDotaLaunchPhase(previous.launch_phase),
             GBE_DescribeDotaLaunchPhase(shared_lobby_.launch_phase),
-            static_cast<unsigned long long>(prev.server_id),
+            static_cast<unsigned long long>(previous.server_id),
             static_cast<unsigned long long>(shared_lobby_.server_id),
             shared_lobby_.connect.c_str(),
             static_cast<unsigned long long>(lobby_revision_),
@@ -300,7 +301,7 @@ void DotaSessionHub::PublishSharedLobby(
     bool is_server,
     const void *gc_inst) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    const DotaLobbyState prev = shared_lobby_;
+    const DotaLobbyState &prev = shared_lobby_;
     DotaLobbyState next = candidate;
     next.valid = true;
     // Note: in PublishSharedLobby, if `next.match_id == 0` (e.g. unit test setting server_id directly),
@@ -309,7 +310,7 @@ void DotaSessionHub::PublishSharedLobby(
         if (next.server_id == 0 && prev.server_id != 0)
             next.server_id = prev.server_id;
     }
-    CommitLobbyLocked(prev, std::move(next), reason, is_server, gc_inst, false);
+    CommitLobbyLocked(std::move(next), reason, is_server, gc_inst, false);
 }
 
 void DotaSessionHub::UpdateSharedLobbyEndpoint(
