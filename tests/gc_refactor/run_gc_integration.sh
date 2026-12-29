@@ -10,6 +10,20 @@ printf '[user::saves]\nlocal_save_path=saves\n' > "$work/steam_settings/configs.
 unset GseSavePath
 export SteamAppId=570 SteamGameId=570
 
+run_profiles() {
+    unset GC_TEST_LEGACY
+    "$@"
+    SteamAppId=730 SteamGameId=730 "$@"
+    for version in 20110413 20110414; do
+        printf '{"gc_profile":"tf2","gc_version":%s}\n' "$version" > steam_settings/gc.json
+        if [[ $version == 20110413 ]]; then
+            GC_TEST_LEGACY=1 SteamAppId=440 SteamGameId=440 "$@"
+        else
+            SteamAppId=440 SteamGameId=440 "$@"
+        fi
+    done
+}
+
 if [[ ${1:-} == --library ]]; then
     source=tests/gc_refactor/test_gc_library.cpp
     case "${2:-}" in
@@ -37,7 +51,7 @@ if [[ ${1:-} == --wine ]]; then
     cmake --build "build/project/msvc/win_$config" --parallel "${JOBS:-3}" --target test_gc_integration
     cp "build/win/msvc/$config/tests/gc_refactor/test_gc_integration_x64.exe" "$work/"
     cd "$work"
-    "${WINE:-wine}" ./test_gc_integration_x64.exe
+    run_profiles "${WINE:-wine}" ./test_gc_integration_x64.exe
     exit
 fi
 
@@ -92,4 +106,4 @@ if $lan; then
 fi
 
 cd "$work"
-HOME="$work" XDG_DATA_HOME="$work" ./test_gc_integration
+HOME="$work" XDG_DATA_HOME="$work" run_profiles ./test_gc_integration

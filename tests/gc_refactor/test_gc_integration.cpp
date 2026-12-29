@@ -36,7 +36,7 @@ void send_request(GC &gc, uint32 emsg, bool wrapped, const std::string &body = {
     }
     if (wrapped) {
         std::string outer;
-        AppendProtoVarInt(outer, 1, 570);
+        AppendProtoVarInt(outer, 1, get_steam_client()->settings_client->get_local_game_id().AppID());
         AppendProtoVarInt(outer, 2, emsg | kProtoMask);
         AppendProtoString(outer, 3, packet);
         packet.clear();
@@ -65,6 +65,86 @@ uint32 receive(GC &gc, bool wrapped, std::string *frame = nullptr) {
     if (frame)
         *frame = std::move(bytes);
     return MaskEMsg(type);
+}
+
+void test_delivery(GC &gc) {
+    int ready = 0, delivered = 0;
+    uint32 type = 0, size = 0;
+    gc.push_incoming_immediate(3001 | kProtoMask, "payload", [&] { ++ready; }, [&] {
+        ++delivered;
+        REQUIRE(!gc.has_queued_incoming_emsg(3001));
+        gc.push_incoming_message(3003, "next");
+    });
+    gc.push_incoming_immediate(3002, "discard", {}, [&] { REQUIRE(false); });
+    REQUIRE(ready == 1 && delivered == 0);
+    REQUIRE(gc.peek_front_incoming_message(&type, &size) && type == 3001 && size == 7);
+    char small{};
+    REQUIRE(gc.RetrieveMessage(&type, &small, 1, &size) == k_EGCResultBufferTooSmall);
+    REQUIRE(delivered == 0 && gc.message_queue_counts().second == 2);
+    const auto removed = gc.discard_queued_messages_if([](uint32 id) { return id == 3002; });
+    REQUIRE(removed.first == 0 && removed.second == 1);
+    std::string bytes;
+    REQUIRE(receive(gc, false, &bytes) == 3001 && bytes == "payload");
+    REQUIRE(delivered == 1 && receive(gc, false, &bytes) == 3003 && bytes == "next");
+    REQUIRE(gc.RetrieveMessage(&type, &small, 1, &size) == k_EGCResultNoMessage && size == 0);
+}
+
+void test_other_profiles(Steam_Client &sc, uint32 app) {
+    auto &client = *sc.steam_game_coordinator;
+    auto &server = *sc.steam_gameserver_game_coordinator;
+    server.initialize_gc();
+    REQUIRE(client.is_gc_initialized() && server.is_gc_initialized());
+    if (app == 730) {
+        for (bool wrapped : {false, true}) {
+            send_request(client, 4006, wrapped);
+            REQUIRE(receive(client, wrapped) == 4004);
+            send_request(server, 4007, wrapped);
+            REQUIRE(receive(server, wrapped) == 4005);
+            send_request(client, 9109, wrapped);
+            REQUIRE(receive(client, wrapped) == 9110);
+        }
+        std::puts("[PASS] CS:GO direct and wrapped client/server hello and matchmaking");
+        return;
+    }
+
+    REQUIRE(app == 440);
+    const bool legacy = std::getenv("GC_TEST_LEGACY") != nullptr;
+    auto wait_for = [&](GC &gc) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        uint32 size = 0;
+        while (!gc.IsMessageAvailable(&size)) {
+            REQUIRE(std::chrono::steady_clock::now() < deadline);
+            sc.RunCallbacks(true, true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+    wait_for(client);
+    REQUIRE(receive(client, false) == 4004 && client.has_welcome_received());
+    wait_for(server);
+    REQUIRE(receive(server, false) == 4005 && server.has_welcome_received());
+    wait_for(client);
+    uint32 size = 0, type = 0;
+    REQUIRE(client.IsMessageAvailable(&size));
+    std::string payload(size, '\0');
+    REQUIRE(client.RetrieveMessage(&type, payload.data(), size, &size) == k_EGCResultOK);
+    REQUIRE(type == (legacy ? 24u : (24u | kProtoMask)));
+    const auto owner = sc.settings_client->get_local_steam_id().ConvertToUint64();
+    if (legacy) {
+        // v1 header, two nil job IDs, owner, type count, type ID, item count.
+        std::string expected(18, '\xff');
+        expected[0] = 1;
+        expected[1] = 0;
+        expected.append(reinterpret_cast<const char *>(&owner), sizeof(owner));
+        expected.append("\x01\0\x01\0\0\0\0\0", 8);
+        REQUIRE(payload == expected);
+    } else {
+        GcDecodedPacket packet;
+        REQUIRE(DecodeDirectGcPacket(app, owner, type, payload.data(), size, packet));
+        gamecoordinator::tf2::CMsgSOCacheSubscribed cache;
+        REQUIRE(cache.ParseFromString(packet.body) && cache.owner() == owner);
+        REQUIRE(cache.objects_size() == 1 && cache.objects(0).type_id() == 1);
+    }
+    std::printf("[PASS] TF2 %s welcome and inventory\n", legacy ? "legacy" : "protobuf");
 }
 
 void start_match(GC &client, GC &server) {
@@ -626,6 +706,12 @@ int main(int argc, char **argv) {
         return 0;
     }
     REQUIRE(sc->settings_client->disable_networking);
+    const auto app = sc->settings_client->get_local_game_id().AppID();
+    if (app != 570) {
+        test_other_profiles(*sc, app);
+        SteamAPI_Shutdown();
+        return 0;
+    }
     auto &client = *sc->steam_game_coordinator;
     auto &server = *sc->steam_gameserver_game_coordinator;
     REQUIRE(client.is_gc_initialized() && server.is_gc_initialized());
@@ -634,6 +720,7 @@ int main(int argc, char **argv) {
     send_request(client, 4006, false, hello);
     REQUIRE(receive(client, false) == 4004);
     REQUIRE(receive(client, false) == 24);
+    test_delivery(client);
     // Exercise real teardown between rounds, without clearing queues or resetting the hub.
     std::set<uint64> lobbies, matches;
     for (int round = 0; round < 100; ++round) {
