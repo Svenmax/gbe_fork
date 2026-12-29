@@ -473,6 +473,27 @@ local common_link_linux = {
 -- add deps to linux
 table_append(common_link_linux, deps_link)
 
+-- A static PortAudio built with ALSA needs the shared runtime on the final
+-- link line. The detected backends can differ between the two architectures.
+local function link_linux_deps()
+    filter { "system:linux" }
+        links { common_link_linux }
+    if os.target() == "linux" then
+        for arch, bits in pairs({ x64 = "64", x86 = "32" }) do
+            local pc = io.open(path.join(deps_dir, "portaudio/install" .. bits .. "/lib/pkgconfig/portaudio-2.0.pc"))
+            if pc then
+                local alsa = pc:read("*a"):find("PA_USE_ALSA=1", 1, true)
+                pc:close()
+                if alsa then
+                    filter { "system:linux", "platforms:" .. arch }
+                        links { ":libasound.so.2" }
+                end
+            end
+        end
+    end
+    filter {}
+end
+
 -- overlay libs
 local overlay_link = {
     "ingame_overlay",
@@ -855,10 +876,9 @@ project "api_regular"
         }
 
     -- Linux libs to link
-    filter { "system:not windows", }
-        links {
-            common_link_linux,
-        }
+    link_linux_deps()
+    filter { "system:linux" }
+        linkoptions { "-Wl,-z,defs" }
 
 
     -- libs search dir
@@ -977,11 +997,9 @@ project "api_experimental"
         }
 
     -- Linux libs to link
+    link_linux_deps()
     filter { "system:not windows", }
-        links {
-            common_link_linux,
-            "X11"
-        }
+        links { "X11" }
 
 
     -- libs search dir
@@ -1110,10 +1128,7 @@ project "steamclient_experimental"
         }
 
     -- Linux libs to link
-    filter { "system:not windows", }
-        links {
-            common_link_linux,
-        }
+    link_linux_deps()
 
 
     -- libs search dir
@@ -1203,10 +1218,7 @@ project "tool_lobby_connect"
         }
 
     -- Linux libs to link
-    filter { "system:not windows", }
-        links {
-            common_link_linux,
-        }
+    link_linux_deps()
 
 
     -- libs search dir
@@ -1726,9 +1738,7 @@ project "steamclient_regular"
     -- libs to link
     ---------
     filter {} -- reset the filter and remove all active keywords
-    links { -- added to all filters, later defines will be appended
-        common_link_linux,
-    }
+    link_linux_deps()
 
     -- libs search dir
     ---------
