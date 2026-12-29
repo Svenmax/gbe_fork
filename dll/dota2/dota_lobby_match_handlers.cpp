@@ -444,7 +444,7 @@ bool DotaGcCoordinator::HandleLobbyInviteResponseRequest(
     return true;
 }
 
-bool DotaGcCoordinator::HandleFriendLobbyInviteMessage(Common_Message *msg)
+bool DotaGcCoordinator::HandleFriendMessage(Common_Message *msg)
 {
     if (!msg || !msg->has_friend_messages() || msg->friend_messages().type() != Friend_Messages::LOBBY_INVITE)
         return false;

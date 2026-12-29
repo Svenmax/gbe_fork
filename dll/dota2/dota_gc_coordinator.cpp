@@ -42,6 +42,13 @@ DotaGcCoordinator::DotaGcCoordinator(
         static_cast<unsigned long long>(GetDotaSessionHub().lobby_revision()));
 }
 
+DotaGcCoordinator::~DotaGcCoordinator() {
+    // Steam_Client destroys the server GC before the client GC. A temporary
+    // shutdown_gc() keeps the coordinator and the peer's current match alive.
+    if (!is_server_)
+        GetDotaSessionHub().ResetSession();
+}
+
 DotaGcCoordinator *DotaGcCoordinator::PeerCoordinator() const noexcept {
     Steam_Client *sc = get_steam_client();
     if (!sc)
@@ -290,18 +297,22 @@ void DotaGcCoordinator::OnInitialize() {
     MaybeReplayCurrentPrivateLobbySnapshot("initialize_gc");
 }
 
-void DotaGcCoordinator::OnShutdown() {
-    client_welcome_queued_ = false;
+void DotaGcCoordinator::ResetMatchTracking() noexcept {
     progression_.Reset();
     UpdateGenericLobbyTrackingFlags(0);
-    last_launch_persona_signature_.clear();
     last_direct_connect_callback_signature_.clear();
-    synced_lobby_revision_ = 0;
-    login_sync_sent_ = false;
     host_showcase_equip_pushed_ = false;
     private_lobby_snapshot_replayed_ = false;
     last_launch_state_pushed_game_state_ = 0;
     last_lobby_poll_time_ = {};
+}
+
+void DotaGcCoordinator::OnShutdown() {
+    ResetMatchTracking();
+    client_welcome_queued_ = false;
+    last_launch_persona_signature_.clear();
+    synced_lobby_revision_ = 0;
+    login_sync_sent_ = false;
 }
 
 bool DotaGcCoordinator::HasActiveServerLobby(uint64 lobby_id) const {
@@ -470,10 +481,6 @@ bool DotaGcCoordinator::OnClientDisconnected(CSteamID steam_id) {
                         static_cast<unsigned long long>(updated->lobby_id), owner ? 1 : 0);
     }
     return owner; // Preserve the host inventory cache for reconnect.
-}
-
-bool DotaGcCoordinator::HandleFriendMessage(Common_Message *msg) {
-    return HandleFriendLobbyInviteMessage(msg);
 }
 
 bool DotaGcCoordinator::HandleSteamMessage(Common_Message *msg) {

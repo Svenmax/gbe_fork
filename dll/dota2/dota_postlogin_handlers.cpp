@@ -948,32 +948,6 @@ const gc::GcMessageRouter<DotaGcCoordinator> &DotaGcCoordinator::UnifiedRouter()
     return router;
 }
 
-bool DotaGcCoordinator::DispatchUnifiedGcRoute(const gc::GcDecodedPacket &packet)
-{
-    return UnifiedRouter().Dispatch(*this, packet);
-}
-
-bool DotaGcCoordinator::HandleWrappedPostLoginRequest(const void *pubData, uint32 cubData)
-{
-    SyncInstanceCursors("wrapped_post_login_request");
-    gc::GcDecodedPacket packet{};
-    if (!gc::DecodeWrappedClientToGcPacket(LocalAppId(), LocalSteamId64(), pubData, cubData, packet))
-        return false;
-    return DispatchUnifiedGcRoute(packet);
-}
-
-bool DotaGcCoordinator::HandleDirectPostLoginRequest(uint32 unMsgType, const void *pubData, uint32 cubData)
-{
-    SyncInstanceCursors("direct_post_login_request");
-    gc::GcDecodedPacket direct_pkt{};
-    if (!gc::DecodeDirectGcPacket(LocalAppId(), LocalSteamId64(), unMsgType, pubData, cubData, direct_pkt)) {
-        GBE_GC_DebugLog("GC_DOTA_DIRECT", "failed decoding direct request req=%u len=%u",
-                        GBE_GC_MaskedEMsg(unMsgType), cubData);
-        return false;
-    }
-    return DispatchUnifiedGcRoute(direct_pkt);
-}
-
 bool DotaGcCoordinator::HandleMessage(uint32 unMsgType, const void *pubData, uint32 cubData)
 {
     const uint32 masked_emsg = GBE_GC_MaskedEMsg(unMsgType);
@@ -982,8 +956,6 @@ bool DotaGcCoordinator::HandleMessage(uint32 unMsgType, const void *pubData, uin
     SyncInstanceCursors("handle_dota_client_message");
 
     if (masked_emsg == GBE_kEMsgGCServerHello) {
-        SyncInstanceCursors("server_hello");
-
         GBE_DotaServerHelloContext server_hello_context{};
         if (!GBE_ExtractDirectDotaServerHelloContext(unMsgType, pubData, cubData, server_hello_context)) {
             GBE_GC_DebugLog("GC_SEND_DOTA", "ignored direct ServerHello payload because parsing failed");
@@ -1012,26 +984,27 @@ bool DotaGcCoordinator::HandleMessage(uint32 unMsgType, const void *pubData, uin
         return true;
     }
 
-    if (masked_emsg != GBE_kEMsgGCClientHello && masked_emsg != GBE_kEMsgClientToGC)
-        return HandleDirectPostLoginRequest(unMsgType, pubData, cubData);
-
+    const uint64 steam_id = LocalSteamId64();
+    const uint32 app_id = LocalAppId();
+    const bool wrapped = masked_emsg == GBE_kEMsgClientToGC;
     GBE_DotaHelloContext hello_context{};
-    bool direct_message = false;
     if (masked_emsg == GBE_kEMsgGCClientHello) {
-        direct_message = true;
         if (!GBE_ExtractDirectDotaHelloContext(unMsgType, pubData, cubData, hello_context))
             return false;
-    } else if (masked_emsg == GBE_kEMsgClientToGC) {
-        if (!GBE_ExtractDotaHelloContext(pubData, cubData, hello_context)) {
-            return HandleWrappedPostLoginRequest(pubData, cubData);
+    } else if (!wrapped || !GBE_ExtractDotaHelloContext(pubData, cubData, hello_context)) {
+        gc::GcDecodedPacket packet{};
+        const bool decoded = wrapped
+            ? gc::DecodeWrappedClientToGcPacket(app_id, steam_id, pubData, cubData, packet)
+            : gc::DecodeDirectGcPacket(app_id, steam_id, unMsgType, pubData, cubData, packet);
+        if (!decoded) {
+            GBE_GC_DebugLog("GC_SEND_DOTA", "failed decoding request req=%u len=%u", masked_emsg, cubData);
+            return false;
         }
-    } else {
-        return false;
+        return UnifiedRouter().Dispatch(*this, packet);
     }
 
-    const uint64 steam_id = LocalSteamId64();
+    const bool direct_message = !wrapped;
     const uint32 account_id = LocalAccountId();
-    const uint32 app_id = LocalAppId();
 
     const gc::GcDeliveryContext hello_delivery = direct_message
         ? gc::GcDeliveryContext::Direct(app_id, steam_id)

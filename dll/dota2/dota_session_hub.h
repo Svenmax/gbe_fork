@@ -175,6 +175,8 @@ public:
     const VpkItemSchemaCache &EnsureVpkSchemaLoaded();
     const GBE_DotaLootListData &GetVpkLootData();
 
+    // Called when the owning Steam client is destroyed, never on a single GC restart.
+    void ResetSession() noexcept;
     void ResetAllForTests() noexcept;
 
 private:

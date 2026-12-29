@@ -634,7 +634,7 @@ void DotaSessionHub::ClearHostWearableOneShots() noexcept {
     local_wearables_refreshed_hero_id_ = 0;
 }
 
-void DotaSessionHub::ResetAllForTests() noexcept {
+void DotaSessionHub::ResetSession() noexcept {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     shared_lobby_ = DotaLobbyState{};
     ++session_generation_;
@@ -650,13 +650,15 @@ void DotaSessionHub::ResetAllForTests() noexcept {
     last_equip_modified_hero_id_ = 0;
     last_equip_modified_item_ids_.clear();
     ClearHostWearableOneShots();
-    {
-        std::lock_guard<std::mutex> vpk_lock(vpk_mutex_);
-        vpk_initialized_.store(false, std::memory_order_relaxed);
-        vpk_loot_data_ = GBE_DotaLootListData{};
-        vpk_schema_cache_ = VpkItemSchemaCache{};
-    }
     GBE_dota_reconnect_eligible.store(true);
+}
+
+void DotaSessionHub::ResetAllForTests() noexcept {
+    ResetSession();
+    std::lock_guard<std::mutex> vpk_lock(vpk_mutex_);
+    vpk_initialized_.store(false, std::memory_order_relaxed);
+    vpk_loot_data_ = GBE_DotaLootListData{};
+    vpk_schema_cache_ = VpkItemSchemaCache{};
 }
 
 } // namespace dota

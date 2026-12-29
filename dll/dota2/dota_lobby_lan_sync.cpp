@@ -633,7 +633,6 @@ void DotaGcCoordinator::ResetGcMemory(const char *reason, bool leave_generic_lob
     const uint64 previous_lobby_id = prev_lobby.lobby_id;
     const uint64 generic_to_leave = prev_lobby.generic_lobby_id != 0 ? prev_lobby.generic_lobby_id : prev_pg.generic_lobby_id;
 
-    ResetPracticeLobbyLaunchPeripheralState();
     ClearPracticeLobbyLaunchRichPresence();
 
     if (leave_generic_lobby && generic_to_leave != 0)
@@ -643,11 +642,7 @@ void DotaGcCoordinator::ResetGcMemory(const char *reason, bool leave_generic_lob
         host_.clear_message_queues();
 
     if (DotaGcCoordinator *peer = PeerCoordinator()) {
-        peer->ResetPracticeLobbyLaunchPeripheralState();
-        peer->host_showcase_equip_pushed_ = false;
-        peer->private_lobby_snapshot_replayed_ = false;
-        peer->last_launch_state_pushed_game_state_ = 0;
-        peer->progression_.Reset();
+        peer->ResetMatchTracking();
         if (clear_queued_messages)
             peer->host().clear_message_queues();
     }
@@ -658,11 +653,7 @@ void DotaGcCoordinator::ResetGcMemory(const char *reason, bool leave_generic_lob
     if (previous_lobby_id != 0 && GetDotaSessionHub().suppressed_abandon_lobby_id() != previous_lobby_id)
         ClearAbandonedLobbySuppression(previous_lobby_id, reason ? reason : "reset_gc_memory");
 
-    UpdateGenericLobbyTrackingFlags(0);
-    host_showcase_equip_pushed_ = false;
-    private_lobby_snapshot_replayed_ = false;
-    last_launch_state_pushed_game_state_ = 0;
-    progression_.Reset();
+    ResetMatchTracking();
 
     SyncSettingsLobbyFromGenericLobby(DotaLobbyState{}, reason ? reason : "reset_gc_memory");
     UpdatePracticeLobbyLaunchRichPresence("#DOTA_RP_INIT", "SERVERSETUP", false, false);

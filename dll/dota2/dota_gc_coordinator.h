@@ -37,7 +37,7 @@ public:
         Networking *network,
         SteamCallBacks *callbacks,
         bool is_server);
-    ~DotaGcCoordinator() = default;
+    ~DotaGcCoordinator();
 
     // Lifecycle & main loop hooks invoked by Steam_Game_Coordinator
     void OnInitialize();
@@ -81,6 +81,7 @@ private:
     // Authoritative DotaSessionHub accessors & cursor synchronization
     DotaLobbyState CurrentLobby() const { return GetDotaSessionHub().SnapshotLobby(); }
     bool IsLocalParticipant(const DotaLobbyState &lobby) const noexcept;
+    void ResetMatchTracking() noexcept;
     void UpdateGenericLobbyTrackingFlags(uint64 generic_lobby_id) noexcept;
     void SyncInstanceCursors(const char *reason, bool force = false);
 
@@ -112,9 +113,6 @@ private:
 
     // Post-login, Welcome & Unified Router (dota_postlogin_handlers.cpp)
     void PushLoginSyncMessages(const gc::GcDeliveryContext &delivery);
-    bool DispatchUnifiedGcRoute(const gc::GcDecodedPacket &packet);
-    bool HandleDirectPostLoginRequest(uint32 unMsgType, const void *pubData, uint32 cubData);
-    bool HandleWrappedPostLoginRequest(const void *pubData, uint32 cubData);
     std::string ResolveAccountPersonaName(uint32 target_account_id) const;
     bool HandleBatchPlayerResourcesRequest(const gc::GcDecodedPacket &packet);
     bool HandleConnectedPlayersRequest(const gc::GcDecodedPacket &packet);
@@ -141,7 +139,6 @@ private:
         bool send_join_response = true);
     bool HandleInviteToLobbyRequest(const std::string &request_body, const gc::GcDeliveryContext &delivery);
     bool HandleLobbyInviteResponseRequest(const std::string &request_body, const gc::GcDeliveryContext &delivery);
-    bool HandleFriendLobbyInviteMessage(Common_Message *msg);
     bool HandleNetworkLobbyInviteMessage(Common_Message *msg);
     bool HandlePracticeLobbyLeaveRequest(const gc::GcDeliveryContext &delivery);
     bool HandlePracticeLobbyLaunchRequest(const gc::GcDeliveryContext &delivery, bool has_request_job, uint64 request_job_id);
