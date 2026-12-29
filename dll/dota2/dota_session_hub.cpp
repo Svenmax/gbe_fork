@@ -141,8 +141,10 @@ DotaSessionHub &GetDotaSessionHub() noexcept {
     return s_hub;
 }
 
-DotaLobbyState DotaSessionHub::SnapshotLobby() const {
+DotaLobbyState DotaSessionHub::SnapshotLobby(uint64 *revision) const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (revision)
+        *revision = lobby_revision_;
     return shared_lobby_;
 }
 

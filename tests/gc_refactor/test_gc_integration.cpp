@@ -1,12 +1,14 @@
 #include "dll/steam_game_coordinator.h"
 #include "dll/dll.h"
 #include "dota2/dota_gc_coordinator.h"
+#include "dota2/dota_lobby_kv.h"
 #include "dota2/dota_so_proto_builders.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <dota/dota_gcmessages.pb.h>
 #include <tf2/gcsdk_gcmessages.pb.h>
 
 namespace {
@@ -108,9 +110,29 @@ void expect_lobby_update(GC &gc, bool wrapped, uint32 state, uint32 game_state) 
 
 void test_launch(GC &client, GC &server, bool wrapped) {
     auto &hub = GetDotaSessionHub();
-    send_request(client, 7038, wrapped);
+    gamecoordinator::dota::CMsgPracticeLobbyCreate create;
+    create.mutable_lobby_details()->set_game_name("New room");
+    create.mutable_lobby_details()->set_fill_with_bots(false);
+    send_request(client, 7038, wrapped, create.SerializeAsString());
     REQUIRE(receive(client, wrapped) == 24);
     REQUIRE(receive(client, wrapped) == 7055);
+    const auto created = hub.SnapshotLobby();
+    REQUIRE(created.room_name == "New room" && !created.fill_with_bots);
+    gamecoordinator::dota::CMsgPracticeLobbySetDetails edit;
+    edit.set_lobby_id(created.lobby_id + 1);
+    edit.set_game_name("Edited");
+    edit.set_visibility(2);
+    const auto previous = hub.lobby_revision();
+    send_request(client, 7046, wrapped, edit.SerializeAsString());
+    REQUIRE(hub.lobby_revision() == previous && client.message_queue_counts().second == 0);
+    edit.set_lobby_id(created.lobby_id);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        send_request(client, 7046, wrapped, edit.SerializeAsString());
+        expect_lobby_update(client, wrapped, 0, 0);
+        REQUIRE(hub.lobby_revision() == previous + 1);
+        REQUIRE(hub.SnapshotLobby().room_name == "Edited" && !hub.SnapshotLobby().fill_with_bots);
+    }
+
     send_request(client, 7041, wrapped);
     expect_lobby_update(client, wrapped, 1, 0);
     const auto setup = hub.SnapshotLobby();
@@ -118,6 +140,24 @@ void test_launch(GC &client, GC &server, bool wrapped) {
     send_request(client, 7041, wrapped);
     REQUIRE(hub.SnapshotLobby().match_id == setup.match_id);
     REQUIRE(client.message_queue_counts().second == 0);
+
+    // These are published by the server GC through the host client's matchmaking store.
+    const CSteamID owner(setup.owner_steam_id);
+    auto check_owner = [&](bool expected) {
+        Lobby room;
+        REQUIRE(get_steam_client()->steam_matchmaking->GetLobbySnapshot(CSteamID(setup.generic_lobby_id), room));
+        DotaLobbyState guest_view;
+        REQUIRE(lan::Discover(room, {}, guest_view));
+        REQUIRE(guest_view.owner_steam_id == setup.owner_steam_id);
+        REQUIRE(guest_view.owner_connected == expected);
+        REQUIRE(guest_view.members.size() == 1 && guest_view.members.front().connected == expected);
+    };
+    REQUIRE(server.dota_coordinator()->OnClientConnected(owner, true));
+    check_owner(true);
+    REQUIRE(server.dota_coordinator()->OnClientDisconnected(owner));
+    check_owner(false);
+    REQUIRE(server.dota_coordinator()->OnClientConnected(owner, true));
+    check_owner(true);
 
     std::string available;
     AppendProtoVarInt(available, 1, setup.lobby_id);
@@ -160,6 +200,126 @@ void test_launch(GC &client, GC &server, bool wrapped) {
     REQUIRE(receive(client, wrapped) == 7014);
     REQUIRE(!hub.GetPostGameChannel().active);
     REQUIRE(client.message_queue_counts().second == 0);
+}
+
+void test_guest_join(GC &client) {
+    // Simulate the host publishing a room and the guest seeing it before the
+    // JoinLobby acknowledgement. Only this isolated matchmaking store changes
+    // identity. The real client GC stays logged in as the guest throughout.
+    std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    auto *sc = get_steam_client();
+    auto &hub = GetDotaSessionHub();
+    hub.ResetAllForTests();
+    client.clear_message_queues();
+    const auto previous_lobby = sc->settings_client->get_lobby();
+    auto *previous_mm = sc->steam_matchmaking;
+    Settings actor = *sc->settings_client;
+    const auto guest = actor.get_local_steam_id();
+    CSteamID host(guest.GetAccountID() + 1, k_unSteamUserDefaultInstance, k_EUniversePublic, k_EAccountTypeIndividual);
+    Settings remote(host, actor.get_local_game_id(), "Host", "english", true);
+    Steam_Matchmaking mm(&actor, sc->local_storage, sc->network, sc->callback_results_client,
+                         sc->callbacks_client, sc->run_every_runcb);
+    sc->steam_matchmaking = &mm;
+    std::swap(actor, remote);
+    const auto id = mm.CreateLobbyImmediate(k_ELobbyTypeInvisible, 10);
+    constexpr uint64 lobby_id = 29999999999999993ULL;
+    REQUIRE(mm.SetLobbyData(id, GBE_kDotaGenericLobbyMarkerKey, GBE_kDotaGenericLobbyMarkerValue));
+    REQUIRE(mm.SetLobbyData(id, GBE_kDotaGenericLobbyDotaLobbyIdKey, std::to_string(lobby_id).c_str()));
+    REQUIRE(mm.SetLobbyData(id, GBE_kDotaGenericLobbyRoomNameKey, "Original"));
+    REQUIRE(mm.SetLobbyData(id, GBE_kDotaGenericLobbyPassKeyKey, "sample"));
+    REQUIRE(mm.SetLobbyData(id, GBE_kDotaGenericLobbyAllowCheatsKey, "1"));
+    REQUIRE(mm.SetLobbyData(id, GBE_kDotaGenericLobbyFillWithBotsKey, "1"));
+    REQUIRE(mm.SetLobbyData(id, GBE_kDotaGenericLobbyVisibilityKey, "2"));
+    REQUIRE(mm.SetLobbyData(id, GBE_kDotaGenericLobbyTvPortKey, "27020"));
+    mm.SetLobbyMemberData(id, GBE_kDotaGenericLobbyMemberNameKey, "Host");
+    mm.SetLobbyMemberData(id, GBE_kDotaGenericLobbyMemberTeamKey, "1");
+    mm.SetLobbyMemberData(id, GBE_kDotaGenericLobbyMemberSlotKey, "4");
+    mm.SetLobbyMemberData(id, GBE_kDotaGenericLobbyMemberHeroKey, "74");
+    std::swap(actor, remote);
+
+    Common_Message invite;
+    invite.set_source_id(host.ConvertToUint64());
+    invite.mutable_friend_messages()->set_type(Friend_Messages::LOBBY_INVITE);
+    invite.mutable_friend_messages()->set_lobby_id(id.ConvertToUint64());
+    auto *dota = client.dota_coordinator();
+    REQUIRE(dota->HandleFriendMessage(&invite));
+    std::string frame;
+    REQUIRE(receive(client, false, &frame) == 24);
+    REQUIRE(GBE_IsDotaLobbyInviteCacheSubscribedPayload(frame));
+    REQUIRE(!hub.SnapshotLobby().active);
+
+    std::string join;
+    AppendProtoVarInt(join, 1, lobby_id);
+    send_request(client, 7044, false, join);
+    REQUIRE(receive(client, false) == 7113);
+    REQUIRE(!hub.SnapshotLobby().active);
+    AppendProtoString(join, 3, "sample");
+    send_request(client, 7044, false, join);
+    REQUIRE(receive(client, false, &frame) == 24);
+    REQUIRE(receive(client, false) == 7113);
+    const auto joined = hub.SnapshotLobby();
+    REQUIRE(joined.lobby_id == lobby_id && joined.owner_steam_id == host.ConvertToUint64());
+    REQUIRE(joined.owner_team == 1 && joined.owner_slot == 4 && joined.owner_hero_id == 74);
+    REQUIRE(joined.members.size() == 2 && joined.members.back().steam_id == guest.ConvertToUint64());
+    REQUIRE(joined.members.back().team == GBE_kDotaTeamPlayerPool && !joined.members.back().slot);
+    REQUIRE(joined.allow_cheats && joined.fill_with_bots && joined.visibility == 2 && joined.tv_port == 27020);
+
+    GcDecodedPacket packet;
+    REQUIRE(DecodeDirectGcPacket(570, 0, 24 | kProtoMask, frame.data(), frame.size(), packet));
+    gamecoordinator::tf2::CMsgSOCacheSubscribed cache;
+    REQUIRE(cache.ParseFromString(packet.body));
+    REQUIRE(cache.objects_size() > 0 && cache.objects(0).type_id() == 2004);
+    REQUIRE(cache.objects(0).object_data_size() == 1);
+    const auto &data = cache.objects(0).object_data(0);
+    const auto *bytes = reinterpret_cast<const uint8 *>(data.data());
+    auto field = [&](uint32 tag) {
+        uint32 value = 0;
+        REQUIRE(GBE_ExtractProtoFieldUint32(bytes, data.size(), GBE_FindProtoField(bytes, data.size(), tag), value));
+        return value;
+    };
+    REQUIRE(field(13) == 1 && field(14) == 1 && field(75) == 2);
+
+    const auto revision = hub.lobby_revision();
+    dota->OnRunCallbacks();
+    REQUIRE(hub.lobby_revision() == revision);
+    REQUIRE(client.message_queue_counts().second == 0);
+    const Steam_Matchmaking::Metadata edits{
+        {GBE_kDotaGenericLobbyRoomNameKey, "Updated"},
+        {GBE_kDotaGenericLobbyPassKeyKey, ""},
+        {GBE_kDotaGenericLobbyTvPortKey, "0"}};
+    const Steam_Matchmaking::Metadata slot{
+        {GBE_kDotaGenericLobbyMemberTeamKey, "0"},
+        {GBE_kDotaGenericLobbyMemberSlotKey, "2"}};
+    REQUIRE(!mm.UpdateLobbyDataBatch(id, edits, slot)); // Guest cannot edit room data.
+    std::swap(actor, remote);
+    REQUIRE(mm.UpdateLobbyDataBatch(id, edits, slot));
+    REQUIRE(!mm.UpdateLobbyDataBatch(id, edits, slot)); // No new broadcast.
+    std::swap(actor, remote);
+    dota->OnRunCallbacks();
+    expect_lobby_update(client, false, 0, 0);
+    const auto refreshed = hub.SnapshotLobby();
+    REQUIRE(refreshed.room_name == "Updated" && refreshed.pass_key.empty() && !refreshed.tv_port);
+    REQUIRE(refreshed.owner_team == 0 && refreshed.owner_slot == 2);
+    REQUIRE(refreshed.members.front().team == 0 && refreshed.members.front().slot == 2);
+    dota->OnRunCallbacks();
+    REQUIRE(hub.lobby_revision() == revision + 1);
+    REQUIRE(client.message_queue_counts().second == 0);
+
+    std::string chat;
+    AppendProtoString(chat, 2, "Lobby");
+    AppendProtoVarInt(chat, 4, 3);
+    send_request(client, 7009, true, chat);
+    REQUIRE(receive(client, true, &frame) == 7010);
+    REQUIRE(DecodeDirectGcPacket(570, 0, 7010 | kProtoMask, frame.data(), frame.size(), packet));
+    gamecoordinator::dota::CMsgDOTAJoinChatChannelResponse channel;
+    REQUIRE(channel.ParseFromString(packet.body));
+    REQUIRE(channel.members_size() == 2);
+    REQUIRE(channel.members(0).steam_id() == guest.ConvertToUint64());
+    REQUIRE(channel.members(1).steam_id() == host.ConvertToUint64());
+    REQUIRE(channel.members(1).persona_name() == "Host");
+    sc->steam_matchmaking = previous_mm;
+    sc->settings_client->set_lobby(previous_lobby);
+    hub.ResetAllForTests();
 }
 
 void test_roster_commits(GC &client, GC &server) {
@@ -345,6 +505,7 @@ int main() {
     REQUIRE(receive(client, false) == 24);
     test_launch(client, server, false);
     test_launch(client, server, true);
+    test_guest_join(client);
     test_roster_commits(client, server);
     test_reconnect(client, server);
     for (bool wrapped : {false, true}) {

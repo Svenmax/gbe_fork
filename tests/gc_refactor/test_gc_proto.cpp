@@ -6,9 +6,10 @@
 #include "dota2/dota_capture_templates.h"
 #include "dota2/dota_session_hub.h"
 #include "dota2/dota_match_state.h"
+#include "dota2/dota_lobby_kv.h"
 #include "dota2/dota_so_proto_builders.h"
 #include "dll/steam_game_coordinator.h"
-#include "dll/dll.h"
+#include <net.pb.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -31,18 +32,6 @@
 // Minimal standalone link stubs so SO/proto builders run headlessly without initializing full Steam_Client.
 std::string get_full_program_path() {
     return "./";
-}
-
-Steam_Client *get_steam_client() {
-    return nullptr;
-}
-
-const char *Steam_Friends::GetFriendPersonaName(CSteamID) {
-    return "";
-}
-
-const char *Steam_Matchmaking::GetLobbyMemberData(CSteamID, CSteamID, const char *) {
-    return "";
 }
 
 namespace {
@@ -293,6 +282,158 @@ void TestConnectedPlayers7034RepeatedAndSignedLead() {
     CHECK_EQ(parsed_resp.disconnected_players_size(), 1);
     CHECK_EQ(parsed_resp.drafts_size(), 3);
     CHECK_EQ(parsed_resp.radiant_lead(), -4250);
+}
+
+void TestLanLobbySnapshots() {
+    using namespace gbe::dota;
+    constexpr uint64 host = 76561198000000001ULL;
+    constexpr uint64 guest = host + 1;
+    constexpr uint64 peer = host + 2;
+    DotaLobbyState source{};
+    source.active = source.valid = source.lan = true;
+    source.lobby_id = 29999999999999999ULL;
+    source.generic_lobby_id = 109775241000000123ULL;
+    source.owner_steam_id = host;
+    source.owner_account_id = CSteamID(host).GetAccountID();
+    source.owner_name = "Host";
+    source.room_name = "Room";
+    source.pass_key = "room-key";
+    source.lan_host_ping_location = "ping";
+    source.allow_cheats = source.allow_spectating = source.fill_with_bots = true;
+    source.game_mode = 1;
+    source.server_region = 15;
+    source.visibility = 2;
+    source.bot_difficulty_radiant = 3;
+    source.bot_difficulty_dire = 4;
+    source.bot_radiant = UINT64_MAX;
+    source.bot_dire = 1ull << 40;
+    source.tv_port = 27020;
+    source.tv_secret_code = 1ull << 50;
+    source.owner_team = 1;
+    source.owner_slot = 3;
+    source.owner_hero_id = 74;
+    source.owner_connected = true;
+
+    Lobby room;
+    room.set_room_id(source.generic_lobby_id);
+    room.set_owner(host);
+    for (const auto &[key, value] : lan::EncodeRoom(source))
+        (*room.mutable_values())[key] = value;
+    auto add = [&](uint64 id, const char *name, uint32 team, uint32 slot, uint32 hero) {
+        auto *member = room.add_members();
+        member->set_id(id);
+        source.members.push_back({id, CSteamID(id).GetAccountID(), team, slot, hero, true, 0, name});
+        for (const auto &[key, value] : lan::EncodeMember(source.members.back()))
+            (*member->mutable_values())[key] = value;
+    };
+    add(host, "Host", 1, 3, 74);
+    add(guest, "Guest", 0, 2, 88);
+    add(peer, "Peer", GBE_kDotaTeamPlayerPool, 0, 0);
+
+    // Cross a real protobuf boundary and use the same data for discovery and refresh.
+    const auto wire = room.SerializeAsString();
+    CHECK_TRUE(room.ParseFromString(wire));
+    lan::Context ctx{guest, "Guest", false, {}};
+    DotaLobbyState lobby{};
+    CHECK_TRUE(lan::Discover(room, ctx, lobby));
+    CHECK_EQ(lobby.lobby_id, source.lobby_id);
+    CHECK_TRUE(!lan::Changes(source, lobby).any());
+    lan::SyncActions actions;
+    CHECK_TRUE(lan::Refresh(room, ctx, lobby, actions));
+    CHECK_TRUE(!lan::Changes(source, lobby).any());
+    CHECK_TRUE(!actions.publish_member && !actions.adopted_owner && !actions.suppressed_owner);
+
+    // Missing, empty, invalid, zero and case-insensitive keys have distinct semantics.
+    auto &values = *room.mutable_values();
+    values.erase(GBE_kDotaGenericLobbyPassKeyKey);
+    values[GBE_kDotaGenericLobbyServerRegionKey] = "4294967296";
+    values[GBE_kDotaGenericLobbyGameModeKey] = "3x";
+    values[GBE_kDotaGenericLobbyBotRadiantKey] = "-1";
+    CHECK_TRUE(lan::Refresh(room, ctx, lobby, actions));
+    CHECK_TRUE(!lan::Changes(source, lobby).any());
+    values[GBE_kDotaGenericLobbyPassKeyKey] = "";
+    values[GBE_kDotaGenericLobbyLanPingKey] = "";
+    values[GBE_kDotaGenericLobbyTvPortKey] = "0";
+    values[GBE_kDotaGenericLobbyTvSecretCodeKey] = "0";
+    values.erase(GBE_kDotaGenericLobbyLanKey);
+    values["GBE_DOTA_LAN"] = "0";
+    CHECK_TRUE(lan::Refresh(room, ctx, lobby, actions));
+    CHECK_TRUE(lan::Changes(source, lobby).settings);
+    CHECK_TRUE(lobby.pass_key.empty() && lobby.lan_host_ping_location.empty() && !lobby.lan);
+    CHECK_TRUE(!lobby.tv_port && !lobby.tv_secret_code);
+
+    // A guest can jump directly to selection. Delayed setup data cannot rewind it.
+    Lobby running = room;
+    auto &runtime = *running.mutable_values();
+    runtime["GBE_DOTA_LAN"] = "1";
+    runtime[GBE_kDotaGenericLobbyStateKey] = "2";
+    runtime[GBE_kDotaGenericLobbyGameStateKey] = "2";
+    runtime[GBE_kDotaGenericLobbyMatchIdKey] = "1234567890123";
+    runtime[GBE_kDotaGenericLobbyServerIdKey] = "456";
+    runtime[GBE_kDotaGenericLobbyConnectKey] = " 192.168.1.8:27015 extra ";
+    runtime[GBE_kDotaGenericLobbyGameStartTimeKey] = "123";
+    CHECK_TRUE(lan::Refresh(running, ctx, lobby, actions));
+    CHECK_TRUE(lobby.state == 2 && lobby.game_state == 2 && lobby.game_start_time == 123);
+    CHECK_TRUE(lobby.match_id == 1234567890123ULL && lobby.server_id == 456);
+    CHECK_EQ(lobby.connect, "192.168.1.8:27015");
+    auto played = lobby;
+    CHECK_TRUE(!lan::Refresh(room, ctx, lobby, actions));
+    CHECK_TRUE(!lan::Changes(played, lobby).any());
+
+    // On the host an old slot, hero or connection flag cannot undo server decisions.
+    lan::Context owner{host, "Host", true, {}};
+    auto &player = played.members.at(1);
+    player.connected = false;
+    player.leaver_status = 1;
+    player.hero_id = 32;
+    player.team = 1;
+    player.slot = 5;
+    const auto confirmed = played;
+    CHECK_TRUE(lan::Refresh(running, owner, played, actions));
+    CHECK_TRUE(!lan::Changes(confirmed, played).any());
+
+    // A generic lobby owner change during signon is not a host migration.
+    running.set_owner(guest);
+    running.mutable_members()->DeleteSubrange(0, 1);
+    CHECK_TRUE(lan::Refresh(running, ctx, played, actions));
+    CHECK_TRUE(actions.suppressed_owner && !actions.adopted_owner);
+    CHECK_EQ(played.owner_steam_id, host);
+
+    // Before launch the new owner keeps their slot, even on a second refresh.
+    lobby = source;
+    room.set_owner(guest);
+    room.mutable_members()->DeleteSubrange(0, 1);
+    CHECK_TRUE(lan::Refresh(room, ctx, lobby, actions));
+    CHECK_TRUE(actions.adopted_owner && !actions.suppressed_owner);
+    CHECK_TRUE(lobby.owner_steam_id == guest && lobby.owner_team == 0 && lobby.owner_slot == 2);
+    CHECK_EQ(lobby.owner_name, "Guest");
+    CHECK_EQ(lobby.members.size(), 3u);
+    CHECK_TRUE(!lobby.members.at(0).steam_id && lobby.members.at(1).steam_id == guest);
+    const auto transferred = lobby;
+    ctx.owns_lobby = true;
+    CHECK_TRUE(lan::Refresh(room, ctx, lobby, actions));
+    CHECK_TRUE(!actions.adopted_owner && !lan::Changes(transferred, lobby).any());
+
+    // A kick leaves an empty slot, even if it's the last slot. Reuse it on join.
+    auto kicked = transferred;
+    kicked.members.back() = {};
+    room.mutable_members()->RemoveLast();
+    CHECK_TRUE(lan::Refresh(room, ctx, kicked, actions));
+    CHECK_TRUE(kicked.members.size() == 3 && !kicked.members.back().steam_id);
+    room.add_members()->set_id(peer);
+    CHECK_TRUE(lan::Refresh(room, ctx, kicked, actions));
+    CHECK_TRUE(kicked.members.size() == 3 && kicked.members.front().steam_id == peer);
+    CHECK_TRUE(kicked.members.at(1).steam_id == guest && !kicked.members.at(2).steam_id);
+
+    room.set_room_id(source.generic_lobby_id + 1);
+    CHECK_TRUE(!lan::Refresh(room, ctx, lobby, actions));
+    room.set_room_id(source.generic_lobby_id);
+    values[GBE_kDotaGenericLobbyDotaLobbyIdKey] = "42";
+    CHECK_TRUE(!lan::Refresh(room, ctx, lobby, actions));
+    values.erase(GBE_kDotaGenericLobbyMarkerKey);
+    CHECK_TRUE(!lan::Discover(room, ctx, lobby));
+    room.set_deleted(true);
+    CHECK_TRUE(!lan::Discover(room, ctx, lobby));
 }
 
 void TestMatchProgression() {
@@ -610,6 +751,7 @@ void TestPacketRecorderAppIdIsolationWithProtobuf() {
 int main() {
     TestWrappedWelcomeHandshakeAndVariableWidthVersions();
     TestConnectedPlayers7034RepeatedAndSignedLead();
+    TestLanLobbySnapshots();
     TestMatchProgression();
     TestPracticeLobbySoBuildersInGameAndMemberEquality();
     TestLaunchCacheTemplateUnwrapOrderAndEconItemAccountPatch();

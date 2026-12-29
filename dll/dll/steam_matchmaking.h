@@ -129,6 +129,9 @@ public:
 
     CSteamID CreateLobbyImmediate(ELobbyType eLobbyType, int cMaxMembers);
     std::vector<CSteamID> GetLobbyListSnapshot();
+    bool GetLobbySnapshot(CSteamID steamIDLobby, Lobby &snapshot);
+    using Metadata = std::vector<std::pair<const char *, std::string>>;
+    bool UpdateLobbyDataBatch(CSteamID steamIDLobby, const Metadata &room, const Metadata &local_member);
     std::vector<CSteamID> GetLobbyMemberListSnapshot(CSteamID steamIDLobby);
     CSteamID FindLobbyByDotaLobbyIdForInvite(uint64 dotaLobbyId, const char *markerKey, const char *markerValue, const char *dotaLobbyIdKey);
     bool SendLobbySnapshotToUserForDotaInvite(CSteamID steamIDLobby, CSteamID steamIDInvitee);

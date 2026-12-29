@@ -261,6 +261,7 @@ add_executable(test_gc_proto
     "${GBE_ROOT}/dll/dota2/econ_unlock_items.cpp"
     "${GBE_ROOT}/dll/dota2/dota_session_hub.cpp"
     "${GBE_ROOT}/dll/dota2/dota_match_state.cpp"
+    "${GBE_ROOT}/dll/dota2/dota_lobby_kv.cpp"
     "${GBE_ROOT}/dll/dota2/dota_capture_templates.cpp"
     "${GBE_ROOT}/dll/dota2/dota_proto_wire_patchers.cpp"
     "${GBE_ROOT}/dll/dota2/dota_lobby_so_builders.cpp"

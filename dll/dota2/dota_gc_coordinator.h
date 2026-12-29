@@ -191,11 +191,6 @@ private:
     bool ShouldDiscardQueuedLaunchMessageForAbandon(uint32 masked_emsg) const noexcept;
     void DiscardQueuedLaunchMessagesForAbandon(const char *reason);
     bool CaptureCurrentLobbyState(const char *reason, DotaLobbyState &snapshot, bool sync_cursors = true);
-    bool CaptureCurrentLobbyStateWithPreviousSlots(
-        const char *reason,
-        const std::vector<GBE_DotaLobbyMemberState> &previous_members,
-        uint64 previous_owner_steam_id,
-        DotaLobbyState &snapshot);
     void MaybeReplayCurrentPrivateLobbySnapshot(const char *reason);
     void PrepareLobbyForSerialization(DotaLobbyState &lobby, bool preserve_server_id) const;
     bool BuildAuthoritativePracticeLobbyCacheSubscribed(DotaLobbyState lobby, std::string &message, bool preserve_server_id = false);
@@ -208,7 +203,6 @@ private:
     void RecordLobbyCacheSubscriptionState(const std::string &message, const char *reason);
     bool MaybeNotifyPracticeLobbyMembersChanged(const char *reason);
     bool MaybeHandlePracticeLobbyKicked(const char *reason);
-    bool AdoptGenericLobbyOwnerIfNeeded(DotaLobbyState &lobby, const char *reason);
     void PublishPracticeLobbyLocalMemberData(const char *reason);
     void PublishPracticeLobbyMetadata(const char *reason);
     bool FindGenericLobbyByDotaLobbyId(uint64 dota_lobby_id, CSteamID &generic_lobby_id, DotaLobbyState *lobby_snapshot, const char *reason);

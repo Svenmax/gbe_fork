@@ -330,6 +330,81 @@ std::vector<CSteamID> Steam_Matchmaking::GetLobbyListSnapshot()
     return result;
 }
 
+// Copy metadata and members under one lock. As in GetLobbyMemberData, local
+// writes take precedence over the owner's potentially delayed broadcast.
+bool Steam_Matchmaking::GetLobbySnapshot(CSteamID steamIDLobby, Lobby &snapshot)
+{
+    std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    Lobby *lobby = get_lobby(steamIDLobby);
+    if (!lobby || lobby->deleted())
+        return false;
+
+    snapshot = *lobby;
+    auto *self = get_lobby_member(&snapshot, settings->get_local_steam_id());
+    if (self) {
+        const auto local = self_lobby_member_data.find(steamIDLobby.ConvertToUint64());
+        if (local != self_lobby_member_data.end())
+            *self->mutable_values() = local->second;
+        else
+            self->clear_values();
+    }
+    return true;
+}
+
+// Internal snapshot writers publish one consistent update. Leave the public
+// Steam setters and their per-call callback behavior unchanged.
+bool Steam_Matchmaking::UpdateLobbyDataBatch(CSteamID steamIDLobby, const Metadata &room, const Metadata &local_member)
+{
+    std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    Lobby *lobby = get_lobby(steamIDLobby);
+    if (!lobby || lobby->deleted())
+        return false;
+
+    const auto self = settings->get_local_steam_id();
+    const bool owner = lobby->owner() == self.ConvertToUint64();
+    auto *member = get_lobby_member(lobby, self);
+    if (!member || (!owner && !room.empty()))
+        return false;
+
+    auto merge = [this](auto &values, const Metadata &updates) {
+        bool changed = false;
+        const auto &stored = values;
+        for (const auto &[key, value] : updates) {
+            auto it = stored.find(key);
+            if (it == stored.end())
+                it = caseinsensitive_find(stored, key);
+            if (it != stored.end() && it->second == value)
+                continue;
+            values[it == stored.end() ? std::string(key) : it->first] = value;
+            changed = true;
+        }
+        return changed;
+    };
+
+    if (!owner) {
+        auto &cached = self_lobby_member_data[steamIDLobby.ConvertToUint64()];
+        auto next = cached;
+        if (!merge(next, local_member))
+            return false;
+        auto *message = new Lobby_Messages();
+        message->set_type(Lobby_Messages::MEMBER_DATA);
+        for (const auto &[key, value] : local_member)
+            (*message->mutable_map())[key] = value;
+        if (!send_owner_packet(steamIDLobby, message))
+            return false;
+        cached = std::move(next);
+        return true;
+    }
+
+    const bool room_changed = merge(*lobby->mutable_values(), room);
+    const bool member_changed = merge(*member->mutable_values(), local_member);
+    if (!local_member.empty())
+        merge(self_lobby_member_data[steamIDLobby.ConvertToUint64()], local_member);
+    if (room_changed || member_changed)
+        trigger_lobby_dataupdate(steamIDLobby, member_changed ? self : steamIDLobby, true);
+    return room_changed || member_changed;
+}
+
 std::vector<CSteamID> Steam_Matchmaking::GetLobbyMemberListSnapshot(CSteamID steamIDLobby)
 {
     std::lock_guard<std::recursive_mutex> lock(global_mutex);

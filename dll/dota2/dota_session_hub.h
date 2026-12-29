@@ -64,7 +64,7 @@ struct DotaPostGameChannelState {
 class DotaSessionHub {
 public:
     DotaLobbyState shared_lobby() const { return SnapshotLobby(); }
-    DotaLobbyState SnapshotLobby() const;
+    DotaLobbyState SnapshotLobby(uint64 *revision = nullptr) const;
     uint64 lobby_revision() const noexcept;
     // Changes on session boundaries, not ordinary member/metadata updates.
     uint64 session_generation() const noexcept;

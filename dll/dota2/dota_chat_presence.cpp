@@ -54,17 +54,7 @@ bool DotaGcCoordinator::HandleJoinChatChannelRequest(
         lobby_snapshot = CurrentLobby();
 
     std::string response_7010;
-    if (!GBE_BuildDotaJoinChatChannelResponsePayload(
-            LocalSteamId64(),
-            lobby_snapshot.generic_lobby_id,
-            lobby_snapshot.chat_channel_id,
-            lobby_snapshot.chat_channel_name,
-            LocalPlayerName(),
-            lobby_snapshot.members,
-            lobby_snapshot.owner_steam_id,
-            lobby_snapshot.owner_name,
-            lobby_snapshot.chat_channel_type,
-            response_7010)) {
+    if (!GBE_BuildDotaJoinChatChannelResponsePayload(LocalSteamId64(), LocalPlayerName(), lobby_snapshot, response_7010)) {
         GBE_GC_DebugLog("GC_DOTA_LOBBY", "[LOBBY] Failed building 7010 payload for LobbyID=%llu",
                         static_cast<unsigned long long>(lobby_snapshot.lobby_id));
         return true;

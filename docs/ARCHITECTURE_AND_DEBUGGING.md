@@ -21,7 +21,9 @@
 | `dll/dota2/dota_gc_coordinator.{h,cpp}` | `DotaGcCoordinator` 负责本实例的连接事件、轮询与消息投递，通过宿主队列接口与 `Steam_Game_Coordinator` 解耦 |
 | `dll/dota2/dota_session_hub.{h,cpp}` & `dota_session_state.h` | 同进程 `CLIENT_GC` 与 `SERVER_GC` 共享唯一的 `DotaLobbyState`，通过锁保护读写并记录 `[LOBBY_FSM]`。当 `TryMutateLobby` 的回调返回 `false` 时，丢弃候选状态并保留原版本号 |
 | `dll/dota2/dota_match_state.{h,cpp}` | 定义本地开局、等待玩家、选人、策略时间和赛后阶段的转换规则，按比赛代次管理全英雄选择模式的计时器，合并同一条 `7034` 中的连接、英雄与队伍信息 |
-| `dll/dota2/dota_lobby_lan_sync.cpp` | 按阶段构造大厅 SO 并在提交前复核转换条件，处理客户端补发以及跨机器 `Steam_Matchmaking` 局域网 `"gbe_dota_*"` KV 同步 |
+| `dll/dota2/dota_lobby_lan_sync.cpp` | 负责大厅 SO 投递与客户端补发，读取 Matchmaking 快照，在提交前复核大厅版本号与比赛阶段 |
+| `dll/dota2/dota_lobby_kv.{h,cpp}` | 统一处理 `gbe_dota_*` 键值的编码、房间发现、访客刷新、房主移交和成员槽位保留。输入来自已复制的大厅和昵称数据 |
+| `dll/steam_matchmaking.cpp` | `GetLobbySnapshot` 在同一把锁下复制房间和成员数据。`UpdateLobbyDataBatch` 将房主的一组修改合并为一次大厅广播，访客仅向房主提交自己的成员数据 |
 | `dll/dota2/dota_lobby_match_handlers.cpp` | Dota 2 房间创建/列表/加入/邀请、开局、放弃比赛（Abandon）、正常结算（SignOut）及 SourceTV 观战处理器（全量统一于 `GcDeliveryContext`） |
 | `dll/dota2/dota_chat_presence.cpp` | Dota 2 聊天频道（7009/7010/7272/7273）、解说席广播频道及 Rich Presence 状态栏同步（全量统一于 `GcDeliveryContext`） |
 | `dll/dota2/dota_econ_handlers.cpp` | Dota 2 登录饰品注入、VPK 全饰品解锁、商店购买（2510）、宝箱/捆绑包、款式解锁与宝石打孔（1087） |

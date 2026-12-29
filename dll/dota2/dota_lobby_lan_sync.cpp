@@ -1,6 +1,7 @@
 /* Dota 2 Authoritative Lobby Runtime & Cross-Machine Steam_Matchmaking LAN KV Serializer */
 
 #include "dota2/dota_gc_coordinator.h"
+#include "dota2/dota_lobby_kv.h"
 #include "dll/steam_game_coordinator.h"
 #include "dll/dll.h"
 #include "dota2/dota_gc_types.h"
@@ -66,190 +67,51 @@ bool BuildPracticeLobbyCacheSubscribedTemplateReplayImpl(
         extra_startup_account_id);
 }
 
-// Resolves the best known persona name for a lobby member across local settings,
-// cross-machine Matchmaking KV, lobby owner metadata, and Steam_Friends peer cache.
-// Returns empty string when a remote peer's name has not arrived yet so subsequent
-// arrival triggers GBE_DotaLobbyMembersEqual -> details update (26).
-std::string ResolveLobbyMemberPersonaName(
-    Steam_Client *steam_client,
-    Steam_Matchmaking *mm,
-    CSteamID generic_lobby_id,
-    uint64 member_steam_id,
-    uint64 local_steam_id,
-    const std::string &local_name,
-    uint64 owner_steam_id,
-    const std::string &owner_name,
-    const std::string &existing_name = std::string())
+// Resolve missing personas at the edge. SO and chat builders consume the
+// names captured with their lobby, without calling back into Steam.
+void FillMissingPersonas(DotaLobbyState &lobby)
 {
-    if (member_steam_id == 0ull)
-        return std::string();
-
-    if (local_steam_id != 0ull && member_steam_id == local_steam_id && !local_name.empty())
-        return local_name;
-
-    const CSteamID member_id((uint64)member_steam_id);
-    if (mm && generic_lobby_id.IsLobby() && member_id.IsValid()) {
-        const char *kv_name = mm->GetLobbyMemberData(generic_lobby_id, member_id, GBE_kDotaGenericLobbyMemberNameKey);
-        if (kv_name && kv_name[0] != '\0')
-            return std::string(kv_name);
+    auto *sc = get_steam_client();
+    if (!sc || !sc->steam_friends)
+        return;
+    for (auto &member : lobby.members) {
+        if (!member.steam_id || (!member.name.empty() && member.name != "Lobby Host"))
+            continue;
+        const char *name = sc->steam_friends->GetFriendPersonaName(CSteamID(member.steam_id));
+        if (name && *name && std::strcmp(name, "Unknown User") != 0)
+            member.name = name;
     }
-
-    if (owner_steam_id != 0ull && member_steam_id == owner_steam_id &&
-        !owner_name.empty() && owner_name != "Lobby Host") {
-        return owner_name;
-    }
-
-    if (steam_client && steam_client->steam_friends && member_id.IsValid()) {
-        const char *friend_name = steam_client->steam_friends->GetFriendPersonaName(member_id);
-        if (friend_name && friend_name[0] != '\0' && std::string(friend_name) != "Unknown User")
-            return std::string(friend_name);
-    }
-
-    if (!existing_name.empty() && existing_name != "Lobby Host")
-        return existing_name;
-
-    if (owner_steam_id != 0ull && member_steam_id == owner_steam_id && !owner_name.empty())
-        return owner_name;
-
-    return existing_name;
 }
 
-// Reads a standalone `DotaLobbyState` discovery snapshot from `Steam_Matchmaking` KV for `generic_lobby_id`.
-bool DeserializeLobbySnapshotFromMatchmakingKv(
-    Steam_Matchmaking *mm,
-    CSteamID generic_lobby_id,
-    uint64 local_steam_id,
-    uint32 local_account_id,
-    const std::string &local_name,
-    const char *reason,
-    DotaLobbyState &snapshot)
+// Snapshot matchmaking and persona data before taking the DotaSessionHub lock.
+bool ReadPracticeRoom(Steam_Matchmaking &mm, CSteamID id, const char *reason, Lobby &room)
 {
-    if (!mm || !generic_lobby_id.IsLobby())
+    if (!mm.GetLobbySnapshot(id, room) || !lan::PracticeLobbyId(room))
         return false;
-
-    const char *marker = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyMarkerKey);
-    if (std::string(marker ? marker : "") != GBE_kDotaGenericLobbyMarkerValue)
-        return false;
-
-    const uint64 dota_lobby_id = GBE_ParseUint64OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyDotaLobbyIdKey));
-    if (dota_lobby_id == 0)
-        return false;
-
-    (void)mm->RepairLobbyOwnerIfMissing(generic_lobby_id, reason ? reason : "generic_lobby_snapshot");
-    const CSteamID generic_owner_id = mm->GetLobbyOwner(generic_lobby_id);
-
-    snapshot = DotaLobbyState{};
-    snapshot.valid = true;
-    snapshot.active = true;
-    snapshot.lobby_id = dota_lobby_id;
-    snapshot.generic_lobby_id = generic_lobby_id.ConvertToUint64();
-    snapshot.owner_steam_id = GBE_ParseUint64OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyOwnerSteamIdKey));
-    if (generic_owner_id.IsValid() && generic_owner_id.ConvertToUint64() != 0ull)
-        snapshot.owner_steam_id = generic_owner_id.ConvertToUint64();
-    snapshot.owner_account_id = GBE_ParseUint32OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyOwnerAccountIdKey));
-    if (generic_owner_id.IsValid() && generic_owner_id.ConvertToUint64() == snapshot.owner_steam_id)
-        snapshot.owner_account_id = generic_owner_id.GetAccountID();
-    snapshot.owner_name = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyOwnerNameKey);
-    if (generic_owner_id.IsValid() && generic_owner_id.ConvertToUint64() == local_steam_id) {
-        snapshot.owner_name = local_name;
-        mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyOwnerSteamIdKey, std::to_string(snapshot.owner_steam_id).c_str());
-        mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyOwnerAccountIdKey, std::to_string(snapshot.owner_account_id).c_str());
-        mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyOwnerNameKey, snapshot.owner_name.c_str());
-    }
-    snapshot.room_name = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyRoomNameKey);
-    snapshot.game_mode = GBE_ParseUint32OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyGameModeKey));
-    snapshot.server_region = GBE_ParseUint32OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyServerRegionKey));
-    snapshot.state = GBE_ParseUint32OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyStateKey));
-    snapshot.game_state = GBE_ParseUint32OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyGameStateKey));
-    snapshot.match_id = GBE_ParseUint64OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyMatchIdKey));
-    snapshot.server_id = GBE_ParseUint64OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyServerIdKey));
-    snapshot.connect = GBE_NormalizeDotaPracticeLobbyConnect(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyConnectKey));
-    snapshot.game_start_time = GBE_ParseUint32OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyGameStartTimeKey));
-    if (snapshot.state == 0u)
-        snapshot.state = 1u;
-    const char *kv_lan = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyLanKey);
-    snapshot.lan = (!kv_lan || kv_lan[0] == '\0') ? true : (GBE_ParseUint32OrZero(kv_lan) != 0u);
-    snapshot.lan_host_ping_location = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyLanPingKey);
-    snapshot.pass_key = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyPassKeyKey);
-    snapshot.allow_cheats = GBE_ParseUint32OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyAllowCheatsKey)) != 0u;
-    snapshot.fill_with_bots = GBE_ParseUint32OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyFillWithBotsKey)) != 0u;
-    snapshot.allow_spectating = GBE_ParseUint32OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyAllowSpectatingKey)) != 0u;
-    snapshot.visibility = GBE_ParseUint32OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyVisibilityKey));
-    snapshot.bot_difficulty_radiant = GBE_ParseUint32OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyBotDifficultyRadiantKey));
-    snapshot.bot_difficulty_dire = GBE_ParseUint32OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyBotDifficultyDireKey));
-    snapshot.bot_radiant = GBE_ParseUint64OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyBotRadiantKey));
-    snapshot.bot_dire = GBE_ParseUint64OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyBotDireKey));
-    snapshot.owner_team = GBE_kDotaTeamGoodGuys;
-    snapshot.owner_slot = 1u;
-    snapshot.owner_connected = false;
-
-    Steam_Client *steam_client = get_steam_client();
-    const std::vector<CSteamID> generic_members = mm->GetLobbyMemberListSnapshot(generic_lobby_id);
-    bool owner_in_generic_members = false;
-    for (const CSteamID &member_id : generic_members) {
-        if (!member_id.IsValid())
-            continue;
-        if (member_id.ConvertToUint64() == snapshot.owner_steam_id)
-            owner_in_generic_members = true;
-
-        GBE_DotaLobbyMemberState member{};
-        member.steam_id = member_id.ConvertToUint64();
-        member.account_id = member_id.GetAccountID();
-        member.connected = false;
-        member.name = ResolveLobbyMemberPersonaName(
-            steam_client,
-            mm,
-            generic_lobby_id,
-            member.steam_id,
-            local_steam_id,
-            local_name,
-            snapshot.owner_steam_id,
-            snapshot.owner_name);
-        if (snapshot.owner_steam_id != 0ull && member.steam_id == snapshot.owner_steam_id) {
-            if (snapshot.owner_name.empty() && !member.name.empty())
-                snapshot.owner_name = member.name;
-            member.account_id = snapshot.owner_account_id != 0u ? snapshot.owner_account_id : member.account_id;
-            const char *owner_team_raw = mm->GetLobbyMemberData(generic_lobby_id, member_id, GBE_kDotaGenericLobbyMemberTeamKey);
-            member.team = (owner_team_raw && owner_team_raw[0] != '\0') ? GBE_ParseUint32OrZero(owner_team_raw) : snapshot.owner_team;
-            snapshot.owner_team = member.team;
-            const char *owner_slot_raw = mm->GetLobbyMemberData(generic_lobby_id, member_id, GBE_kDotaGenericLobbyMemberSlotKey);
-            member.slot = (owner_slot_raw && owner_slot_raw[0] != '\0') ? GBE_ParseUint32OrZero(owner_slot_raw) : snapshot.owner_slot;
-            snapshot.owner_slot = member.slot;
-            member.hero_id = GBE_ParseUint32OrZero(mm->GetLobbyMemberData(generic_lobby_id, member_id, GBE_kDotaGenericLobbyMemberHeroKey));
-            member.connected = GBE_ParseUint32OrZero(mm->GetLobbyMemberData(generic_lobby_id, member_id, GBE_kDotaGenericLobbyMemberConnectedKey)) != 0u;
-            snapshot.owner_hero_id = member.hero_id;
-            snapshot.owner_connected = member.connected;
-        } else {
-            const char *member_team_raw = mm->GetLobbyMemberData(generic_lobby_id, member_id, GBE_kDotaGenericLobbyMemberTeamKey);
-            member.team = (member_team_raw && member_team_raw[0] != '\0') ? GBE_ParseUint32OrZero(member_team_raw) : GBE_kDotaTeamPlayerPool;
-            member.slot = GBE_ParseUint32OrZero(mm->GetLobbyMemberData(generic_lobby_id, member_id, GBE_kDotaGenericLobbyMemberSlotKey));
-            member.hero_id = GBE_ParseUint32OrZero(mm->GetLobbyMemberData(generic_lobby_id, member_id, GBE_kDotaGenericLobbyMemberHeroKey));
-            member.connected = GBE_ParseUint32OrZero(mm->GetLobbyMemberData(generic_lobby_id, member_id, GBE_kDotaGenericLobbyMemberConnectedKey)) != 0u;
-        }
-        GBE_UpsertDotaLobbyMember(snapshot.members, member);
-    }
-
-    if (snapshot.owner_account_id == 0)
-        snapshot.owner_account_id = local_account_id;
-    if (snapshot.owner_name.empty())
-        snapshot.owner_name = "Lobby Host";
-    if (snapshot.room_name.empty())
-        snapshot.room_name = "Lobby";
-
-    GBE_DotaLobbyMemberState owner{};
-    owner.steam_id = snapshot.owner_steam_id;
-    owner.account_id = snapshot.owner_account_id;
-    owner.team = snapshot.owner_team;
-    owner.slot = snapshot.owner_slot;
-    owner.hero_id = snapshot.owner_hero_id;
-    owner.connected = snapshot.owner_connected;
-    owner.name = snapshot.owner_name;
-    if (owner_in_generic_members || generic_members.empty())
-        GBE_UpsertDotaLobbyMember(snapshot.members, owner);
-
-    snapshot.tv_secret_code = GBE_ParseUint64OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyTvSecretCodeKey));
-    snapshot.tv_port = GBE_ParseUint32OrZero(mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyTvPortKey));
+    if (mm.RepairLobbyOwnerIfMissing(id, reason))
+        return mm.GetLobbySnapshot(id, room);
     return true;
+}
+
+lan::Context ReadContext(Steam_Client &sc, const Lobby &room, uint64 local_id, const std::string &local_name)
+{
+    lan::Context context{};
+    context.local_id = local_id;
+    context.local_name = local_name;
+    if (sc.steam_friends) {
+        for (const auto &peer : room.members()) {
+            const CSteamID id((uint64)peer.id());
+            if (peer.id() == local_id || !id.IsValid())
+                continue;
+            auto name = peer.values().find(GBE_kDotaGenericLobbyMemberNameKey);
+            if (name != peer.values().end() && !name->second.empty())
+                continue;
+            const char *persona = sc.steam_friends->GetFriendPersonaName(id);
+            if (persona && *persona && std::strcmp(persona, "Unknown User") != 0)
+                context.friend_names.emplace(peer.id(), persona);
+        }
+    }
+    return context;
 }
 
 } // namespace
@@ -367,108 +229,23 @@ bool DotaGcCoordinator::TryQueueMatchStep(match::Step step, const char *reason)
     return true;
 }
 
-bool DotaGcCoordinator::AdoptGenericLobbyOwnerIfNeeded(DotaLobbyState &lobby, const char *reason)
-{
-    if (!lobby.active || lobby.lobby_id == 0 || lobby.generic_lobby_id == 0)
-        return false;
-
-    Steam_Client *steam_client = get_steam_client();
-    if (!steam_client || !steam_client->steam_matchmaking)
-        return false;
-
-    CSteamID generic_lobby_id((uint64)lobby.generic_lobby_id);
-    if (!generic_lobby_id.IsLobby())
-        return false;
-
-    CSteamID generic_owner = steam_client->steam_matchmaking->GetLobbyOwner(generic_lobby_id);
-    if (!generic_owner.IsValid() || generic_owner.ConvertToUint64() == 0 || generic_owner.ConvertToUint64() == lobby.owner_steam_id)
-        return false;
-
-    const uint64 previous_owner_steam_id = lobby.owner_steam_id;
-    const uint64 new_owner_steam_id = generic_owner.ConvertToUint64();
-    const uint64 local_steam_id = LocalSteamId64();
-
-    if (!is_server_ &&
-        local_steam_id != 0ull &&
-        previous_owner_steam_id != 0ull &&
-        previous_owner_steam_id != local_steam_id &&
-        new_owner_steam_id == local_steam_id &&
-        lobby.lan &&
-        lobby.state == 2u &&
-        lobby.match_id != 0ull &&
-        !lobby.connect.empty()) {
-        if (!owner_adoption_suppressed_logged_) {
-            owner_adoption_suppressed_logged_ = true;
-            GBE_GC_DebugLog(
-                "GC_DOTA_LOBBY",
-                "[LOBBY] Ignored generic lobby owner adoption during launched LAN peer disconnect reason=%s dota_lobby_id=%llu",
-                reason ? reason : "unknown",
-                static_cast<unsigned long long>(lobby.lobby_id));
-        }
-        return false;
-    }
-
-    GBE_DotaLobbyMemberState new_owner{};
-    new_owner.steam_id = new_owner_steam_id;
-    new_owner.account_id = generic_owner.GetAccountID();
-    new_owner.team = GBE_kDotaTeamGoodGuys;
-    new_owner.slot = 0u;
-    new_owner.connected = lobby.state == 3u;
-
-    for (const GBE_DotaLobbyMemberState &member : lobby.members) {
-        if (member.steam_id == new_owner_steam_id) {
-            new_owner = member;
-            break;
-        }
-    }
-
-    lobby.owner_steam_id = new_owner_steam_id;
-    lobby.owner_account_id = new_owner.account_id;
-    lobby.owner_team = new_owner.team;
-    lobby.owner_slot = new_owner.slot;
-    lobby.owner_hero_id = new_owner.hero_id;
-    lobby.owner_connected = new_owner.connected;
-    if (new_owner_steam_id == local_steam_id) {
-        lobby.owner_name = LocalPlayerName();
-    } else {
-        const char *owner_name = steam_client->steam_matchmaking->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyOwnerNameKey);
-        lobby.owner_name = ResolveLobbyMemberPersonaName(
-            steam_client,
-            steam_client->steam_matchmaking,
-            generic_lobby_id,
-            new_owner_steam_id,
-            local_steam_id,
-            LocalPlayerName(),
-            new_owner_steam_id,
-            owner_name ? std::string(owner_name) : std::string(),
-            new_owner.name);
-        if (lobby.owner_name.empty())
-            lobby.owner_name = "Lobby Host";
-    }
-    new_owner.name = lobby.owner_name;
-
-    GBE_UpsertDotaLobbyMember(lobby.members, new_owner);
-    return true;
-}
-
 bool DotaGcCoordinator::CaptureCurrentLobbyState(const char *reason, DotaLobbyState &snapshot, bool sync_cursors)
 {
     if (sync_cursors)
         SyncInstanceCursors(reason);
 
-    DotaLobbyState current = CurrentLobby();
-    if (!current.active || current.lobby_id == 0)
+    auto &hub = GetDotaSessionHub();
+    uint64 revision = 0;
+    DotaLobbyState current = hub.SnapshotLobby(&revision);
+    if (!current.active || !current.lobby_id)
         return false;
-
-    if (current.generic_lobby_id == 0) {
-        snapshot = std::move(current);
-        return true;
-    }
 
     Steam_Client *steam_client = get_steam_client();
     Steam_Matchmaking *mm = steam_client ? steam_client->steam_matchmaking : nullptr;
-    CSteamID generic_lobby_id((uint64)current.generic_lobby_id);
-    if (!mm || !generic_lobby_id.IsLobby()) {
+    const CSteamID generic_lobby_id(current.generic_lobby_id);
+    Lobby room;
+    if (!mm || !generic_lobby_id.IsLobby() || !ReadPracticeRoom(*mm, generic_lobby_id, reason, room)) {
+        FillMissingPersonas(current);
         snapshot = std::move(current);
         return true;
     }
@@ -483,266 +260,40 @@ bool DotaGcCoordinator::CaptureCurrentLobbyState(const char *reason, DotaLobbySt
         }
     }
 
-    const std::string local_name = is_server_ ? std::string() : LocalPlayerName();
-    bool adopted_local_owner = false;
-    bool need_publish_local_member_data = false;
-    auto synced = GetDotaSessionHub().TryMutateLobby(
+    auto context = ReadContext(*steam_client, room, is_server_ ? 0ull : local_steam_id,
+                               is_server_ ? std::string() : LocalPlayerName());
+    context.owns_lobby = local_process_owns_lobby;
+    lan::SyncActions actions;
+    bool stale = false;
+    auto synced = hub.TryMutateLobby(
         reason ? reason : "sync_from_matchmaking_kv", is_server_, &host_,
         [&](DotaLobbyState &s) {
-            // Remote guests pull room settings & match runtime state from cross-machine Matchmaking KV;
-            // the local owner process already holds authoritative state in DotaSessionHub (monotonically guarded).
-            if (!local_process_owns_lobby) {
-                const std::string kv_owner_name = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyOwnerNameKey);
-                if (!kv_owner_name.empty())
-                    s.owner_name = kv_owner_name;
-                const std::string kv_state = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyStateKey);
-                const std::string kv_game_state = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyGameStateKey);
-                const std::string kv_match_id = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyMatchIdKey);
-                const std::string kv_server_id = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyServerIdKey);
-                const std::string kv_connect = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyConnectKey);
-                const std::string kv_start_time = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyGameStartTimeKey);
-                const std::string kv_room_name = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyRoomNameKey);
-                const std::string kv_game_mode = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyGameModeKey);
-                const std::string kv_region = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyServerRegionKey);
-                const std::string kv_lan = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyLanKey);
-                const std::string kv_lan_ping = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyLanPingKey);
-                const std::string kv_pass_key = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyPassKeyKey);
-                const std::string kv_cheats = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyAllowCheatsKey);
-                const std::string kv_bots = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyFillWithBotsKey);
-                const std::string kv_spec = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyAllowSpectatingKey);
-                const std::string kv_vis = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyVisibilityKey);
-                const std::string kv_bdr = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyBotDifficultyRadiantKey);
-                const std::string kv_bdd = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyBotDifficultyDireKey);
-                const std::string kv_br = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyBotRadiantKey);
-                const std::string kv_bd = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyBotDireKey);
-                const std::string kv_tv_sec = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyTvSecretCodeKey);
-                const std::string kv_tv_port = mm->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyTvPortKey);
-
-                if (!kv_state.empty())
-                    s.state = GBE_ParseUint32OrZero(kv_state.c_str());
-                if (!kv_game_state.empty())
-                    s.game_state = GBE_ParseUint32OrZero(kv_game_state.c_str());
-                const uint64 parsed_match_id = GBE_ParseUint64OrZero(kv_match_id.c_str());
-                if (!kv_match_id.empty() && (parsed_match_id != 0ull || s.match_id == 0ull))
-                    s.match_id = parsed_match_id;
-                const uint64 parsed_server_id = GBE_ParseUint64OrZero(kv_server_id.c_str());
-                if (!kv_server_id.empty() && (parsed_server_id != 0ull || s.server_id == 0ull || s.match_id == 0ull))
-                    s.server_id = parsed_server_id;
-                if (!kv_connect.empty())
-                    s.connect = GBE_NormalizeDotaPracticeLobbyConnect(kv_connect);
-                if (!kv_start_time.empty())
-                    s.game_start_time = GBE_ParseUint32OrZero(kv_start_time.c_str());
-                if (!kv_room_name.empty())
-                    s.room_name = kv_room_name;
-                if (!kv_game_mode.empty())
-                    s.game_mode = GBE_ParseUint32OrZero(kv_game_mode.c_str());
-                if (!kv_region.empty())
-                    s.server_region = GBE_ParseUint32OrZero(kv_region.c_str());
-                if (!kv_lan.empty())
-                    s.lan = GBE_ParseUint32OrZero(kv_lan.c_str()) != 0u;
-                if (!kv_lan_ping.empty())
-                    s.lan_host_ping_location = kv_lan_ping;
-                if (!kv_pass_key.empty())
-                    s.pass_key = kv_pass_key;
-                if (!kv_cheats.empty())
-                    s.allow_cheats = GBE_ParseUint32OrZero(kv_cheats.c_str()) != 0u;
-                if (!kv_bots.empty())
-                    s.fill_with_bots = GBE_ParseUint32OrZero(kv_bots.c_str()) != 0u;
-                if (!kv_spec.empty())
-                    s.allow_spectating = GBE_ParseUint32OrZero(kv_spec.c_str()) != 0u;
-                if (!kv_vis.empty())
-                    s.visibility = GBE_ParseUint32OrZero(kv_vis.c_str());
-                if (!kv_bdr.empty())
-                    s.bot_difficulty_radiant = GBE_ParseUint32OrZero(kv_bdr.c_str());
-                if (!kv_bdd.empty())
-                    s.bot_difficulty_dire = GBE_ParseUint32OrZero(kv_bdd.c_str());
-                if (!kv_br.empty())
-                    s.bot_radiant = GBE_ParseUint64OrZero(kv_br.c_str());
-                if (!kv_bd.empty())
-                    s.bot_dire = GBE_ParseUint64OrZero(kv_bd.c_str());
-                if (!kv_tv_sec.empty())
-                    s.tv_secret_code = GBE_ParseUint64OrZero(kv_tv_sec.c_str());
-                if (!kv_tv_port.empty())
-                    s.tv_port = GBE_ParseUint32OrZero(kv_tv_port.c_str());
-            }
-
-            (void)mm->RepairLobbyOwnerIfMissing(generic_lobby_id, reason ? reason : "capture_current_lobby_state");
-            if (AdoptGenericLobbyOwnerIfNeeded(s, reason ? reason : "capture_current_lobby_state") &&
-                s.owner_steam_id == local_steam_id) {
-                adopted_local_owner = true;
-            }
-
-            std::vector<GBE_DotaLobbyMemberState> members;
-            const std::vector<CSteamID> generic_members = mm->GetLobbyMemberListSnapshot(generic_lobby_id);
-            const bool preserve_launched_lan_members =
-                s.lan && s.match_id != 0ull && s.state >= 1u && !generic_members.empty();
-            bool owner_in_generic_members = false;
-
-            for (const CSteamID &member_id : generic_members) {
-                if (!member_id.IsValid())
-                    continue;
-                if (member_id.ConvertToUint64() == s.owner_steam_id)
-                    owner_in_generic_members = true;
-
-                std::string existing_member_name;
-                for (const GBE_DotaLobbyMemberState &existing : s.members) {
-                    if (existing.steam_id == member_id.ConvertToUint64()) {
-                        existing_member_name = existing.name;
-                        break;
-                    }
-                }
-
-                GBE_DotaLobbyMemberState member{};
-                member.steam_id = member_id.ConvertToUint64();
-                member.account_id = member_id.GetAccountID();
-                member.connected = s.state == 3u;
-                member.name = ResolveLobbyMemberPersonaName(
-                    steam_client,
-                    mm,
-                    generic_lobby_id,
-                    member.steam_id,
-                    is_server_ ? 0ull : local_steam_id,
-                    local_name,
-                    s.owner_steam_id,
-                    s.owner_name,
-                    existing_member_name);
-                if (member.steam_id == s.owner_steam_id &&
-                    !member.name.empty() &&
-                    (s.owner_name.empty() || s.owner_name == "Lobby Host")) {
-                    s.owner_name = member.name;
-                }
-
-                if (!is_server_ && local_steam_id != 0ull && member.steam_id == local_steam_id && !local_name.empty()) {
-                    const char *published_name = mm->GetLobbyMemberData(generic_lobby_id, member_id, GBE_kDotaGenericLobbyMemberNameKey);
-                    if (!published_name || published_name[0] == '\0')
-                        need_publish_local_member_data = true;
-                }
-
-                if (member.steam_id == s.owner_steam_id) {
-                    member.account_id = s.owner_account_id;
-                    member.team = s.owner_team;
-                    member.slot = s.owner_slot;
-                    member.hero_id = s.owner_hero_id;
-                    member.connected = s.owner_connected || s.state == 3u;
-                    if (!local_process_owns_lobby && member.steam_id != local_steam_id) {
-                        const char *owner_team_raw = mm->GetLobbyMemberData(generic_lobby_id, member_id, GBE_kDotaGenericLobbyMemberTeamKey);
-                        if (owner_team_raw && owner_team_raw[0] != '\0') {
-                            member.team = GBE_ParseUint32OrZero(owner_team_raw);
-                            s.owner_team = member.team;
-                        }
-                        const char *owner_slot_raw = mm->GetLobbyMemberData(generic_lobby_id, member_id, GBE_kDotaGenericLobbyMemberSlotKey);
-                        if (owner_slot_raw && owner_slot_raw[0] != '\0') {
-                            member.slot = GBE_ParseUint32OrZero(owner_slot_raw);
-                            s.owner_slot = member.slot;
-                        }
-                        const uint32 kv_hero = GBE_ParseUint32OrZero(mm->GetLobbyMemberData(generic_lobby_id, member_id, GBE_kDotaGenericLobbyMemberHeroKey));
-                        if (kv_hero != 0u) {
-                            member.hero_id = kv_hero;
-                            s.owner_hero_id = kv_hero;
-                        }
-                        member.connected = GBE_ParseUint32OrZero(mm->GetLobbyMemberData(generic_lobby_id, member_id, GBE_kDotaGenericLobbyMemberConnectedKey)) != 0u;
-                        s.owner_connected = member.connected;
-                    }
-                } else {
-                    const char *member_team_raw = mm->GetLobbyMemberData(generic_lobby_id, member_id, GBE_kDotaGenericLobbyMemberTeamKey);
-                    member.team = (member_team_raw && member_team_raw[0] != '\0')
-                        ? GBE_ParseUint32OrZero(member_team_raw)
-                        : GBE_kDotaTeamPlayerPool;
-                    member.slot = GBE_ParseUint32OrZero(mm->GetLobbyMemberData(generic_lobby_id, member_id, GBE_kDotaGenericLobbyMemberSlotKey));
-                    member.hero_id = GBE_ParseUint32OrZero(mm->GetLobbyMemberData(generic_lobby_id, member_id, GBE_kDotaGenericLobbyMemberHeroKey));
-                    member.connected = GBE_ParseUint32OrZero(mm->GetLobbyMemberData(generic_lobby_id, member_id, GBE_kDotaGenericLobbyMemberConnectedKey)) != 0u;
-                    if (preserve_launched_lan_members) {
-                        for (const GBE_DotaLobbyMemberState &existing : s.members) {
-                            if (existing.steam_id == member.steam_id) {
-                                if (existing.connected)
-                                    member.connected = true;
-                                if (member.leaver_status == 0u && existing.leaver_status != 0u && !member.connected)
-                                    member.leaver_status = existing.leaver_status;
-                                break;
-                            }
-                        }
-                    }
-                }
-                GBE_UpsertDotaLobbyMember(members, member);
-            }
-
-            for (const GBE_DotaLobbyMemberState &existing : s.members) {
-                const bool missing_from_generic =
-                    existing.steam_id != 0ull &&
-                    !GBE_DotaLobbyMembersContainSteamId(members, existing.steam_id);
-                if (generic_members.empty() || (!is_server_ && existing.steam_id == local_steam_id) || (preserve_launched_lan_members && missing_from_generic)) {
-                    GBE_DotaLobbyMemberState preserved = existing;
-                    if (preserved.name.empty() && preserved.steam_id != 0ull) {
-                        preserved.name = ResolveLobbyMemberPersonaName(
-                            steam_client,
-                            mm,
-                            generic_lobby_id,
-                            preserved.steam_id,
-                            is_server_ ? 0ull : local_steam_id,
-                            local_name,
-                            s.owner_steam_id,
-                            s.owner_name,
-                            existing.name);
-                    }
-                    if (preserve_launched_lan_members && missing_from_generic && preserved.steam_id != s.owner_steam_id)
-                        preserved.connected = false;
-                    GBE_UpsertDotaLobbyMember(members, preserved);
-                }
-            }
-
-            GBE_DotaLobbyMemberState owner{};
-            owner.steam_id = s.owner_steam_id;
-            owner.account_id = s.owner_account_id;
-            owner.team = s.owner_team;
-            owner.slot = s.owner_slot;
-            owner.hero_id = s.owner_hero_id;
-            owner.connected = s.owner_connected || s.state == 3u;
-            owner.name = s.owner_name;
-            if (owner_in_generic_members || generic_members.empty())
-                GBE_UpsertDotaLobbyMember(members, owner);
-
-            // Only guests import runtime/settings fields above. For a local host
-            // the only possible changes are ownership, persona and member data.
-            if (local_process_owns_lobby && s.owner_steam_id == current.owner_steam_id &&
-                s.owner_name == current.owner_name && GBE_DotaLobbyMembersEqual(s.members, members))
+            // Never apply work captured before a concurrent reset, even if IDs are reused.
+            stale = hub.lobby_revision() != revision;
+            if (stale || !lan::Refresh(room, context, s, actions))
                 return false;
-            s.members = std::move(members);
-            return true;
+            return lan::Changes(current, s).any();
         },
         /*allow_client_override=*/!local_process_owns_lobby);
-
+    if (stale) {
+        snapshot = CurrentLobby();
+        return snapshot.active && snapshot.lobby_id == current.lobby_id;
+    }
     if (synced)
         OnLobbyCommitted(*synced, reason, false);
 
-    if (adopted_local_owner) {
-        PublishPracticeLobbyLocalMemberData(reason ? reason : "adopt_generic_owner");
+    if (actions.suppressed_owner && !owner_adoption_suppressed_logged_) {
+        owner_adoption_suppressed_logged_ = true;
+        GBE_GC_DebugLog("GC_DOTA_LOBBY", "[LOBBY] Ignored owner change during launched LAN peer disconnect lobby=%llu",
+                        static_cast<unsigned long long>(current.lobby_id));
+    }
+    if (actions.adopted_owner) {
         PublishPracticeLobbyMetadata(reason ? reason : "adopt_generic_owner");
-    } else if (need_publish_local_member_data) {
+    } else if (actions.publish_member) {
         PublishPracticeLobbyLocalMemberData(reason ? reason : "generic_lobby_member_sync");
     }
 
     snapshot = synced ? std::move(*synced) : std::move(current);
-    return true;
-}
-
-bool DotaGcCoordinator::CaptureCurrentLobbyStateWithPreviousSlots(
-    const char *reason,
-    const std::vector<GBE_DotaLobbyMemberState> &previous_members,
-    uint64 previous_owner_steam_id,
-    DotaLobbyState &snapshot)
-{
-    if (!CaptureCurrentLobbyState(reason, snapshot, false))
-        return false;
-
-    const uint64 new_owner_steam_id = snapshot.owner_steam_id;
-    std::vector<GBE_DotaLobbyMemberState> preserved_members = snapshot.members;
-    GBE_PreserveDotaLobbyOwnerTransferSlots(preserved_members, previous_members, previous_owner_steam_id, new_owner_steam_id);
-    if (!GBE_DotaLobbyMembersEqual(snapshot.members, preserved_members)) {
-        snapshot = MutateAuthoritativeLobby(
-            reason ? reason : "owner_transfer_preserve_slots",
-            [&](DotaLobbyState &s) { s.members = preserved_members; });
-    }
-
     return true;
 }
 
@@ -795,39 +346,12 @@ bool DotaGcCoordinator::MaybeNotifyPracticeLobbyMembersChanged(const char *reaso
         return false;
 
     DotaLobbyState after{};
-    if (!CaptureCurrentLobbyStateWithPreviousSlots(
-            reason ? reason : "generic_lobby_members_changed",
-            before.members,
-            before.owner_steam_id,
-            after)) {
+    if (!CaptureCurrentLobbyState(reason ? reason : "generic_lobby_members_changed", after, false))
         return false;
-    }
 
-    const bool owner_changed =
-        before.owner_steam_id != after.owner_steam_id ||
-        before.owner_account_id != after.owner_account_id ||
-        before.owner_name != after.owner_name;
-    const bool runtime_changed =
-        before.state != after.state ||
-        before.game_state != after.game_state ||
-        before.match_id != after.match_id ||
-        before.server_id != after.server_id ||
-        before.connect != after.connect ||
-        before.game_start_time != after.game_start_time;
-    const bool settings_changed =
-        before.room_name != after.room_name ||
-        before.game_mode != after.game_mode ||
-        before.server_region != after.server_region ||
-        before.lan_host_ping_location != after.lan_host_ping_location ||
-        before.allow_cheats != after.allow_cheats ||
-        before.fill_with_bots != after.fill_with_bots ||
-        before.allow_spectating != after.allow_spectating ||
-        before.pass_key != after.pass_key ||
-        before.visibility != after.visibility ||
-        before.bot_difficulty_radiant != after.bot_difficulty_radiant ||
-        before.bot_difficulty_dire != after.bot_difficulty_dire ||
-        before.bot_radiant != after.bot_radiant ||
-        before.bot_dire != after.bot_dire;
+    const auto changes = lan::Changes(before, after);
+    if (!changes.any())
+        return false;
 
     std::vector<GBE_DotaLobbyMemberState> joined_members;
     for (const GBE_DotaLobbyMemberState &member : after.members) {
@@ -844,11 +368,7 @@ bool DotaGcCoordinator::MaybeNotifyPracticeLobbyMembersChanged(const char *reaso
             joined_members.push_back(member);
     }
 
-    const bool members_changed = !GBE_DotaLobbyMembersEqual(before.members, after.members);
-    if (!owner_changed && !runtime_changed && !settings_changed && !members_changed)
-        return false;
-
-    if (members_changed && after.game_state == 0u) {
+    if (changes.members && after.game_state == 0u) {
         last_direct_connect_callback_signature_.clear();
         private_lobby_snapshot_replayed_ = false;
     }
@@ -904,57 +424,22 @@ bool DotaGcCoordinator::MaybeNotifyPracticeLobbyMembersChanged(const char *reaso
                 reason ? reason : (defer_owner_lan_signon_so ? "generic_lobby_owner_lan_defer_signon" : "generic_lobby_peer_lan_direct_launch"));
         } else {
             host_.push_incoming_immediate(GBE_kDotaPracticeLobbyDetailsUpdate | GBE_kProtoMask, response_26);
-            if (runtime_changed)
+            if (changes.runtime)
                 ReapplyPracticeLobbyLaunchRichPresence(reason ? reason : "generic_lobby_runtime_changed");
         }
     }
 
     if (after.has_chat_channel && after.chat_channel_id != 0) {
-        Steam_Client *steam_client = get_steam_client();
-        for (const GBE_DotaLobbyMemberState &joined_member : joined_members) {
-            std::string joined_name;
-            if (steam_client && steam_client->steam_matchmaking && after.generic_lobby_id != 0ull) {
-                const char *generic_name = steam_client->steam_matchmaking->GetLobbyMemberData(
-                    CSteamID((uint64)after.generic_lobby_id),
-                    CSteamID((uint64)joined_member.steam_id),
-                    GBE_kDotaGenericLobbyMemberNameKey);
-                if (generic_name && generic_name[0] != '\0')
-                    joined_name = generic_name;
-            }
-            if (joined_name.empty() && steam_client && steam_client->steam_friends) {
-                const char *friend_name = steam_client->steam_friends->GetFriendPersonaName(CSteamID((uint64)joined_member.steam_id));
-                if (friend_name && friend_name[0] != '\0' && std::string(friend_name) != "Unknown User")
-                    joined_name = friend_name;
-            }
-            if (joined_name.empty() && !joined_member.name.empty())
-                joined_name = joined_member.name;
-            if (joined_name.empty())
-                joined_name = "Lobby Member";
-
+        for (const auto &joined_member : joined_members) {
+            const std::string joined_name = joined_member.name.empty() ? "Lobby Member" : joined_member.name;
             std::string response_7013;
             if (GBE_BuildDotaOtherJoinedChannelPayload(after.chat_channel_id, joined_name, joined_member.steam_id, response_7013)) {
                 host_.push_incoming_immediate(GBE_kDotaOtherJoinedChannel | GBE_kProtoMask, response_7013);
             }
         }
 
-        std::vector<GBE_DotaLobbyMemberState> active_chat_members;
-        for (const GBE_DotaLobbyMemberState &member : after.members) {
-            if (member.steam_id != 0ull)
-                active_chat_members.push_back(member);
-        }
-
         std::string response_7010;
-        if (GBE_BuildDotaJoinChatChannelResponsePayload(
-                local_steam_id,
-                after.generic_lobby_id,
-                after.chat_channel_id,
-                after.chat_channel_name,
-                LocalPlayerName(),
-                active_chat_members,
-                after.owner_steam_id,
-                after.owner_name,
-                after.chat_channel_type,
-                response_7010)) {
+        if (GBE_BuildDotaJoinChatChannelResponsePayload(local_steam_id, LocalPlayerName(), after, response_7010)) {
             host_.push_incoming_immediate(GBE_kDotaJoinChatChannelResponse | GBE_kProtoMask, response_7010);
         }
     }
@@ -1044,12 +529,9 @@ void DotaGcCoordinator::PublishPracticeLobbyLocalMemberData(const char *reason)
     if (!local_member)
         return;
 
-    const std::string local_name = LocalPlayerName();
-    steam_client->steam_matchmaking->SetLobbyMemberData(generic_lobby_id, GBE_kDotaGenericLobbyMemberTeamKey, std::to_string(local_member->team).c_str());
-    steam_client->steam_matchmaking->SetLobbyMemberData(generic_lobby_id, GBE_kDotaGenericLobbyMemberSlotKey, std::to_string(local_member->slot).c_str());
-    steam_client->steam_matchmaking->SetLobbyMemberData(generic_lobby_id, GBE_kDotaGenericLobbyMemberHeroKey, std::to_string(local_member->hero_id).c_str());
-    steam_client->steam_matchmaking->SetLobbyMemberData(generic_lobby_id, GBE_kDotaGenericLobbyMemberConnectedKey, local_member->connected ? "1" : "0");
-    steam_client->steam_matchmaking->SetLobbyMemberData(generic_lobby_id, GBE_kDotaGenericLobbyMemberNameKey, local_name.c_str());
+    auto member = *local_member;
+    member.name = LocalPlayerName();
+    steam_client->steam_matchmaking->UpdateLobbyDataBatch(generic_lobby_id, {}, lan::EncodeMember(member));
     (void)reason;
 }
 
@@ -1067,47 +549,31 @@ void DotaGcCoordinator::PublishPracticeLobbyMetadata(const char *reason)
     if (!generic_lobby_id.IsLobby())
         return;
 
-    const std::string normalized_connect = GBE_NormalizeDotaPracticeLobbyConnect(lobby.connect);
-    const uint64 zero_srv = 0ull;
-    GetDotaSessionHub().UpdateSharedLobbyEndpoint(
-        lobby.lobby_id,
-        &normalized_connect,
-        lobby.match_id == 0 ? &zero_srv : nullptr,
-        reason,
-        is_server_,
-        static_cast<const void *>(&host_));
-    lobby = CurrentLobby();
-
-    Steam_Matchmaking *mm = steam_client->steam_matchmaking;
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyMarkerKey, GBE_kDotaGenericLobbyMarkerValue);
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyDotaLobbyIdKey, std::to_string(lobby.lobby_id).c_str());
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyRoomNameKey, (lobby.room_name.empty() ? std::string("Lobby") : lobby.room_name).c_str());
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyGameModeKey, std::to_string(lobby.game_mode).c_str());
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyServerRegionKey, std::to_string(lobby.server_region).c_str());
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyLanKey, lobby.lan ? "1" : "0");
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyLanPingKey, lobby.lan_host_ping_location.c_str());
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyPassKeyKey, lobby.pass_key.c_str());
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyAllowCheatsKey, lobby.allow_cheats ? "1" : "0");
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyFillWithBotsKey, lobby.fill_with_bots ? "1" : "0");
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyAllowSpectatingKey, lobby.allow_spectating ? "1" : "0");
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyVisibilityKey, std::to_string(lobby.visibility).c_str());
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyBotDifficultyRadiantKey, std::to_string(lobby.bot_difficulty_radiant).c_str());
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyBotDifficultyDireKey, std::to_string(lobby.bot_difficulty_dire).c_str());
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyBotRadiantKey, std::to_string(lobby.bot_radiant).c_str());
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyBotDireKey, std::to_string(lobby.bot_dire).c_str());
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyOwnerSteamIdKey, std::to_string(lobby.owner_steam_id).c_str());
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyOwnerAccountIdKey, std::to_string(lobby.owner_account_id).c_str());
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyOwnerNameKey, (lobby.owner_name.empty() ? LocalPlayerName() : lobby.owner_name).c_str());
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyStateKey, std::to_string(lobby.state).c_str());
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyGameStateKey, std::to_string(lobby.game_state).c_str());
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyMatchIdKey, std::to_string(lobby.match_id).c_str());
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyServerIdKey, std::to_string(lobby.server_id).c_str());
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyConnectKey, normalized_connect.c_str());
-    mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyGameStartTimeKey, std::to_string(lobby.game_start_time).c_str());
-    if (lobby.tv_secret_code != 0)
-        mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyTvSecretCodeKey, std::to_string(lobby.tv_secret_code).c_str());
-    if (lobby.tv_port != 0)
-        mm->SetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyTvPortKey, std::to_string(lobby.tv_port).c_str());
+    auto *client = steam_client->settings_client;
+    if (!client || client->get_local_steam_id().ConvertToUint64() != lobby.owner_steam_id)
+        return;
+    const auto normalized_connect = GBE_NormalizeDotaPracticeLobbyConnect(lobby.connect);
+    if (lobby.connect != normalized_connect || (!lobby.match_id && lobby.server_id)) {
+        const uint64 zero_srv = 0;
+        GetDotaSessionHub().UpdateSharedLobbyEndpoint(
+            lobby.lobby_id, &normalized_connect, lobby.match_id ? nullptr : &zero_srv, reason, is_server_, &host_);
+        lobby = CurrentLobby();
+        if (!lobby.active || lobby.generic_lobby_id != generic_lobby_id.ConvertToUint64() ||
+            client->get_local_steam_id().ConvertToUint64() != lobby.owner_steam_id)
+            return;
+    }
+    if (lobby.owner_name.empty())
+        lobby.owner_name = client->get_local_name();
+    if (lobby.room_name.empty())
+        lobby.room_name = "Lobby";
+    GBE_DotaLobbyMemberState owner{};
+    owner.team = lobby.owner_team;
+    owner.slot = lobby.owner_slot;
+    owner.connected = lobby.owner_connected;
+    owner.hero_id = lobby.owner_hero_id;
+    owner.name = lobby.owner_name;
+    steam_client->steam_matchmaking->UpdateLobbyDataBatch(
+        generic_lobby_id, lan::EncodeRoom(lobby), lan::EncodeMember(owner));
 }
 
 std::vector<DotaLobbyState> DotaGcCoordinator::GetGenericLobbySnapshots(const char *reason)
@@ -1122,17 +588,23 @@ std::vector<DotaLobbyState> DotaGcCoordinator::GetGenericLobbySnapshots(const ch
     mm->RefreshLobbyCallbacksForDota();
 
     const uint64 local_steam_id = LocalSteamId64();
-    const uint32 local_account_id = LocalAccountId();
     const std::string local_name = LocalPlayerName();
-
-    for (const CSteamID &generic_lobby_id : mm->GetLobbyListSnapshot()) {
+    for (const CSteamID &id : mm->GetLobbyListSnapshot()) {
+        Lobby room;
+        if (!ReadPracticeRoom(*mm, id, reason, room))
+            continue;
         DotaLobbyState snapshot{};
-        if (DeserializeLobbySnapshotFromMatchmakingKv(
-                mm, generic_lobby_id, local_steam_id, local_account_id, local_name, reason, snapshot)) {
-            snapshots.push_back(std::move(snapshot));
+        if (!lan::Discover(room, ReadContext(*steam_client, room, local_steam_id, local_name), snapshot))
+            continue;
+        if (snapshot.owner_steam_id == local_steam_id && room.owner() == local_steam_id) {
+            mm->UpdateLobbyDataBatch(id, {
+                {GBE_kDotaGenericLobbyOwnerSteamIdKey, std::to_string(local_steam_id)},
+                {GBE_kDotaGenericLobbyOwnerAccountIdKey, std::to_string(snapshot.owner_account_id)},
+                {GBE_kDotaGenericLobbyOwnerNameKey, local_name}
+            }, {});
         }
+        snapshots.push_back(std::move(snapshot));
     }
-
     return snapshots;
 }
 
@@ -1309,6 +781,7 @@ void DotaGcCoordinator::PushLaunchStateToClientPeer(const char *reason)
 
 void DotaGcCoordinator::PrepareLobbyForSerialization(DotaLobbyState &lobby, bool preserve_server_id) const
 {
+    FillMissingPersonas(lobby);
     lobby.owner_steam_id = GetLobbyOwnerSteamId(lobby);
     if (!lobby.owner_account_id)
         lobby.owner_account_id = LocalAccountId();

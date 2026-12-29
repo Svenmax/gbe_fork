@@ -1,6 +1,7 @@
 /* Dota 2 Practice Lobby, Invites, Match Launch, Abandon/Signout & SourceTV Spectating Handlers */
 
 #include "dota2/dota_gc_coordinator.h"
+#include "dota2/dota_lobby_kv.h"
 #include "dll/steam_game_coordinator.h"
 #include "dll/dll.h"
 #include "dota2/dota_gc_types.h"
@@ -20,6 +21,53 @@
 
 namespace gbe {
 namespace dota {
+
+namespace {
+
+bool ApplyLobbyDetails(DotaLobbyState &lobby, const GBE_DotaPracticeLobbyDetailsRequest &request)
+{
+    bool changed = false;
+    auto apply = [&](auto &field, bool present, const auto &value) {
+        if (present && field != value) {
+            field = value;
+            changed = true;
+        }
+    };
+    apply(lobby.room_name, request.has_room_name, request.room_name);
+    apply(lobby.server_region, request.has_server_region, request.server_region);
+    apply(lobby.lan, request.has_lan, request.lan);
+    apply(lobby.lan_host_ping_location, request.has_lan_host_ping_location, request.lan_host_ping_location);
+    apply(lobby.game_mode, request.has_game_mode, request.game_mode);
+    apply(lobby.allow_cheats, request.has_allow_cheats, request.allow_cheats);
+    apply(lobby.fill_with_bots, request.has_fill_with_bots, request.fill_with_bots);
+    apply(lobby.allow_spectating, request.has_allow_spectating, request.allow_spectating);
+    apply(lobby.pass_key, request.has_pass_key, request.pass_key);
+    apply(lobby.visibility, request.has_visibility, request.visibility);
+    apply(lobby.bot_difficulty_radiant, request.has_bot_difficulty_radiant, request.bot_difficulty_radiant);
+    apply(lobby.bot_difficulty_dire, request.has_bot_difficulty_dire, request.bot_difficulty_dire);
+    apply(lobby.bot_radiant, request.has_bot_radiant, request.bot_radiant);
+    apply(lobby.bot_dire, request.has_bot_dire, request.bot_dire);
+    return changed;
+}
+
+uint32 CountActiveLobbyPlayers(const DotaLobbyState &lobby) noexcept {
+    uint32 count = 0u;
+    bool counted_owner = false;
+    for (const auto &m : lobby.members) {
+        if (m.steam_id == 0ull)
+            continue;
+        ++count;
+        if (m.steam_id == lobby.owner_steam_id)
+            counted_owner = true;
+    }
+    if (!counted_owner && lobby.owner_steam_id != 0ull)
+        ++count;
+    return count > 0u ? count : 1u;
+}
+
+constexpr uint32 kDotaJoinResultIncorrectPassword = 6u;
+
+} // namespace
 
 bool DotaGcCoordinator::HandlePracticeLobbyCreateRequest(
     const std::string &request_body,
@@ -52,37 +100,8 @@ bool DotaGcCoordinator::HandlePracticeLobbyCreateRequest(
 
     GBE_DotaPracticeLobbyCreateRequest request{};
     if (GBE_ParseDotaPracticeLobbyCreateBody(reinterpret_cast<const uint8 *>(request_body.data()), request_body.size(), request)) {
-        if (request.has_lobby_details) {
-            const GBE_DotaPracticeLobbyDetailsRequest &details = request.lobby_details;
-            if (details.has_room_name)
-                created.room_name = details.room_name;
-            if (details.has_server_region)
-                created.server_region = details.server_region;
-            if (details.has_lan)
-                created.lan = details.lan;
-            if (details.has_lan_host_ping_location)
-                created.lan_host_ping_location = details.lan_host_ping_location;
-            if (details.has_game_mode)
-                created.game_mode = details.game_mode;
-            if (details.has_bot_difficulty_radiant)
-                created.bot_difficulty_radiant = details.bot_difficulty_radiant;
-            if (details.has_allow_cheats)
-                created.allow_cheats = details.allow_cheats;
-            if (details.has_fill_with_bots)
-                created.fill_with_bots = details.fill_with_bots;
-            if (details.has_allow_spectating)
-                created.allow_spectating = details.allow_spectating;
-            if (details.has_visibility)
-                created.visibility = details.visibility;
-            if (details.has_bot_difficulty_dire)
-                created.bot_difficulty_dire = details.bot_difficulty_dire;
-            if (details.has_bot_radiant)
-                created.bot_radiant = details.bot_radiant;
-            if (details.has_bot_dire)
-                created.bot_dire = details.bot_dire;
-            if (details.has_pass_key)
-                created.pass_key = details.pass_key;
-        }
+        if (request.has_lobby_details)
+            ApplyLobbyDetails(created, request.lobby_details);
         if (request.has_pass_key && created.pass_key.empty())
             created.pass_key = request.pass_key;
     }
@@ -98,7 +117,6 @@ bool DotaGcCoordinator::HandlePracticeLobbyCreateRequest(
     UpdateGenericLobbyTrackingFlags(created.generic_lobby_id);
     SyncSettingsLobbyFromGenericLobby(created, "7038_create");
     PublishPracticeLobbyMetadata("7038_create");
-    PublishPracticeLobbyLocalMemberData("7038_create");
 
     GBE_GC_DebugLog(
         "GC_DOTA_LOBBY",
@@ -136,27 +154,6 @@ bool DotaGcCoordinator::HandlePracticeLobbyCreateRequest(
 
     return true;
 }
-
-namespace {
-
-uint32 CountActiveLobbyPlayers(const DotaLobbyState &lobby) noexcept {
-    uint32 count = 0u;
-    bool counted_owner = false;
-    for (const auto &m : lobby.members) {
-        if (m.steam_id == 0ull)
-            continue;
-        ++count;
-        if (m.steam_id == lobby.owner_steam_id)
-            counted_owner = true;
-    }
-    if (!counted_owner && lobby.owner_steam_id != 0ull)
-        ++count;
-    return count > 0u ? count : 1u;
-}
-
-constexpr uint32 kDotaJoinResultIncorrectPassword = 6u;
-
-} // namespace
 
 bool DotaGcCoordinator::HandleLobbyListRequest(
     const gc::GcDeliveryContext &delivery,
@@ -292,11 +289,17 @@ bool DotaGcCoordinator::HandlePracticeLobbyJoinRequest(
     DotaLobbyState joined = MutateAuthoritativeLobby(
         "7044_join",
         [&](DotaLobbyState &s) {
-            if (!s.active || s.lobby_id == 0) {
+            const bool same_lobby = s.active && s.lobby_id &&
+                (!request.has_lobby_id || !request.lobby_id || s.lobby_id == request.lobby_id);
+            if (matched_generic_lobby) {
+                // The first 24 must reflect the same room settings, owner and roster
+                // as subsequent LAN updates. A repeated join keeps local match state.
+                if (!same_lobby || s.generic_lobby_id != matched_lobby.generic_lobby_id)
+                    s = matched_lobby;
+            } else if (!same_lobby) {
                 s = DotaLobbyState{};
-                s.valid = true;
                 s.active = true;
-                s.lobby_id = request.has_lobby_id && request.lobby_id != 0 ? request.lobby_id : GBE_GenerateDotaLobbyId();
+                s.lobby_id = request.has_lobby_id && request.lobby_id ? request.lobby_id : GBE_GenerateDotaLobbyId();
                 s.owner_steam_id = local_steam_id;
                 s.owner_account_id = local_account_id;
                 s.owner_name = local_name;
@@ -307,45 +310,19 @@ bool DotaGcCoordinator::HandlePracticeLobbyJoinRequest(
                 s.allow_spectating = true;
                 s.bot_difficulty_dire = 4u;
                 s.room_name = "Lobby";
-            } else if (request.has_lobby_id && request.lobby_id != 0) {
-                s.lobby_id = request.lobby_id;
             }
 
-            if (matched_generic_lobby) {
-                s.generic_lobby_id = matched_generic_lobby_id.ConvertToUint64();
-                s.room_name = matched_lobby.room_name;
-                s.game_mode = matched_lobby.game_mode;
-                s.server_region = matched_lobby.server_region;
-                s.lan = matched_lobby.lan;
-                s.lan_host_ping_location = matched_lobby.lan_host_ping_location;
-                s.pass_key = matched_lobby.pass_key;
-                s.owner_account_id = matched_lobby.owner_account_id;
-                s.owner_name = matched_lobby.owner_name;
-                if (matched_lobby.owner_steam_id != 0ull)
-                    s.owner_steam_id = matched_lobby.owner_steam_id;
-                s.owner_team = matched_lobby.owner_team;
-                s.owner_slot = matched_lobby.owner_slot;
-                s.members = matched_lobby.members;
-
-                GBE_DotaLobbyMemberState owner_member{};
-                owner_member.steam_id = s.owner_steam_id;
-                owner_member.account_id = s.owner_account_id;
-                owner_member.team = s.owner_team;
-                owner_member.slot = s.owner_slot;
-                owner_member.hero_id = s.owner_hero_id;
-                owner_member.connected = s.owner_connected || s.state == 3u;
-                owner_member.name = s.owner_name;
-                GBE_UpsertDotaLobbyMember(s.members, owner_member);
+            if (!GBE_DotaLobbyMembersContainSteamId(s.members, local_steam_id)) {
+                auto &member = s.members.emplace_back();
+                member.steam_id = local_steam_id;
+                member.account_id = local_account_id;
+                member.name = local_name;
+                const bool owner = s.owner_steam_id == local_steam_id;
+                member.team = owner ? s.owner_team : GBE_kDotaTeamPlayerPool;
+                member.slot = owner ? s.owner_slot : 0u;
+                member.hero_id = owner ? s.owner_hero_id : 0u;
+                member.connected = owner && s.owner_connected;
             }
-
-            GBE_DotaLobbyMemberState local_member{};
-            local_member.steam_id = local_steam_id;
-            local_member.account_id = local_account_id;
-            local_member.team = GBE_kDotaTeamPlayerPool;
-            local_member.slot = 0u;
-            local_member.connected = false;
-            local_member.name = local_name;
-            GBE_UpsertDotaLobbyMember(s.members, local_member);
 
             if (!matched_generic_lobby && request.has_pass_key)
                 s.pass_key = request.pass_key;
@@ -482,46 +459,30 @@ bool DotaGcCoordinator::HandleFriendLobbyInviteMessage(Common_Message *msg)
 
     steam_client->steam_matchmaking->RefreshLobbyCallbacksForDota();
 
-    const char *marker = steam_client->steam_matchmaking->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyMarkerKey);
-    if (!marker || std::strcmp(marker, GBE_kDotaGenericLobbyMarkerValue) != 0)
+    Lobby room;
+    if (!steam_client->steam_matchmaking->GetLobbySnapshot(generic_lobby_id, room) || !lan::IsPracticeRoom(room))
         return false;
 
-    const uint64 dota_lobby_id = GBE_ParseUint64OrZero(steam_client->steam_matchmaking->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyDotaLobbyIdKey));
-    if (dota_lobby_id == 0)
+    DotaLobbyState snapshot{};
+    const lan::Context context{LocalSteamId64(), LocalPlayerName(), false, {}};
+    if (!lan::Discover(room, context, snapshot))
         return true;
+    const uint64 inviter = msg->source_id() ? msg->source_id() : snapshot.owner_steam_id;
+    std::string inviter_name = snapshot.owner_name;
+    for (const auto &member : snapshot.members) {
+        if (member.steam_id == inviter && !member.name.empty())
+            inviter_name = member.name;
+    }
 
-    uint64 owner_steam_id = GBE_ParseUint64OrZero(steam_client->steam_matchmaking->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyOwnerSteamIdKey));
-    if (owner_steam_id == 0)
-        owner_steam_id = msg->source_id();
-    const uint64 inviter_steam_id = msg->source_id() != 0 ? msg->source_id() : owner_steam_id;
-
-    const char *owner_name_value = steam_client->steam_matchmaking->GetLobbyData(generic_lobby_id, GBE_kDotaGenericLobbyOwnerNameKey);
-    const std::string owner_name = (owner_name_value && owner_name_value[0] != '\0') ? std::string(owner_name_value) : std::string("Lobby Host");
-
-    auto get_invite_member_name = [&](uint64 steam_id) -> std::string {
-        CSteamID member_id((uint64)steam_id);
-        const char *member_name = steam_client->steam_matchmaking->GetLobbyMemberData(generic_lobby_id, member_id, GBE_kDotaGenericLobbyMemberNameKey);
-        if (member_name && member_name[0] != '\0')
-            return std::string(member_name);
-        if (steam_id == owner_steam_id || steam_id == inviter_steam_id)
-            return owner_name;
-        return std::string("Lobby Host");
-    };
-
-    std::vector<std::pair<uint64, std::string>> invite_members;
-    const std::string inviter_name = get_invite_member_name(inviter_steam_id);
-    if (inviter_steam_id != 0)
-        invite_members.emplace_back(inviter_steam_id, inviter_name);
-    for (const auto &member_id : steam_client->steam_matchmaking->GetLobbyMemberListSnapshot(generic_lobby_id)) {
-        const uint64 member_steam_id = member_id.ConvertToUint64();
-        if (member_steam_id == 0 || member_steam_id == inviter_steam_id)
-            continue;
-        invite_members.emplace_back(member_steam_id, get_invite_member_name(member_steam_id));
+    std::vector<std::pair<uint64, std::string>> invite_members{{inviter, inviter_name}};
+    for (const auto &member : snapshot.members) {
+        if (member.steam_id && member.steam_id != inviter)
+            invite_members.emplace_back(member.steam_id, member.name.empty() ? "Lobby Host" : member.name);
     }
 
     std::string invite_24;
     if (GBE_BuildDotaLobbyInviteCacheSubscribedPayload(
-            dota_lobby_id, inviter_steam_id, LocalSteamId64(), inviter_name, invite_members, invite_24)) {
+            snapshot.lobby_id, inviter, context.local_id, inviter_name, invite_members, invite_24)) {
         host_.push_incoming_immediate(GBE_kDotaCacheSubscribed | GBE_kProtoMask, invite_24);
     }
     return true;
@@ -789,46 +750,23 @@ bool DotaGcCoordinator::HandlePracticeLobbySetDetailsRequest(
     const std::string &request_body,
     const gc::GcDeliveryContext &delivery)
 {
-    const DotaLobbyState initial_lobby = CurrentLobby();
-    if (!initial_lobby.active || initial_lobby.lobby_id == 0)
-        return true;
-
     GBE_DotaPracticeLobbyDetailsRequest request{};
     if (!GBE_ParseDotaPracticeLobbySetDetailsBody(reinterpret_cast<const uint8 *>(request_body.data()), request_body.size(), request))
         return true;
 
-    MutateAuthoritativeLobby("7046_set_details", [&](DotaLobbyState &s) {
-        if (request.has_room_name)
-            s.room_name = request.room_name;
-        if (request.has_server_region)
-            s.server_region = request.server_region;
-        if (request.has_lan)
-            s.lan = request.lan;
-        if (request.has_lan_host_ping_location)
-            s.lan_host_ping_location = request.lan_host_ping_location;
-        if (request.has_game_mode)
-            s.game_mode = request.game_mode;
-        if (request.has_bot_difficulty_radiant)
-            s.bot_difficulty_radiant = request.bot_difficulty_radiant;
-        if (request.has_allow_cheats)
-            s.allow_cheats = request.allow_cheats;
-        if (request.has_fill_with_bots)
-            s.fill_with_bots = request.fill_with_bots;
-        if (request.has_allow_spectating)
-            s.allow_spectating = request.allow_spectating;
-        if (request.has_pass_key)
-            s.pass_key = request.pass_key;
-        if (request.has_visibility)
-            s.visibility = request.visibility;
-        if (request.has_bot_difficulty_dire)
-            s.bot_difficulty_dire = request.bot_difficulty_dire;
-        if (request.has_bot_radiant)
-            s.bot_radiant = request.bot_radiant;
-        if (request.has_bot_dire)
-            s.bot_dire = request.bot_dire;
+    bool accepted = false;
+    auto updated = GetDotaSessionHub().TryMutateLobby("7046_set_details", is_server_, &host_, [&](DotaLobbyState &s) {
+        accepted = s.active && s.lobby_id && (!request.lobby_id || s.lobby_id == request.lobby_id);
+        return accepted && ApplyLobbyDetails(s, request);
     });
-    PublishPracticeLobbyMetadata("7046_set_details");
+    if (!accepted)
+        return true;
+    if (updated) {
+        OnLobbyCommitted(*updated, "7046_set_details", false);
+        PublishPracticeLobbyMetadata("7046_set_details");
+    }
 
+    // A repeated request still receives its 26, without another LAN broadcast.
     (void)SendPracticeLobbyDetailsUpdate(delivery, "7046");
     return true;
 }
@@ -890,7 +828,10 @@ bool DotaGcCoordinator::HandlePracticeLobbySetTeamSlotRequest(
         }
     });
 
-    PublishPracticeLobbyLocalMemberData("7047_set_team_slot");
+    if (initial_lobby.owner_steam_id == local_steam_id)
+        PublishPracticeLobbyMetadata("7047_set_team_slot");
+    else
+        PublishPracticeLobbyLocalMemberData("7047_set_team_slot");
 
     if (!SendPracticeLobbyDetailsUpdate(delivery, "7047"))
         return true;
