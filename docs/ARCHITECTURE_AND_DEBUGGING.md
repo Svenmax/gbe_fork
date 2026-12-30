@@ -6,7 +6,7 @@
 
 ## 1. 目录与模块分层
 
-重构将原有的 20,160 行巨型单体 `dll/steam_game_coordinator.cpp` 解耦为 **跨游戏通用底座** 与 **按游戏隔离的业务插件**：
+客户端和服务端各有自己的 GC、收件队列和库存。两端经由 `DotaSessionHub` 共享房间和对局状态。下表列出请求从 SDK 进入、路由、修改状态到投递的主要位置。
 
 | 目录 / 文件 | 职责说明 |
 | :--- | :--- |
@@ -17,20 +17,39 @@
 | `dll/gc_common/gc_message_router.h` | O(1) GC 路由表（内置重复 EMsg 覆盖拦截、Direct/Wrapped 通道许可校验、未注册消息安全拒绝） |
 | `dll/gc_common/vpk_vdf_reader.{h,cpp}` | Source 1/2 通用 VPK v1/v2 解包器与 Valve KeyValues (VDF) 文本解析器 |
 | `dll/game_profiles/app_profile_policy.{h,cpp}` | 按 AppID 隔离的运行期策略表（登录态覆盖、票据取消广播抑制、LAN P2P 重连拦截等），消除散落硬编码 `570` |
-| `dll/steam_game_coordinator.{h,cpp}` | 纯净通用 GC 协调器网关（零 Dota 2 / CS:GO 私有成员：仅管理消息队列、通用/TF2 物品持久化与生命周期回调，通过 `std::unique_ptr<DotaGcCoordinator>` 委托 Dota 2） |
-| `dll/dota2/dota_gc_coordinator.{h,cpp}` | 独立 `DotaGcCoordinator` 协调器类（仅持有本实例连接与轮询游标，通过宿主队列接口与 `Steam_Game_Coordinator` 解耦） |
-| `dll/dota2/dota_session_hub.{h,cpp}` & `dota_session_state.h` | Dota 2 进程内唯一权威状态源 `DotaLobbyState`（同进程 `CLIENT_GC` 与 `SERVER_GC` 受锁直连读写，彻底消除双份 `GBE_LocalLobby` 与 `Publish`/`Restore` 互拷，内置防回退守卫与 `[LOBBY_FSM]` 流转审计） |
-| `dll/dota2/dota_lobby_lan_sync.cpp` | Dota 2 运行期开局推进与跨机器 `Steam_Matchmaking` 局域网 `"gbe_dota_*"` KV 序列化器 |
-| `dll/dota2/dota_lobby_match_handlers.cpp` | Dota 2 房间创建/列表/加入/邀请、开局、放弃比赛（Abandon）、正常结算（SignOut）及 SourceTV 观战处理器（全量统一于 `GcDeliveryContext`） |
+| `dll/steam_game_coordinator.cpp`、`dll/dll/steam_game_coordinator.h` | 实现 `ISteamGameCoordinator`，管理启停、游戏配置、全局锁、SDK 回调与诊断。请求按 Dota、CS:GO、通用物品处理顺序分发 |
+| `dll/gc_common/gc_message_queue.{h,cpp}` | 保存即时和延时消息，处理欢迎包等待、取消、读取重试和回调顺序 |
+| `dll/gc_common/gc_inventory.{h,cpp}` | 保存本地和远端库存，读写 `items.json`，转换物品 ID，跟踪请求及超时 |
+| `dll/gc_common/gc_item_codec.{h,cpp}` | 构造物品、欢迎与重生消息，保留旧 TF2 二进制格式、Protobuf 版本差异及 Portal 2 和 Dota 的字段规则 |
+| `dll/gc_common/gc_inventory_transport.cpp` | 协调器的库存网络入口，处理对端请求、响应、广播和 SDK 通知 |
+| `dll/gc_tf2/tf2_item_handlers.cpp` | 处理物品移动、装备和删除等命令 |
+| `dll/dota2/dota_gc_coordinator.{h,cpp}` | `DotaGcCoordinator` 负责本实例的连接事件、轮询与消息投递，通过宿主队列接口与 `Steam_Game_Coordinator` 解耦 |
+| `dll/dota2/dota_session_hub.{h,cpp}` & `dota_session_state.h` | 同进程 `CLIENT_GC` 与 `SERVER_GC` 共享唯一的 `DotaLobbyState`，通过锁保护读写并记录 `[LOBBY_FSM]`。当 `TryMutateLobby` 的回调返回 `false` 时，丢弃候选状态并保留原版本号 |
+| `dll/dota2/dota_match_state.{h,cpp}` | 定义本地开局、等待玩家、选人、策略时间和赛后阶段的转换规则，按比赛代次管理全英雄选择模式的计时器，合并同一条 `7034` 中的连接、英雄与队伍信息 |
+| `dll/dota2/dota_lobby_lan_sync.cpp` | 读取 Matchmaking 快照，合并 LAN 更新，提交前复核大厅版本号与比赛阶段 |
+| `dll/dota2/dota_lobby_delivery.cpp` | 投递大厅共享对象（SO），处理客户端补发与开局快照同步 |
+| `dll/dota2/dota_lobby_kv.{h,cpp}` | 统一处理 `gbe_dota_*` 键值的编码、房间发现、访客刷新、房主移交和成员槽位保留。输入来自已复制的大厅和昵称数据 |
+| `dll/steam_matchmaking.cpp` | `GetLobbySnapshot` 在同一把锁下复制房间和成员数据。`UpdateLobbyDataBatch` 将房主的一组修改合并为一次大厅广播，访客仅向房主提交自己的成员数据 |
+| `dll/dota2/dota_lobby_service.{h,cpp}` | 对房间状态执行创建、加入、修改、换位、腾空槽位及计数，不发送消息 |
+| `dll/dota2/dota_lobby_match_handlers.cpp` | 解析房间命令、校验请求、调用房间服务、提交状态并组织响应 |
+| `dll/dota2/dota_invite_handlers.cpp`、`dota_spectator_handlers.cpp` | 分别处理邀请与 SourceTV 观战 |
+| `dll/dota2/dota_match_lifecycle.cpp` | 处理比赛结束、放弃、结算及清理 |
 | `dll/dota2/dota_chat_presence.cpp` | Dota 2 聊天频道（7009/7010/7272/7273）、解说席广播频道及 Rich Presence 状态栏同步（全量统一于 `GcDeliveryContext`） |
 | `dll/dota2/dota_econ_handlers.cpp` | Dota 2 登录饰品注入、VPK 全饰品解锁、商店购买（2510）、宝箱/捆绑包、款式解锁与宝石打孔（1087） |
-| `dll/dota2/dota_postlogin_handlers.cpp` | Dota 2 Client/Server Hello 握手、登录同步流与统一/Direct 路由分发入口 |
+| `dll/dota2/dota_gc_dispatch.cpp` | Direct 和 Wrapped 解码、Client/Server Hello 握手与统一路由注册 |
+| `dll/dota2/dota_postlogin_handlers.cpp` | 构造登录同步流，处理登录后请求 |
 | `dll/dota2/dota_welcome_proto_builders.cpp` | Dota 2 Client/Server Welcome 欢迎包、账户/资料响应及玩家饰品 SO 缓存构造函数库 |
 | `dll/dota2/dota_lobby_so_builders.cpp` | Dota 2 大厅 SO（2004/2011/2014/2015/2016/24/25/26/29）、房间列表、邀请与聊天报文解析/构造函数库 |
 | `dll/dota2/dota_proto_wire_patchers.cpp` | 底层 Protobuf Wire 编解码、抓包模板运行时字节/Varint 修补与诊断摘要函数库 |
 | `dll/dota2/dota_capture_templates.{h,cpp}` | 官方抓包二进制/Hex 模板常量库（集中单次定义，消除跨编译单元膨胀） |
 | `dll/gc_dota/dota_gcmessages.proto` | Dota 2 官方协议布局强类型 Protobuf 定义 |
 | `dll/gc_csgo/csgo_gcmessages.proto` & `csgo_gc_coordinator.{h,cpp}` | CS:GO / CS2（`AppID 730`）GC 协议定义与模块化路由入口（已内置 `4006->4004` 与 `9109->9110` 握手） |
+
+### 消息与状态的生命周期
+
+- SDK 入口持有 `global_mutex`。延时消息使用单调时钟，同一到期时间按插入顺序处理。取出延时项后运行就绪回调，再加入可读队列并通知 SDK。等待欢迎包时仅放行延时队列中的 `4004` 和 `4005`，读取后经过 200 毫秒再放行其他到期项。
+- 缓冲区不足会保留队首，调用方可以重试。成功读取后先出队，再通知下一条可用消息，最后运行已读取回调。回调可以再次投递或取消消息。清空消息保留欢迎状态，关闭 GC 时重置欢迎状态。
+- 先在房间快照上执行业务操作，再通过会话中心提交。网络发送和 SDK 通知留在提交之外。单侧 GC 重启保留对局，整个客户端销毁时释放共享会话。
 
 > 历史早期开发阶段文档已归档至 `docs/dota2/archive/`，仅供背景查阅。
 
@@ -82,7 +101,7 @@ export GBE_LOG_FILTER="LOBBY_FSM,GC_PKT_TAP,GC_DOTA_LOBBY"
    ./third-party/common/linux/premake/premake5 --file=premake5.lua --genproto --os=linux gmake
    ```
 3. **编写业务处理函数**：在 `DotaGcCoordinator` 中声明，根据领域归属放入 `dll/dota2/dota_lobby_match_handlers.cpp`、`dota_chat_presence.cpp` 或 `dota_econ_handlers.cpp`，使用 `SendGcPacket(delivery, resp_emsg, inner_payload)` 或 `gbe::gc::BuildOutboundGcReply` 回包。
-4. **单点注册路由**：在 `dll/dota2/dota_postlogin_handlers.cpp` 的 `DotaGcCoordinator::UnifiedRouter()`（`GcMessageRouter<DotaGcCoordinator>`，已统一收敛全部 67 条大厅/聊天/观战/经济/资料/模板路由）中调用 `r.Register(kEMsg, "HandlerName", ...)`。**无需分别维护 Direct 与 Wrapped 两套分支**，`gc_wire_envelope` 会自动兼容两种封装模式；若误注册重复的 EMsg，路由表会在初始化时自动拦截并记录错误日志。
+4. 在 `dll/dota2/dota_gc_dispatch.cpp` 的 `DotaGcCoordinator::UnifiedRouter()` 中调用 `r.Register`。同一处理器接收 Direct 和 Wrapped 两种请求。在协议或集成测试中检查两种响应信封和目标 Job ID。
 
 ### 3.2 扩展 CS:GO / CS2（`AppID 730`）功能
 
@@ -104,4 +123,58 @@ make -C build/project/gmake/linux -j$(nproc) config=release_x64 api_regular stea
 # 3. 运行测试套件（验证日志器、Direct/Wrapped 信封编解码、防覆盖路由表、VPK/VDF 边界防护、内存补丁段扫描、DotaSessionHub 状态机及强类型 Protobuf/SO 构造器）
 ./build/linux/gmake/release/tests/gc_refactor/test_gc_refactor_x64
 ./build/linux/gmake/release/tests/gc_refactor/test_gc_proto_x64
+
+# 4. 直接加载 release 库，调用公开 SDK 接口，连续初始化和关闭 10 次
+bash tests/gc_refactor/check_gc_exports.sh build/linux/gmake/release/regular/x64/libsteam_api.so
+ldd -r build/linux/gmake/release/regular/x64/libsteam_api.so
+bash tests/gc_refactor/run_gc_integration.sh --library build/linux/gmake/release/regular/x64/libsteam_api.so
+
+# 5. 复用 api_regular 目标文件，运行双 GC 集成测试和隔离的双进程联机测试
+bash tests/gc_refactor/run_gc_integration.sh
+LAN_ROUNDS=5 bash tests/gc_refactor/run_gc_integration.sh --lan
 ```
+
+动态库测试通过 SDK 取得 `SteamGameCoordinator001`，每次初始化都发送 `4006`，用短缓冲区读取 `4004` 后重试，再带着未读消息关闭。下一次初始化时队列应为空。
+
+离线集成还检查 CS:GO 客户端与服务端握手、匹配请求、TF2 在 `20110413` 和 `20110414` 两个版本的欢迎包及物品存档。Dota 用例在同一客户端连续运行 100 局，交替发送 Direct 和 Wrapped 请求。每局检查比赛 ID、队列、房间列表和赛后频道。单个 GC 暂时关闭时保留对局，整个 Steam 客户端销毁时清理共享会话。最后一项测试在比赛中途关闭 SDK，再在原进程初始化。
+
+`--lan` 需要 Linux 的 `unshare`、`ip` 和创建用户及网络命名空间的权限。每轮两个进程使用各自的身份、端口和存档，只在回环网络通信。用例依次验证发现房间、加入、换位、房间修改、踢人、访客重进、房主移交和原房主重进。命名空间创建失败时脚本会退出。
+
+排查踢人后房主仍看到旧成员时，先检查房主的 `7081 → 26` 和访客的 `25 → 7102`。在 `26` 中，`2004` 的字段 120 和 `2016` 的字段 1 必须保留相同的成员索引。空槽使用长度为零的子消息，单字节 `00` 是非法的 Protobuf 字段标签。踢人后的空槽索引应出现在 `2004` 的字段 123 中，字段 121 仅保留在房间内的成员索引。访客重进后还需核对房主是否收到了新槽位。
+
+`--sanitize` 使用独立目录 `build/gc-sanitizers`。首次构建会在该目录用 ASan 编译 Protobuf 和配套的 Abseil，避免容器注解及内存布局不一致。可用 `ABSL_SOURCE_DIR` 指向与 Protobuf 匹配的本地 Abseil 源码。模拟器和集成测试同时启用 ASan 与 UBSan。ThreadSanitizer 单独运行，覆盖共享会话的并发写入、快照与重连信息读取。
+
+```bash
+JOBS=2 bash tests/gc_refactor/run_gc_integration.sh --sanitize
+LAN_ROUNDS=5 JOBS=2 bash tests/gc_refactor/run_gc_integration.sh --sanitize --lan
+bash tests/gc_refactor/run_gc_tsan.sh
+```
+
+Windows x64 交叉构建环境准备好后，可在 Linux 上用 Wine 运行同一组双 GC 集成用例。脚本复用 `api_regular` 的目标文件，在临时目录中禁用联网并隔离存档。默认使用 `wine` 命令，设置 `WINE` 环境变量可指定其他 Wine 可执行文件。
+
+```bash
+./build_win_cross.sh --release api_regular test_gc_refactor test_gc_proto test_gc_integration
+wine build/win/msvc/release/tests/gc_refactor/test_gc_refactor_x64.exe
+wine build/win/msvc/release/tests/gc_refactor/test_gc_proto_x64.exe
+bash tests/gc_refactor/run_gc_integration.sh --wine release
+
+# 检查已构建的 DLL，需要 x86_64-w64-mingw32-g++ 编译 SDK 测试程序
+bash tests/gc_refactor/run_gc_integration.sh --library build/win/msvc/release/regular/x64/steam_api64.dll
+```
+
+排查跨机器同步时，先核对 Dota 大厅 ID、Steam 大厅 ID 和比赛 ID。访客收到缺失的字段时保留原值，收到显式空字符串时会清空房间密码或 `lan_host_ping_location`。比赛进行中，房主采用服务器 `7034` 已确认的队伍、英雄与连接状态。离线测试覆盖快照合并和协议收发，实际网络时序与游戏界面仍需多机联测。
+
+
+## 5. 持续集成与验收边界
+
+向 `dev` 提交 PR 时，`emu-pull-request.yml` 运行 Linux 单元、协议、动态库加载、离线和双进程 LAN 测试。Windows x64 Release 使用 VS 工程构建 regular、单元、协议和两个测试程序。在 Git Bash 下可复用原生测试步骤。
+
+```bash
+out=build/win/vs2026/release
+bash tests/gc_refactor/check_gc_exports.sh "$out/regular/x64/steam_api64.dll"
+bash tests/gc_refactor/run_gc_integration.sh --native-windows "$out"
+```
+
+两个平台均以 `6f52da1d` 的 1,265 个公开 SDK 导出名为基线。脚本用 `nm` 或 `llvm-readobj` 提取名称并对排序后的列表校验 SHA-256。该检查可发现导出名增删。函数签名和虚表顺序还需审查 SDK 头文件，并用实际库执行接口调用。Linux 内部 C++ 符号不属于这份名单。
+
+`gc-stability.yml` 支持手动运行和每日 UTC 19:17 调度。Linux 全量集成在 ASan、UBSan 下运行离线用例和 5 轮 LAN，另一个任务用 TSan 运行无头并发测试。GitHub 托管环境的结果以 Actions 实际运行记录为准。

@@ -19,17 +19,14 @@
 #define __INCLUDED_STEAM_GAME_COORDINATOR_H__
 
 #include "base.h"
-#include "econ_item.h"
+#include "gc_common/gc_inventory.h"
+#include "gc_common/gc_message_queue.h"
 #include <functional>
 #include <memory>
 #include <utility>
 
-class Steam_User_Items;
 class Steam_GameServer_Items;
-struct GCMsgHdr_t;
-struct GCMsgHdrEx_t;
-struct ProtoBufMsgHeader_t;
-class CMsgProtoBufHeader;
+namespace gbe::gc { struct ItemCodec; }
 
 namespace gbe {
 namespace dota {
@@ -40,7 +37,6 @@ class DotaGcCoordinator;
 class Steam_Game_Coordinator :
 public ISteamGameCoordinator
 {
-    static constexpr const auto items_user_file = "items.json";
     static constexpr const auto gc_config_file = "gc.json";
     constexpr const static uint32 protobuf_mask = 0x80000000;
 
@@ -51,19 +47,10 @@ public ISteamGameCoordinator
     class RunEveryRunCB *run_every_runcb{};
     bool is_server{};
 
-    struct GC_Message
-    {
-        uint32 msg_type{};
-        std::string msg_body;
-        std::chrono::high_resolution_clock::time_point created{};
-        double post_in{};
-        uint64 sequence{};
-        std::function<void()> on_ready;
+    gbe::gc::MessageQueue messages_{
+        [this](uint32 size) { post_message_available_callback(size); },
+        [this](uint32 type, const std::string &body) { trace_received(type, body); }
     };
-
-    std::vector<GC_Message> pending_messages;
-    std::queue<GC_Message> incoming_messages;
-    uint64 pending_message_sequence{};
 
     enum GC_Profile
     {
@@ -77,52 +64,16 @@ public ISteamGameCoordinator
     GC_Profile gc_profile{};
     bool is_portal2{};
     bool gc_initialized{};
-    bool delay_init{};
-    bool welcome_received{};
-    std::chrono::high_resolution_clock::time_point welcome_time{};
-
     std::unique_ptr<gbe::dota::DotaGcCoordinator> dota_gc_;
 
-    std::vector<Econ_Item> items;
-    bool items_loaded{};
-
-    struct RequestInventory
-    {
-        std::chrono::high_resolution_clock::time_point created{};
-        CSteamID steam_id{};
-        SteamAPICall_t steam_api_call{};
-        bool is_gc{};
-    };
-
-    std::map<CSteamID, std::vector<Econ_Item>> all_user_items;
-    std::vector<RequestInventory> pending_items_requests;
+    gbe::gc::Inventory inventory_;
 
     bool gc_enabled();
-    Steam_User_Items *client_items();
+    gbe::dota::DotaGcCoordinator &ensure_dota_gc();
     Steam_GameServer_Items *server_items();
     void parse_gc_config();
-    bool is_welcome_message(const GC_Message &message);
-    void apply_ready_hook(GC_Message &message);
-    void push_incoming(uint32 msg_type, const std::string &message, double delay = 0.1, std::function<void()> on_ready = {});
-    void push_incoming_now(uint32 msg_type, const std::string &message, std::function<void()> on_ready = {});
-
-    std::string build_msg_header(JobID_t target_job = k_GIDNil, JobID_t source_job = k_GIDNil);
-    GCMsgHdrEx_t parse_msg_header(const char *&p);
-    std::string build_protomsg_header(uint32 msg_type, JobID_t target_job = k_GIDNil, JobID_t source_job = k_GIDNil);
-    template <class T>
-    std::tuple<ProtoBufMsgHeader_t, CMsgProtoBufHeader, T, bool> parse_protomsg(const void *input, uint32 input_size);
-    uint64 item_id_local_to_network(uint64 item_id);
-    uint64 item_id_network_to_local(uint64 item_id);
-    std::string item_to_gcstruct(const Econ_Item &item, CSteamID steam_id);
-    std::string item_to_gcprotobuf(const Econ_Item &item, CSteamID steam_id);
-
-    void handle_set_item_pos(const void *input, uint32 input_size);
-    void handle_delete_item(const void *input, uint32 input_size);
-    void handle_motd_request(const void *input, uint32 input_size);
-    void handle_respawn(const void *input, uint32 input_size);
-    void handle_set_item_style(const void *input, uint32 input_size);
-    void handle_adjust_equip_state(const void *input, uint32 input_size);
-    void handle_set_multiple_item_pos(const void *input, uint32 input_size);
+    void trace_received(uint32 type, const std::string &body);
+    gbe::gc::ItemCodec item_codec() const;
 
     void callback_client_welcome();
     void callback_server_welcome();
@@ -155,40 +106,37 @@ public:
 
     bool is_server_gc() const noexcept { return is_server; }
     bool is_gc_initialized() const noexcept { return gc_initialized; }
-    bool has_welcome_received() const noexcept { return welcome_received; }
+    bool has_welcome_received() const noexcept { return messages_.WelcomeReceived(); }
 
     gbe::dota::DotaGcCoordinator *dota_coordinator() noexcept { return dota_gc_.get(); }
     const gbe::dota::DotaGcCoordinator *dota_coordinator() const noexcept { return dota_gc_.get(); }
 
     void request_wearable_respawn(CSteamID steam_id, double delay = 0.1) { callback_respawn_request(steam_id, delay); }
+    void notify_item_deleted(CSteamID id, uint64 item) { callback_item_deleted(id, item); }
     void notify_item_updated(CSteamID steam_id, const Econ_Item &item) { callback_item_updated(steam_id, item); }
-    std::string build_gc_protomsg_header(uint32 msg_type) { return build_protomsg_header(msg_type); }
+    std::string build_gc_protomsg_header(uint32 msg_type);
 
-    const std::vector<Econ_Item> &get_items() const { return items; }
-    std::vector<Econ_Item> &mutable_items() { return items; }
-    const std::map<CSteamID, std::vector<Econ_Item>> &get_all_user_items() const { return all_user_items; }
-    bool has_items_for_user(CSteamID steam_id) const { return (all_user_items.count(steam_id) != 0); }
-    const std::vector<Econ_Item> &get_items_for_user(CSteamID steam_id) const { return all_user_items.at(steam_id); }
+    const std::vector<Econ_Item> &get_items() const { return inventory_.Local(); }
+    std::vector<Econ_Item> &mutable_items() { return inventory_.Local(); }
+    const std::map<CSteamID, std::vector<Econ_Item>> &get_all_user_items() const { return inventory_.Remote(); }
+    bool has_items_for_user(CSteamID steam_id) const { return (inventory_.Remote().count(steam_id) != 0); }
+    const std::vector<Econ_Item> &get_items_for_user(CSteamID steam_id) const { return inventory_.Remote().at(steam_id); }
     void set_items_for_user(CSteamID steam_id, std::vector<Econ_Item> user_items) {
-        all_user_items[steam_id] = std::move(user_items);
+        inventory_.Remote()[steam_id] = std::move(user_items);
     }
 
     // Public accessor for cross-GC item serialization
-    std::string serialize_item_to_gcprotobuf(const Econ_Item &item, CSteamID steam_id) { return item_to_gcprotobuf(item, steam_id); }
+    std::string serialize_item_to_gcprotobuf(const Econ_Item &item, CSteamID steam_id);
 
     // Public queue management hooks for modular per-game GC coordinators
-    void push_incoming_message(uint32 msg_type, const std::string &message) { push_incoming_now(msg_type, message); }
-    void push_incoming_immediate(uint32 msg_type, const std::string &message, std::function<void()> on_ready = {}) {
-        push_incoming_now(msg_type, message, std::move(on_ready));
-    }
-    void push_incoming_delayed(uint32 msg_type, const std::string &message, double delay = 0.1, std::function<void()> on_ready = {}) {
-        push_incoming(msg_type, message, delay, std::move(on_ready));
-    }
+    void push_incoming_immediate(uint32 type, const std::string &body, std::function<void()> ready = {},
+                                 std::function<void()> retrieved = {});
+    void push_incoming_delayed(uint32 type, std::string body, double delay = 0.1, std::function<void()> ready = {});
     void clear_message_queues();
     std::pair<size_t, size_t> discard_queued_messages_if(const std::function<bool(uint32 masked_emsg)> &pred);
     bool has_queued_incoming_emsg(uint32 masked_emsg) const;
     bool peek_front_incoming_message(uint32 *out_masked_emsg, uint32 *out_size) const;
-    std::pair<size_t, size_t> message_queue_counts() const noexcept { return {pending_messages.size(), incoming_messages.size()}; }
+    std::pair<size_t, size_t> message_queue_counts() const noexcept { return messages_.Sizes(); }
 
     const std::vector<Econ_Item> &load_items_from_file();
     void save_items_to_file();

@@ -2,6 +2,7 @@
 #include "diag/gc_packet_recorder.h"
 #include "gc_common/gc_wire_envelope.h"
 #include "gc_common/gc_message_router.h"
+#include "gc_common/gc_message_queue.h"
 #include "gc_common/vpk_vdf_reader.h"
 #include "dota2/econ_unlock_items.h"
 #include "dota2/dota_session_hub.h"
@@ -539,9 +540,9 @@ void TestDotaSessionHubFsmAndReconnect() {
     cli.game_state = 0u;
     cli.server_id = 0ULL;
     hub.PublishSharedLobby(cli, "test_client_stale", /*is_server=*/false, nullptr);
-    CHECK_EQ(hub.shared_lobby().state, 2u);
-    CHECK_EQ(hub.shared_lobby().game_state, 2u);
-    CHECK_EQ(hub.shared_lobby().server_id, 0x0140C18FCA587C01ULL);
+    CHECK_EQ(hub.SnapshotLobby().state, 2u);
+    CHECK_EQ(hub.SnapshotLobby().game_state, 2u);
+    CHECK_EQ(hub.SnapshotLobby().server_id, 0x0140C18FCA587C01ULL);
 
     // 3. Brand-new lobby_id from Client GC starts fresh at state=0/game_state=0 (no stale bleed-over!)
     GBE_SharedDotaLobbyState new_lob{};
@@ -550,18 +551,33 @@ void TestDotaSessionHubFsmAndReconnect() {
     new_lob.state = 0u;
     new_lob.game_state = 0u;
     hub.PublishSharedLobby(new_lob, "test_new_lobby", /*is_server=*/false, nullptr);
-    CHECK_EQ(hub.shared_lobby().lobby_id, 29999999999999999ULL);
-    CHECK_EQ(hub.shared_lobby().state, 0u);
-    CHECK_EQ(hub.shared_lobby().game_state, 0u);
+    CHECK_EQ(hub.SnapshotLobby().lobby_id, 29999999999999999ULL);
+    CHECK_EQ(hub.SnapshotLobby().state, 0u);
+    CHECK_EQ(hub.SnapshotLobby().game_state, 0u);
     CHECK_TRUE(!GBE_GetDotaReconnectContext(&rctx));
 
-    // 4. Normal signout deferred finalization lifecycle
-    hub.ArmNormalSignoutAfter25(29999999999999999ULL, "7004_signout", true, nullptr);
-    CHECK_TRUE(hub.IsNormalSignoutPendingAfter25());
-    uint64 consumed_id = 0;
-    CHECK_TRUE(hub.ConsumeNormalSignoutAfter25(&consumed_id, "25_retrieved", true, nullptr));
-    CHECK_EQ(consumed_id, 29999999999999999ULL);
-    CHECK_TRUE(!hub.IsNormalSignoutPendingAfter25());
+    // 4. Metadata updates preserve pending work, a different match or reused lobby must invalidate it.
+    const auto before = hub.session_generation();
+    const auto revision = hub.lobby_revision();
+    const auto rejected = hub.TryMutateLobby("reject", true, nullptr, [](auto &candidate) {
+        candidate.match_id = 123;
+        candidate.owner_name = "discarded";
+        return false;
+    });
+    CHECK_TRUE(!rejected);
+    CHECK_EQ(hub.lobby_revision(), revision);
+    CHECK_EQ(hub.session_generation(), before);
+    CHECK_EQ(hub.SnapshotLobby().match_id, 0u);
+    CHECK_EQ(hub.SnapshotLobby().owner_name, new_lob.owner_name);
+    hub.MutateLobby("metadata", true, nullptr, [](auto &l) { l.owner_name = "host"; });
+    CHECK_EQ(hub.session_generation(), before);
+    hub.MutateLobby("launch", true, nullptr, [](auto &l) { l.match_id = 1; });
+    CHECK_TRUE(hub.session_generation() != before);
+    const auto launched = hub.session_generation();
+    hub.ResetSharedLobby("reset");
+    new_lob.match_id = 1;
+    hub.PublishSharedLobby(new_lob, "reuse");
+    CHECK_TRUE(hub.session_generation() != launched);
 
     // 5. Strategy Time repeated set swaps (Set A -> B -> C -> D) on same hero MUST accumulate all touched item IDs
     //    so Showcase / Pre-Game SOUpdate(26) clears every earlier set, and reset on hero switch or lobby reset.
@@ -679,6 +695,86 @@ void TestDotaReconnectRearmAndThreadSafety() {
     hub.ResetAllForTests();
 }
 
+void TestMessageQueueDeadlines() {
+    using Queue = gbe::gc::MessageQueue;
+    using namespace std::chrono;
+    std::vector<uint32_t> notifications;
+    Queue queue([&](auto size) { notifications.push_back(size); });
+    const auto t = Queue::Clock::time_point{};
+    int ready = 0;
+    queue.WaitForWelcome();
+    queue.Schedule(42, "first", t, [&] { ++ready; });
+    queue.Schedule(43, "second", t);
+    queue.Schedule(4004 | gbe::gc::kProtoMask, "ok", t + milliseconds(1));
+    queue.Poll(t);
+    CHECK_EQ(queue.Sizes().second, 0u);
+    queue.Poll(t + milliseconds(1));
+    uint32_t type = 0, size = 0;
+    char buf[8]{};
+    CHECK_TRUE(queue.Read(type, buf, 1, size, t) == Queue::ReadResult::BufferTooSmall);
+    CHECK_TRUE(!queue.WelcomeReceived());
+    CHECK_TRUE(queue.Read(type, buf, sizeof(buf), size, t + milliseconds(1)) == Queue::ReadResult::Delivered);
+    queue.Poll(t + milliseconds(200));
+    CHECK_EQ(ready, 0);
+    queue.Poll(t + milliseconds(202));
+    CHECK_EQ(ready, 1);
+    CHECK_TRUE(queue.Read(type, buf, sizeof(buf), size, t) == Queue::ReadResult::Delivered);
+    CHECK_EQ(type, 42u);
+    CHECK_TRUE(queue.Read(type, buf, sizeof(buf), size, t) == Queue::ReadResult::Delivered);
+    CHECK_EQ(type, 43u);
+    CHECK_TRUE((notifications == std::vector<uint32_t>{2, 5, 6, 6}));
+    queue.Schedule(44, "a", t, [&] { queue.Discard([](auto id) { return id == 45; }); });
+    queue.Schedule(45, "b", t, [&] { CHECK_TRUE(false); });
+    queue.Poll(t);
+    CHECK_EQ(queue.Sizes().second, 1u);
+    queue.Clear();
+    CHECK_TRUE(queue.WelcomeReceived());
+    queue.Reset();
+    CHECK_TRUE(!queue.WelcomeReceived());
+}
+
+void TestConcurrentLobbyCommits() {
+    auto &hub = gbe::dota::GetDotaSessionHub();
+    hub.ResetAllForTests();
+    gbe::dota::DotaLobbyState room{};
+    room.active = true;
+    room.lobby_id = 123;
+    room.room_name = "revision-0";
+    hub.PublishSharedLobby(room, "initial", true);
+    const uint64 base = hub.lobby_revision();
+    constexpr int iterations = 1000;
+    std::atomic<int> ready{0}, failures{0};
+    auto worker = [&](bool writer) {
+        ++ready;
+        while (ready.load() != 4)
+            std::this_thread::yield();
+        for (int i = 0; i < iterations; ++i) {
+            if (writer) {
+                hub.TryMutateLobby("concurrent", true, nullptr, [i](auto &next) {
+                    next.room_name = "revision-" + std::to_string(++next.tv_port);
+                    return i % 2 == 0; // Rejected candidates must not leak to readers.
+                });
+            } else {
+                uint64 revision = 0;
+                const auto snapshot = hub.SnapshotLobby(&revision);
+                if (snapshot.tv_port != revision - base ||
+                    snapshot.room_name != "revision-" + std::to_string(snapshot.tv_port))
+                    ++failures;
+            }
+        }
+    };
+    std::thread writer1(worker, true), writer2(worker, true);
+    std::thread reader1(worker, false), reader2(worker, false);
+    writer1.join();
+    writer2.join();
+    reader1.join();
+    reader2.join();
+    CHECK_EQ(failures.load(), 0);
+    CHECK_EQ(hub.lobby_revision(), base + iterations);
+    CHECK_EQ(hub.SnapshotLobby().tv_port, iterations);
+    hub.ResetAllForTests();
+}
+
 void TestEconItemVpkPersistenceFilter() {
     struct MockAttr { uint32_t def{}; };
     struct MockItem {
@@ -750,15 +846,15 @@ void TestDotaHostWearableSessionHubLifecycle() {
     host_member.hero_id = kMuertaHeroId;
     cli.members.push_back(host_member);
     hub.PublishSharedLobby(cli, "2569_owner_hero_inferred", false, nullptr);
-    CHECK_EQ(hub.shared_lobby().owner_hero_id, kMuertaHeroId);
+    CHECK_EQ(hub.SnapshotLobby().owner_hero_id, kMuertaHeroId);
 
     GBE_SharedDotaLobbyState srv = cli;
     srv.game_state = 3u;
     srv.owner_hero_id = 0u;
     srv.members[0].hero_id = 0u;
     hub.PublishSharedLobby(srv, "7034_strategy_poll_before_player_hero", true, nullptr);
-    CHECK_EQ(hub.shared_lobby().owner_hero_id, kMuertaHeroId);
-    CHECK_EQ(hub.shared_lobby().members[0].hero_id, kMuertaHeroId);
+    CHECK_EQ(hub.SnapshotLobby().owner_hero_id, kMuertaHeroId);
+    CHECK_EQ(hub.SnapshotLobby().members[0].hero_id, kMuertaHeroId);
 
     // 2. Last 2569 modified items tracking & PRE_GAME / wearable one-shots
     hub.RecordLastEquipModifiedItems(kMuertaHeroId, {0x400078F502EA1D44ULL, 0x400078F602EA1D44ULL});
@@ -1344,6 +1440,8 @@ int main() {
     TestDotaSessionHubFsmAndReconnect();
     TestLanIpFilterPreservesVirtualLan();
     TestDotaReconnectRearmAndThreadSafety();
+    TestMessageQueueDeadlines();
+    TestConcurrentLobbyCommits();
     TestEconItemVpkPersistenceFilter();
     TestDotaHostWearableSessionHubLifecycle();
     TestDotaP2PRedirectAndCertDelayNoPopup();

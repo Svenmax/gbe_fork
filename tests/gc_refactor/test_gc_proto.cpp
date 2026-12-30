@@ -3,11 +3,15 @@
 #include "diag/gbe_diag_log.h"
 #include "diag/gc_packet_recorder.h"
 #include "gc_common/gc_wire_envelope.h"
+#include "gc_common/gc_item_codec.h"
+#include "dota2/dota_lobby_service.h"
 #include "dota2/dota_capture_templates.h"
 #include "dota2/dota_session_hub.h"
+#include "dota2/dota_match_state.h"
+#include "dota2/dota_lobby_kv.h"
 #include "dota2/dota_so_proto_builders.h"
 #include "dll/steam_game_coordinator.h"
-#include "dll/dll.h"
+#include <net.pb.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -32,18 +36,6 @@ std::string get_full_program_path() {
     return "./";
 }
 
-Steam_Client *get_steam_client() {
-    return nullptr;
-}
-
-const char *Steam_Friends::GetFriendPersonaName(CSteamID) {
-    return "";
-}
-
-const char *Steam_Matchmaking::GetLobbyMemberData(CSteamID, CSteamID, const char *) {
-    return "";
-}
-
 namespace {
 struct CapturedGcPush {
     uint32 msg_type{};
@@ -52,32 +44,16 @@ struct CapturedGcPush {
 thread_local std::vector<CapturedGcPush> g_captured_gc_pushes;
 } // namespace
 
-void Steam_Game_Coordinator::push_incoming_now(uint32 msg_type, const std::string &message, std::function<void()>) {
+void Steam_Game_Coordinator::push_incoming_immediate(uint32 msg_type, const std::string &message, std::function<void()>, std::function<void()>) {
     g_captured_gc_pushes.push_back(CapturedGcPush{msg_type, message});
 }
 
-void Steam_Game_Coordinator::push_incoming(uint32 msg_type, const std::string &message, double, std::function<void()>) {
+void Steam_Game_Coordinator::push_incoming_delayed(uint32 msg_type, std::string message, double, std::function<void()>) {
     g_captured_gc_pushes.push_back(CapturedGcPush{msg_type, message});
 }
 
-std::string Steam_Game_Coordinator::item_to_gcprotobuf(const Econ_Item &item, CSteamID steam_id) {
-    gamecoordinator::tf2::CSOEconItem proto;
-    proto.set_id(item.id);
-    proto.set_account_id(steam_id.GetAccountID());
-    proto.set_def_index(item.def);
-    proto.set_inventory(item.inv_pos);
-    proto.set_quantity(item.quantity == 0 ? 1u : item.quantity);
-    proto.set_level(item.level);
-    proto.set_quality(item.quality);
-    proto.set_flags(item.flags);
-    proto.set_origin(item.origin);
-    proto.set_style(item.style);
-    for (const auto &[cls, slot] : item.equip_states) {
-        auto *eq = proto.add_equipped_state();
-        eq->set_new_class(cls);
-        eq->set_new_slot(slot);
-    }
-    return proto.SerializeAsString();
+std::string Steam_Game_Coordinator::serialize_item_to_gcprotobuf(const Econ_Item &item, CSteamID steam_id) {
+    return gbe::gc::ItemCodec{steam_id, 570, 0, false, false}.ProtoItem(item, steam_id);
 }
 
 namespace {
@@ -101,6 +77,69 @@ int g_failures = 0;
             ++g_failures; \
         } \
     } while (0)
+
+void TestPracticeRoomOperations() {
+    using namespace gbe::dota;
+    const lobby::Player host{76561198000000001ULL, 1, "Host"};
+    const lobby::Player guest{76561198000000002ULL, 2, "Guest"};
+    GBE_DotaPracticeLobbyCreateRequest create{};
+    create.has_lobby_details = true;
+    create.lobby_details.has_pass_key = create.has_pass_key = true;
+    create.lobby_details.pass_key = "room";
+    create.pass_key = "fallback";
+    auto room = lobby::Create(101, host, create);
+    CHECK_EQ(room.pass_key, "room");
+    CHECK_EQ(lobby::CountPlayers(room), 1u);
+    CHECK_TRUE(!lobby::ApplyDetails(room, create.lobby_details));
+    room.generic_lobby_id = 102;
+    GBE_DotaPracticeLobbyJoinRequest join{};
+    join.has_lobby_id = true;
+    join.lobby_id = room.lobby_id;
+    DotaLobbyState local{};
+    lobby::Join(local, guest, join, &room);
+    CHECK_EQ(lobby::CountPlayers(local), 2u);
+    local.match_id = 777;
+    lobby::Join(local, guest, join, &room);
+    CHECK_EQ(local.match_id, 777u);
+    CHECK_EQ(local.members.size(), 2u);
+    GBE_DotaPracticeLobbySetTeamSlotRequest edit{};
+    edit.has_team = edit.has_slot = edit.has_bot_difficulty = true;
+    edit.team = GBE_kDotaTeamBadGuys;
+    edit.slot = 3;
+    edit.bot_difficulty = 2;
+    lobby::SetSlot(local, guest, edit);
+    CHECK_EQ(local.owner_slot, 1u);
+    CHECK_EQ(local.members.back().slot, 3u);
+    CHECK_EQ(local.bot_difficulty_dire, 2u);
+    CHECK_EQ(lobby::FindPlayer(local, guest.account_id), guest.steam_id);
+    lobby::VacateSlot(local, guest.steam_id);
+    CHECK_EQ(lobby::CountPlayers(local), 1u);
+    CHECK_EQ(local.members.size(), 2u);
+    CHECK_EQ(local.members.back().steam_id, 0u);
+    CHECK_EQ(lobby::FindPlayer(local, guest.account_id), 0u);
+}
+
+void TestItemWireFormats() {
+    const CSteamID user(76561198000000001ULL);
+    Econ_Item item{};
+    item.id = 123;
+    item.def = 407;
+    item.equip_states[2] = 3;
+    item.attributes.push_back({6, 1.0f, "encoded"});
+    const gbe::gc::ItemCodec tf2{user, 440, 20130319, false, true};
+    const gbe::gc::ItemCodec dota{user, 570, 0, false, false};
+    const gbe::gc::ItemCodec portal{user, 620, 20130319, true, true};
+    gamecoordinator::tf2::CSOEconItem wire;
+    CHECK_TRUE(wire.ParseFromString(tf2.ProtoItem(item, user)));
+    CHECK_TRUE(wire.contains_equipped_state() && wire.contains_equipped_state_v2());
+    CHECK_EQ(wire.attribute(0).value_bytes(), "encoded");
+    CHECK_TRUE(wire.ParseFromString(dota.ProtoItem(item, user)));
+    CHECK_TRUE(!wire.has_contains_equipped_state() && !wire.has_contains_equipped_state_v2());
+    CHECK_EQ(wire.equipped_state_size(), 1);
+    CHECK_TRUE(wire.ParseFromString(portal.ProtoItem(item, user)));
+    CHECK_EQ(wire.attribute(0).value(), 0x3f800000u);
+    CHECK_TRUE(!wire.attribute(0).has_value_bytes());
+}
 
 bool StripDirectGcHeader(const std::string &payload, uint32 expected_emsg, CMsgProtoBufHeader &out_hdr, std::string &out_body) {
     if (payload.size() < sizeof(ProtoBufMsgHeader_t))
@@ -247,6 +286,30 @@ void TestConnectedPlayers7034RepeatedAndSignedLead() {
     CHECK_EQ(shape.disconnected_players[0].steam_id, kP4);
     CHECK_EQ(shape.drafts.size(), static_cast<size_t>(3));
 
+    // The first update for a newcomer already carries a draft and a hero.
+    gbe::dota::DotaLobbyState roster{};
+    roster.owner_steam_id = kP1;
+    roster.members.resize(2);
+    roster.members[0].steam_id = kP1;
+    roster.members[0].leaver_status = 1;
+    roster.members[1].steam_id = kP4;
+    roster.members[1].connected = true;
+    CHECK_TRUE(gbe::dota::match::UpdateRoster(roster, shape, kP1));
+    CHECK_TRUE(roster.owner_connected);
+    CHECK_EQ(roster.owner_slot, 1u);
+    CHECK_EQ(roster.owner_hero_id, 1u);
+    CHECK_EQ(roster.members[0].leaver_status, 0u);
+    CHECK_TRUE(!roster.members[1].connected);
+    CHECK_EQ(roster.members.size(), 4u);
+    if (roster.members.size() == 4) {
+        CHECK_EQ(roster.members[2].steam_id, kP2);
+        CHECK_EQ(roster.members[2].slot, 2u);
+        CHECK_EQ(roster.members[2].hero_id, 74u);
+        CHECK_EQ(roster.members[3].team, 1u);
+        CHECK_EQ(roster.members[3].hero_id, 138u);
+    }
+    CHECK_TRUE(!gbe::dota::match::UpdateRoster(roster, shape, kP1));
+
     std::vector<GBE_DotaLobbyMemberState> members(4);
     members[0].steam_id = kP1; members[0].team = 0u; members[0].slot = 1u; members[0].hero_id = 1u; members[0].connected = true;
     members[1].steam_id = kP2; members[1].team = 0u; members[1].slot = 2u; members[1].hero_id = 74u; members[1].connected = true;
@@ -268,6 +331,227 @@ void TestConnectedPlayers7034RepeatedAndSignedLead() {
     CHECK_EQ(parsed_resp.disconnected_players_size(), 1);
     CHECK_EQ(parsed_resp.drafts_size(), 3);
     CHECK_EQ(parsed_resp.radiant_lead(), -4250);
+}
+
+void TestLanLobbySnapshots() {
+    using namespace gbe::dota;
+    constexpr uint64 host = 76561198000000001ULL;
+    constexpr uint64 guest = host + 1;
+    constexpr uint64 peer = host + 2;
+    DotaLobbyState source{};
+    source.active = source.valid = source.lan = true;
+    source.lobby_id = 29999999999999999ULL;
+    source.generic_lobby_id = 109775241000000123ULL;
+    source.owner_steam_id = host;
+    source.owner_account_id = CSteamID(host).GetAccountID();
+    source.owner_name = "Host";
+    source.room_name = "Room";
+    source.pass_key = "room-key";
+    source.lan_host_ping_location = "ping";
+    source.allow_cheats = source.allow_spectating = source.fill_with_bots = true;
+    source.game_mode = 1;
+    source.server_region = 15;
+    source.visibility = 2;
+    source.bot_difficulty_radiant = 3;
+    source.bot_difficulty_dire = 4;
+    source.bot_radiant = UINT64_MAX;
+    source.bot_dire = 1ull << 40;
+    source.tv_port = 27020;
+    source.tv_secret_code = 1ull << 50;
+    source.owner_team = 1;
+    source.owner_slot = 3;
+    source.owner_hero_id = 74;
+    source.owner_connected = true;
+
+    Lobby room;
+    room.set_room_id(source.generic_lobby_id);
+    room.set_owner(host);
+    for (const auto &[key, value] : lan::EncodeRoom(source))
+        (*room.mutable_values())[key] = value;
+    auto add = [&](uint64 id, const char *name, uint32 team, uint32 slot, uint32 hero) {
+        auto *member = room.add_members();
+        member->set_id(id);
+        source.members.push_back({id, CSteamID(id).GetAccountID(), team, slot, hero, true, 0, name});
+        for (const auto &[key, value] : lan::EncodeMember(source.members.back()))
+            (*member->mutable_values())[key] = value;
+    };
+    add(host, "Host", 1, 3, 74);
+    add(guest, "Guest", 0, 2, 88);
+    add(peer, "Peer", GBE_kDotaTeamPlayerPool, 0, 0);
+
+    // Cross a real protobuf boundary and use the same data for discovery and refresh.
+    const auto wire = room.SerializeAsString();
+    CHECK_TRUE(room.ParseFromString(wire));
+    lan::Context ctx{guest, "Guest", false, {}};
+    DotaLobbyState lobby{};
+    CHECK_TRUE(lan::Discover(room, ctx, lobby));
+    CHECK_EQ(lobby.lobby_id, source.lobby_id);
+    CHECK_TRUE(!lan::Changes(source, lobby).any());
+    lan::SyncActions actions;
+    CHECK_TRUE(lan::Refresh(room, ctx, lobby, actions));
+    CHECK_TRUE(!lan::Changes(source, lobby).any());
+    CHECK_TRUE(!actions.publish_member && !actions.adopted_owner && !actions.suppressed_owner);
+
+    // Missing, empty, invalid, zero and case-insensitive keys have distinct semantics.
+    auto &values = *room.mutable_values();
+    values.erase(GBE_kDotaGenericLobbyPassKeyKey);
+    values[GBE_kDotaGenericLobbyServerRegionKey] = "4294967296";
+    values[GBE_kDotaGenericLobbyGameModeKey] = "3x";
+    values[GBE_kDotaGenericLobbyBotRadiantKey] = "-1";
+    CHECK_TRUE(lan::Refresh(room, ctx, lobby, actions));
+    CHECK_TRUE(!lan::Changes(source, lobby).any());
+    values[GBE_kDotaGenericLobbyPassKeyKey] = "";
+    values[GBE_kDotaGenericLobbyLanPingKey] = "";
+    values[GBE_kDotaGenericLobbyTvPortKey] = "0";
+    values[GBE_kDotaGenericLobbyTvSecretCodeKey] = "0";
+    values.erase(GBE_kDotaGenericLobbyLanKey);
+    values["GBE_DOTA_LAN"] = "0";
+    CHECK_TRUE(lan::Refresh(room, ctx, lobby, actions));
+    CHECK_TRUE(lan::Changes(source, lobby).settings);
+    CHECK_TRUE(lobby.pass_key.empty() && lobby.lan_host_ping_location.empty() && !lobby.lan);
+    CHECK_TRUE(!lobby.tv_port && !lobby.tv_secret_code);
+
+    // A guest can jump directly to selection. Delayed setup data cannot rewind it.
+    Lobby running = room;
+    auto &runtime = *running.mutable_values();
+    runtime["GBE_DOTA_LAN"] = "1";
+    runtime[GBE_kDotaGenericLobbyStateKey] = "2";
+    runtime[GBE_kDotaGenericLobbyGameStateKey] = "2";
+    runtime[GBE_kDotaGenericLobbyMatchIdKey] = "1234567890123";
+    runtime[GBE_kDotaGenericLobbyServerIdKey] = "456";
+    runtime[GBE_kDotaGenericLobbyConnectKey] = " 192.168.1.8:27015 extra ";
+    runtime[GBE_kDotaGenericLobbyGameStartTimeKey] = "123";
+    CHECK_TRUE(lan::Refresh(running, ctx, lobby, actions));
+    CHECK_TRUE(lobby.state == 2 && lobby.game_state == 2 && lobby.game_start_time == 123);
+    CHECK_TRUE(lobby.match_id == 1234567890123ULL && lobby.server_id == 456);
+    CHECK_EQ(lobby.connect, "192.168.1.8:27015");
+    auto played = lobby;
+    CHECK_TRUE(!lan::Refresh(room, ctx, lobby, actions));
+    CHECK_TRUE(!lan::Changes(played, lobby).any());
+
+    // On the host an old slot, hero or connection flag cannot undo server decisions.
+    lan::Context owner{host, "Host", true, {}};
+    auto &player = played.members.at(1);
+    player.connected = false;
+    player.leaver_status = 1;
+    player.hero_id = 32;
+    player.team = 1;
+    player.slot = 5;
+    const auto confirmed = played;
+    CHECK_TRUE(lan::Refresh(running, owner, played, actions));
+    CHECK_TRUE(!lan::Changes(confirmed, played).any());
+
+    // A generic lobby owner change during signon is not a host migration.
+    running.set_owner(guest);
+    running.mutable_members()->DeleteSubrange(0, 1);
+    CHECK_TRUE(lan::Refresh(running, ctx, played, actions));
+    CHECK_TRUE(actions.suppressed_owner && !actions.adopted_owner);
+    CHECK_EQ(played.owner_steam_id, host);
+
+    // Before launch the new owner keeps their slot, even on a second refresh.
+    lobby = source;
+    room.set_owner(guest);
+    room.mutable_members()->DeleteSubrange(0, 1);
+    CHECK_TRUE(lan::Refresh(room, ctx, lobby, actions));
+    CHECK_TRUE(actions.adopted_owner && !actions.suppressed_owner);
+    CHECK_TRUE(lobby.owner_steam_id == guest && lobby.owner_team == 0 && lobby.owner_slot == 2);
+    CHECK_EQ(lobby.owner_name, "Guest");
+    CHECK_EQ(lobby.members.size(), 3u);
+    CHECK_TRUE(!lobby.members.at(0).steam_id && lobby.members.at(1).steam_id == guest);
+    const auto transferred = lobby;
+    ctx.owns_lobby = true;
+    CHECK_TRUE(lan::Refresh(room, ctx, lobby, actions));
+    CHECK_TRUE(!actions.adopted_owner && !lan::Changes(transferred, lobby).any());
+
+    // A kick leaves an empty slot, even if it's the last slot. Reuse it on join.
+    auto kicked = transferred;
+    kicked.members.back() = {};
+    room.mutable_members()->RemoveLast();
+    CHECK_TRUE(lan::Refresh(room, ctx, kicked, actions));
+    CHECK_TRUE(kicked.members.size() == 3 && !kicked.members.back().steam_id);
+    room.add_members()->set_id(peer);
+    CHECK_TRUE(lan::Refresh(room, ctx, kicked, actions));
+    CHECK_TRUE(kicked.members.size() == 3 && kicked.members.front().steam_id == peer);
+    CHECK_TRUE(kicked.members.at(1).steam_id == guest && !kicked.members.at(2).steam_id);
+
+    room.set_room_id(source.generic_lobby_id + 1);
+    CHECK_TRUE(!lan::Refresh(room, ctx, lobby, actions));
+    room.set_room_id(source.generic_lobby_id);
+    values[GBE_kDotaGenericLobbyDotaLobbyIdKey] = "42";
+    CHECK_TRUE(!lan::Refresh(room, ctx, lobby, actions));
+    values.erase(GBE_kDotaGenericLobbyMarkerKey);
+    CHECK_TRUE(!lan::Discover(room, ctx, lobby));
+    room.set_deleted(true);
+    CHECK_TRUE(!lan::Discover(room, ctx, lobby));
+}
+
+void TestMatchProgression() {
+    using namespace gbe::dota;
+    using namespace gbe::dota::match;
+    DotaLobbyState lobby{};
+    lobby.active = true;
+    lobby.lobby_id = 11;
+    lobby.owner_steam_id = 22;
+    lobby.lan = true;
+    lobby.game_mode = 1;
+    CHECK_TRUE(CanLaunch(lobby));
+    lobby.match_id = 33;
+    lobby.game_start_time = 123;
+    BeginSetup(lobby);
+    CHECK_TRUE(!CanLaunch(lobby));
+    CHECK_TRUE(!ApplyStep(lobby, Step::Run, 22));
+    lobby.connect = "192.168.1.10:27015";
+    BeginSetup(lobby);
+    CHECK_EQ(lobby.launch_phase, GBE_kDotaLaunchPhaseSetupSynced);
+    Progression progression;
+    const auto start = Progression::Clock::time_point{};
+    GBE_Dota7034RequestShape poll{};
+    poll.has_game_state = true;
+    poll.game_state = 3;
+    auto plan = [&] { return progression.OnPlayers(lobby, poll, 22, 1, start); };
+    CHECK_TRUE(plan().empty()); // Waiting for 4511.
+    lobby.launch_4511_seen = true;
+    CHECK_TRUE((plan() == std::vector<Step>{Step::Run, Step::WaitForPlayers}));
+    for (auto step : plan())
+        CHECK_TRUE(ApplyStep(lobby, step, 22));
+    CHECK_EQ(lobby.game_state, 1u);
+    CHECK_TRUE(!ApplyStep(lobby, Step::StrategyTime, 22));
+    lobby.members.emplace_back().steam_id = 44;
+    CHECK_TRUE((plan() == std::vector<Step>{Step::WaitForPlayers}));
+    CHECK_TRUE(!ApplyStep(lobby, Step::HeroSelection, 22));
+    lobby.members[0].connected = true;
+    CHECK_TRUE((plan() == std::vector<Step>{Step::WaitForPlayers, Step::HeroSelection, Step::StrategyTime}));
+    CHECK_TRUE(ApplyStep(lobby, Step::HeroSelection, 22));
+
+    poll.game_state = 2;
+    poll.has_send_reason = true;
+    poll.send_reason = 2;
+    CHECK_TRUE(plan().empty());
+    const auto early = start + std::chrono::milliseconds(999);
+    const auto due = start + std::chrono::seconds(1);
+    CHECK_TRUE(!progression.TakeStrategyFallback(lobby, 1, early));
+    progression.OnPlayers(lobby, poll, 22, 1, early);
+    CHECK_TRUE(progression.TakeStrategyFallback(lobby, 1, due)); // A second poll doesn't extend it.
+    CHECK_TRUE(!progression.TakeStrategyFallback(lobby, 1, due));
+    plan();
+    CHECK_TRUE(!progression.TakeStrategyFallback(lobby, 2, due)); // Session changed.
+    plan();
+    poll.send_reason = 10;
+    CHECK_TRUE((plan() == std::vector<Step>{Step::StrategyTime}));
+    CHECK_TRUE(!progression.TakeStrategyFallback(lobby, 1, due)); // Explicit transition cancels timer.
+    lobby.members[0].connected = false;
+    CHECK_TRUE(!ApplyStep(lobby, Step::StrategyTime, 22));
+    lobby.members[0].connected = true;
+    CHECK_TRUE(ApplyStep(lobby, Step::StrategyTime, 22));
+    CHECK_TRUE(!ApplyStep(lobby, Step::HeroSelection, 22));
+    BeginSignout(lobby);
+    CHECK_EQ(lobby.state, 2u);
+    CHECK_EQ(lobby.game_state, 6u);
+    EnterPostGame(lobby);
+    CHECK_TRUE(!CanLaunch(lobby));
+    CHECK_TRUE(plan().empty());
+    for (auto step : {Step::Run, Step::WaitForPlayers, Step::HeroSelection, Step::StrategyTime})
+        CHECK_TRUE(!ApplyStep(lobby, step, 22));
 }
 
 void TestPracticeLobbySoBuildersInGameAndMemberEquality() {
@@ -324,7 +608,7 @@ void TestPracticeLobbySoBuildersInGameAndMemberEquality() {
     guest_m.hero_id = 1u;
     guest_m.connected = true;
     guest_m.name = "GuestPlayer";
-    lobby.members = {host_m, guest_m};
+    lobby.members = {host_m, {}, guest_m}; // A kick left the middle slot vacant.
 
     std::string obj_2015, obj_2016, obj_2004, obj_2014;
     GBE_BuildDotaPracticeLobbySOObjectData(
@@ -337,6 +621,36 @@ void TestPracticeLobbySoBuildersInGameAndMemberEquality() {
     // Verify object_2004 has broadcast_channel (field 58) and owner member (field 120) has field 16 == 1 (DISCONNECTED)
     const auto *b2004 = reinterpret_cast<const uint8 *>(obj_2004.data());
     CHECK_TRUE(GBE_FindProtoField(b2004, obj_2004.size(), 58u).found);
+    uint32 vacant = 0;
+    CHECK_TRUE(GBE_ExtractProtoFieldUint32(
+        b2004, obj_2004.size(), GBE_FindProtoField(b2004, obj_2004.size(), 123u), vacant));
+    CHECK_EQ(vacant, 1u);
+
+    // Both SO arrays must keep the same indices. A single NUL is an invalid protobuf tag.
+    auto check_slots = [&](const uint8 *data, size_t size, uint32 field) {
+        for (uint64 expected : {host_m.steam_id, uint64{0}, guest_m.steam_id}) {
+            const auto slot = GBE_FindProtoField(data, size, field);
+            CHECK_TRUE(slot.found && slot.wire_type == 2u);
+            if (!slot.found)
+                return;
+            const auto *member = data + slot.value_offset;
+            if (expected == 0) {
+                CHECK_EQ(slot.value_size, 0u);
+            } else {
+                uint64 id = 0;
+                CHECK_TRUE(GBE_ExtractProtoFieldUint64(
+                    member, slot.value_size, GBE_FindProtoField(member, slot.value_size, 1u), id));
+                CHECK_EQ(id, expected);
+            }
+            const size_t consumed = slot.value_offset + slot.value_size;
+            data += consumed;
+            size -= consumed;
+        }
+        CHECK_TRUE(!GBE_FindProtoField(data, size, field).found);
+    };
+    check_slots(b2004, obj_2004.size(), 120u);
+    check_slots(b2016, obj_2016.size(), 1u);
+
     std::string first_member_2004;
     CHECK_TRUE(GBE_ExtractProtoFieldBytes(
         b2004, obj_2004.size(), GBE_FindProtoField(b2004, obj_2004.size(), 120u), first_member_2004));
@@ -514,8 +828,12 @@ void TestPacketRecorderAppIdIsolationWithProtobuf() {
 } // namespace
 
 int main() {
+    TestPracticeRoomOperations();
+    TestItemWireFormats();
     TestWrappedWelcomeHandshakeAndVariableWidthVersions();
     TestConnectedPlayers7034RepeatedAndSignedLead();
+    TestLanLobbySnapshots();
+    TestMatchProgression();
     TestPracticeLobbySoBuildersInGameAndMemberEquality();
     TestLaunchCacheTemplateUnwrapOrderAndEconItemAccountPatch();
     TestPacketRecorderAppIdIsolationWithProtobuf();

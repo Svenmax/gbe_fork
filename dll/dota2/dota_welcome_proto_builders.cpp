@@ -443,7 +443,7 @@ bool GBE_PushDotaPlayerEquippedItemsCacheToGC(
     if (unsubscribe_first) {
         std::string unsub_message;
         GBE_BuildDotaSOOwnerCacheUnsubscribedPayload(1u, player_steam64, unsub_message);
-        target_gc->push_incoming_message(GBE_kDotaCacheUnsubscribed | GBE_kProtoMask, unsub_message);
+        target_gc->push_incoming_immediate(GBE_kDotaCacheUnsubscribed | GBE_kProtoMask, unsub_message);
         GBE_GC_DebugLog(
             "GC_DOTA_DIRECT",
             "pushed player CacheUnsubscribed to target GC: steam64=%llu reason=%s message_size=%zu",
@@ -469,7 +469,7 @@ bool GBE_PushDotaPlayerEquippedItemsCacheToGC(
 
     std::string cache_message;
     GBE_BuildDotaZeroHeaderPayload(GBE_kDotaCacheSubscribed, cache_msg.SerializeAsString(), cache_message);
-    target_gc->push_incoming_message(GBE_kDotaCacheSubscribed | GBE_kProtoMask, cache_message);
+    target_gc->push_incoming_immediate(GBE_kDotaCacheSubscribed | GBE_kProtoMask, cache_message);
 
     GBE_GC_DebugLog(
         "GC_DOTA_DIRECT",
@@ -545,7 +545,7 @@ bool GBE_PushDotaHeroEquippedItemUpdatesToGC(
 
     std::string update_message;
     GBE_BuildDotaZeroHeaderPayload(GBE_kDotaPracticeLobbyDetailsUpdate, update_msg.SerializeAsString(), update_message);
-    target_gc->push_incoming_message(GBE_kDotaPracticeLobbyDetailsUpdate | GBE_kProtoMask, update_message);
+    target_gc->push_incoming_immediate(GBE_kDotaPracticeLobbyDetailsUpdate | GBE_kProtoMask, update_message);
 
     GBE_GC_DebugLog(
         "GC_DOTA_DIRECT",

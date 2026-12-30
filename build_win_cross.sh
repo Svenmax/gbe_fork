@@ -27,6 +27,7 @@ Other targets:
   steamclient_experimental -> build/win/msvc/<cfg>/steamclient_experimental/steamclient64.dll
   test_gc_refactor         -> build/win/msvc/<cfg>/tests/gc_refactor/test_gc_refactor_x64.exe
   test_gc_proto            -> build/win/msvc/<cfg>/tests/gc_refactor/test_gc_proto_x64.exe
+  test_gc_integration      -> build/win/msvc/<cfg>/tests/gc_refactor/test_gc_integration_x64.exe
 EOF
 }
 

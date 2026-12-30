@@ -2,12 +2,20 @@ name: "Build emu (Linux)"
 
 on:
   workflow_call:
-    # needed since it allows this to become a reusable workflow
+    inputs:
+      gc_only:
+        description: "Build just the x64 release API and GC protocol tests for pull requests"
+        type: boolean
+        default: false
+      stability:
+        description: "Run full API memory checks and repeated isolated LAN tests"
+        type: boolean
+        default: false
   workflow_dispatch:
     # allows manual trigger
 
 permissions:
-  contents: "write"
+  contents: "read"
 
 env:
   PREMAKE_ACTION: "gmake"
@@ -31,28 +39,14 @@ jobs:
     needs: ["deps"]
     runs-on: "ubuntu-24.04"
     if: ${{ !cancelled() }}
-    continue-on-error: ${{ !startsWith(matrix.prj, 'test_gc_') }}
+    continue-on-error: ${{ !startsWith(matrix.prj, 'test_gc_') && !(matrix.prj == 'api_regular' && matrix.cfg == 'release' && matrix.arch == 'x64') }}
 
     strategy:
       fail-fast: false
       matrix:
-        prj: [
-            # regular api
-            "api_regular",
-            "steamclient_regular",
-            # api + client (experimental)
-            "api_experimental",
-            "steamclient_experimental",
-            # tools
-            "tool_lobby_connect",
-            "tool_generate_interfaces",
-            # tests
-            "test_gamepad_linux",
-            "test_gc_refactor",
-            "test_gc_proto",
-          ]
-        arch: ["x64", "x86"]
-        cfg: ["debug", "release"]
+        prj: ${{ fromJSON(inputs.gc_only && '["api_regular","test_gc_proto"]' || '["api_regular","steamclient_regular","api_experimental","steamclient_experimental","tool_lobby_connect","tool_generate_interfaces","test_gamepad_linux","test_gc_refactor","test_gc_proto"]') }}
+        arch: ${{ fromJSON(inputs.gc_only && '["x64"]' || '["x64","x86"]') }}
+        cfg: ${{ fromJSON(inputs.gc_only && '["release"]' || '["debug","release"]') }}
         exclude:
           - prj: test_gc_refactor
             arch: x86
@@ -107,7 +101,7 @@ jobs:
           sudo dpkg --add-architecture i386
           sudo apt update -y
           sudo apt install -y coreutils # echo, printf, etc...
-          sudo apt install -y build-essential
+          sudo apt install -y build-essential libasound2t64 libasound2t64:i386
           sudo apt install -y gcc-multilib # needed for 32-bit builds
           sudo apt install -y g++-multilib
           # sudo apt install -y clang
@@ -134,8 +128,29 @@ jobs:
         run: |
           ./build/linux/${{ env.PREMAKE_ACTION }}/${{ matrix.cfg }}/tests/gc_refactor/${{ matrix.prj }}_${{ matrix.arch }}
 
+      - name: "Check shared library and run GC lifecycle and LAN tests"
+        if: ${{ matrix.prj == 'api_regular' && matrix.cfg == 'release' && matrix.arch == 'x64' }}
+        shell: bash
+        run: |
+          bash tests/gc_refactor/check_gc_exports.sh build/linux/gmake/release/regular/x64/libsteam_api.so
+          ldd -r build/linux/gmake/release/regular/x64/libsteam_api.so 2>&1 | tee "$RUNNER_TEMP/steam-api-ldd.log"
+          if grep -E 'undefined symbol|not found' "$RUNNER_TEMP/steam-api-ldd.log"; then exit 1; fi
+          bash tests/gc_refactor/run_gc_integration.sh --library build/linux/gmake/release/regular/x64/libsteam_api.so
+          bash tests/gc_refactor/run_gc_integration.sh
+          bash tests/gc_refactor/run_gc_integration.sh --lan
+
+      - name: "Full API ASan, UBSan and repeated LAN tests"
+        if: ${{ inputs.stability && matrix.prj == 'api_regular' && matrix.cfg == 'release' && matrix.arch == 'x64' }}
+        shell: bash
+        env:
+          JOBS: 2
+        run: |
+          bash tests/gc_refactor/run_gc_integration.sh --sanitize
+          LAN_ROUNDS=5 bash tests/gc_refactor/run_gc_integration.sh --sanitize --lan
+
       # upload artifact/package to github Actions
       - name: "Upload target package"
+        if: ${{ !inputs.gc_only }}
         uses: actions/upload-artifact@v7
         with:
           name: "emu-linux-${{ matrix.prj }}-${{ matrix.cfg }}-${{ matrix.arch }}-${{ github.sha }}"

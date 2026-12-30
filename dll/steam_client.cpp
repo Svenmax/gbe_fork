@@ -218,6 +218,7 @@ Steam_Client::~Steam_Client()
     DEL_INST(steam_gameserver_networking_messages);
     DEL_INST(steam_gameserver_game_coordinator);
     DEL_INST(steam_masterserver_updater);
+    DEL_INST(steam_gameserver_user);
     DEL_INST(steam_gameserver);
     DEL_INST(steam_gameserver_gamestats);
     DEL_INST(steam_gameserver_items);
@@ -270,6 +271,12 @@ Steam_Client::~Steam_Client()
 
     DEL_INST(run_every_runcb);
     DEL_INST(network);
+
+    // create_localstorage_settings transfers ownership to the client. All
+    // services that borrow these objects must have been shut down first.
+    DEL_INST(settings_server);
+    DEL_INST(settings_client);
+    DEL_INST(local_storage);
 
     #undef DEL_INST
 }

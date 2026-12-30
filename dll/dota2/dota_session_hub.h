@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 struct GBE_DotaReconnectContext;
@@ -62,9 +63,10 @@ struct DotaPostGameChannelState {
 // structured `[LOBBY_FSM]` transition logs.
 class DotaSessionHub {
 public:
-    DotaLobbyState shared_lobby() const { return SnapshotLobby(); }
-    DotaLobbyState SnapshotLobby() const;
+    DotaLobbyState SnapshotLobby(uint64 *revision = nullptr) const;
     uint64 lobby_revision() const noexcept;
+    // Changes on session boundaries, not ordinary member/metadata updates.
+    uint64 session_generation() const noexcept;
     bool FillReconnectContext(GBE_DotaReconnectContext *out) const noexcept;
 
     // Atomically mutates the single authoritative in-process DotaLobbyState under lock,
@@ -77,14 +79,28 @@ public:
         const void *gc_inst,
         Fn &&mutator,
         bool allow_client_override = false) {
+        auto updated = TryMutateLobby(reason, is_server, gc_inst, [&](DotaLobbyState &next) {
+            std::forward<Fn>(mutator)(next);
+            return true;
+        }, allow_client_override);
+        return std::move(*updated);
+    }
+
+    // A false result discards the candidate without incrementing the revision or publishing KV.
+    template <typename Fn>
+    std::optional<DotaLobbyState> TryMutateLobby(
+        const char *reason,
+        bool is_server,
+        const void *gc_inst,
+        Fn &&mutator,
+        bool allow_client_override = false) {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
-        const DotaLobbyState prev = shared_lobby_;
-        DotaLobbyState next = prev;
-        std::forward<Fn>(mutator)(next);
-        if (next.active && next.lobby_id != 0) {
+        DotaLobbyState next = shared_lobby_;
+        if (!std::forward<Fn>(mutator)(next))
+            return std::nullopt;
+        if (next.active && next.lobby_id != 0)
             next.valid = true;
-        }
-        CommitLobbyLocked(prev, std::move(next), reason, is_server, gc_inst, allow_client_override);
+        CommitLobbyLocked(std::move(next), reason, is_server, gc_inst, allow_client_override);
         return shared_lobby_;
     }
 
@@ -123,20 +139,6 @@ public:
         const void *gc_inst = nullptr) noexcept;
     uint64 suppressed_abandon_lobby_id() const noexcept;
 
-    // Deferred Normal Signout (`7004 -> 7005 -> 26 POSTGAME -> 25 CacheUnsubscribed`) lifecycle
-    void ArmNormalSignoutAfter25(
-        uint64 lobby_id,
-        const char *reason,
-        bool is_server = false,
-        const void *gc_inst = nullptr);
-    bool IsNormalSignoutPendingAfter25() const noexcept;
-    bool ConsumeNormalSignoutAfter25(
-        uint64 *out_lobby_id,
-        const char *reason,
-        bool is_server = false,
-        const void *gc_inst = nullptr);
-    void ClearNormalSignoutAfter25() noexcept;
-
     // Post-signout chat channel state (bridges Server GC 25 finalize -> Client GC 7272 close)
     void SetPostGameChannel(const DotaPostGameChannelState &state) noexcept;
     DotaPostGameChannelState GetPostGameChannel() const;
@@ -151,7 +153,6 @@ public:
     uint32 known_server_private_ip() const noexcept;
     void RecordVerifiedRemoteConnectIp(uint32 host_order_ip) noexcept;
     uint32 verified_remote_connect_ip() const noexcept;
-    void RecordVerifiedPeerServerIp(uint32 host_order_ip) noexcept;
     uint32 verified_peer_server_ip() const noexcept;
 
     // Monotonic SO cache version & once-per-match equipped broadcast tracker
@@ -165,18 +166,18 @@ public:
     void MarkHostPreGameEquipPushed(uint64 lobby_id, uint64 owner_steam_id, uint32 hero_id) noexcept;
     bool HasRefreshedHostLocalWearables(uint64 lobby_id, uint64 owner_steam_id, uint32 hero_id) const noexcept;
     void MarkHostLocalWearablesRefreshed(uint64 lobby_id, uint64 owner_steam_id, uint32 hero_id) noexcept;
-    void ClearHostLocalWearablesRefreshed() noexcept;
     void ClearHostWearableOneShots() noexcept;
 
     // Thread-safe VPK schema & loot list caches (initialized once under vpk_mutex_, immutable thereafter)
     const VpkItemSchemaCache &EnsureVpkSchemaLoaded();
     const GBE_DotaLootListData &GetVpkLootData();
 
+    // Called when the owning Steam client is destroyed, never on a single GC restart.
+    void ResetSession() noexcept;
     void ResetAllForTests() noexcept;
 
 private:
     void CommitLobbyLocked(
-        const DotaLobbyState &prev,
         DotaLobbyState &&next,
         const char *reason,
         bool is_server,
@@ -187,8 +188,7 @@ private:
     DotaLobbyState shared_lobby_{};
     uint64 lobby_revision_{0};
     uint64 suppressed_abandon_lobby_id_{0};
-    bool pending_normal_signout_after_25_{false};
-    uint64 pending_normal_signout_lobby_id_{0};
+    uint64 session_generation_{0};
     DotaPostGameChannelState postgame_channel_{};
     GBE_DotaServerHelloContext last_server_hello_{};
     uint32 known_server_private_ip_{0};

@@ -237,6 +237,7 @@ add_executable(test_gc_refactor
     "${GBE_ROOT}/dll/diag/gbe_diag_log.cpp"
     "${GBE_ROOT}/dll/diag/gc_packet_recorder.cpp"
     "${GBE_ROOT}/dll/gc_common/gc_wire_envelope.cpp"
+    "${GBE_ROOT}/dll/gc_common/gc_message_queue.cpp"
     "${GBE_ROOT}/dll/gc_common/vpk_vdf_reader.cpp"
     "${GBE_ROOT}/dll/dota2/econ_unlock_items.cpp"
     "${GBE_ROOT}/dll/dota2/dota_session_hub.cpp"
@@ -256,10 +257,14 @@ target_link_libraries(test_gc_refactor PRIVATE psapi.lib kernel32.lib)
 add_executable(test_gc_proto
     "${GBE_ROOT}/dll/diag/gbe_diag_log.cpp"
     "${GBE_ROOT}/dll/diag/gc_packet_recorder.cpp"
+    "${GBE_ROOT}/dll/gc_common/gc_item_codec.cpp"
     "${GBE_ROOT}/dll/gc_common/gc_wire_envelope.cpp"
     "${GBE_ROOT}/dll/gc_common/vpk_vdf_reader.cpp"
     "${GBE_ROOT}/dll/dota2/econ_unlock_items.cpp"
     "${GBE_ROOT}/dll/dota2/dota_session_hub.cpp"
+    "${GBE_ROOT}/dll/dota2/dota_match_state.cpp"
+    "${GBE_ROOT}/dll/dota2/dota_lobby_kv.cpp"
+    "${GBE_ROOT}/dll/dota2/dota_lobby_service.cpp"
     "${GBE_ROOT}/dll/dota2/dota_capture_templates.cpp"
     "${GBE_ROOT}/dll/dota2/dota_proto_wire_patchers.cpp"
     "${GBE_ROOT}/dll/dota2/dota_lobby_so_builders.cpp"
@@ -274,3 +279,19 @@ set_target_properties(test_gc_proto PROPERTIES
 target_include_directories(test_gc_proto PRIVATE ${GBE_COMMON_INCLUDES})
 target_compile_definitions(test_gc_proto PRIVATE ${GBE_COMMON_DEFINES})
 target_link_libraries(test_gc_proto PRIVATE ${GBE_PROTO_ABSL_LIBS} psapi.lib ws2_32.lib advapi32.lib bcrypt.lib dbghelp.lib kernel32.lib)
+
+# Exercise the exact regular client/server objects with networking disabled.
+# The runner supplies an isolated steam_settings folder and AppID.
+add_executable(test_gc_integration EXCLUDE_FROM_ALL
+    "${GBE_ROOT}/tests/gc_refactor/test_gc_integration.cpp"
+    $<TARGET_OBJECTS:api_regular>
+    $<TARGET_OBJECTS:gbe_proto_objs>
+)
+set_target_properties(test_gc_integration PROPERTIES
+    OUTPUT_NAME "test_gc_integration_x64"
+    RUNTIME_OUTPUT_DIRECTORY "${GBE_ROOT}/build/win/msvc/$<LOWER_CASE:$<CONFIG>>/tests/gc_refactor"
+)
+target_include_directories(test_gc_integration PRIVATE ${GBE_COMMON_INCLUDES})
+target_compile_definitions(test_gc_integration PRIVATE ${GBE_COMMON_DEFINES})
+target_link_libraries(test_gc_integration PRIVATE ${GBE_DEPS_STATIC_LIBS} ${GBE_WIN_SYS_LIBS})
+target_link_options(test_gc_integration PRIVATE /DELAYLOAD:XINPUT9_1_0.dll)

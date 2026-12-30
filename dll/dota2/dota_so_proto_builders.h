@@ -75,11 +75,6 @@ bool GBE_DotaLobbyMembersEqual(
     const std::vector<GBE_DotaLobbyMemberState> &left,
     const std::vector<GBE_DotaLobbyMemberState> &right);
 bool GBE_DotaLobbyMembersContainSteamId(const std::vector<GBE_DotaLobbyMemberState> &members, uint64 steam_id);
-void GBE_PreserveDotaLobbyOwnerTransferSlots(
-    std::vector<GBE_DotaLobbyMemberState> &members,
-    const std::vector<GBE_DotaLobbyMemberState> &previous_members,
-    uint64 previous_owner_steam_id,
-    uint64 new_owner_steam_id);
 void GBE_UpsertDotaLobbyMember(std::vector<GBE_DotaLobbyMemberState> &members, const GBE_DotaLobbyMemberState &member);
 bool GBE_IsDotaDireTeam(uint32 team);
 
@@ -235,14 +230,8 @@ bool GBE_BuildDota7034ConnectedPlayersResponsePayload(
     std::string &message);
 bool GBE_BuildDotaJoinChatChannelResponsePayload(
     uint64 steam_id,
-    uint64 generic_lobby_id,
-    uint64 channel_id,
-    const std::string &channel_name,
     const std::string &player_name,
-    const std::vector<GBE_DotaLobbyMemberState> &channel_members,
-    uint64 owner_steam_id,
-    const std::string &owner_name,
-    uint32 channel_type,
+    const gbe::dota::DotaLobbyState &lobby,
     std::string &message);
 bool GBE_BuildDotaPostGameJoinChatChannelResponsePayload(
     uint64 steam_id,

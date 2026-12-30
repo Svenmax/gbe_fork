@@ -473,6 +473,27 @@ local common_link_linux = {
 -- add deps to linux
 table_append(common_link_linux, deps_link)
 
+-- A static PortAudio built with ALSA needs the shared runtime on the final
+-- link line. The detected backends can differ between the two architectures.
+local function link_linux_deps()
+    filter { "system:linux" }
+        links { common_link_linux }
+    if os.target() == "linux" then
+        for arch, bits in pairs({ x64 = "64", x86 = "32" }) do
+            local pc = io.open(path.join(deps_dir, "portaudio/install" .. bits .. "/lib/pkgconfig/portaudio-2.0.pc"))
+            if pc then
+                local alsa = pc:read("*a"):find("PA_USE_ALSA=1", 1, true)
+                pc:close()
+                if alsa then
+                    filter { "system:linux", "platforms:" .. arch }
+                        links { ":libasound.so.2" }
+                end
+            end
+        end
+    end
+    filter {}
+end
+
 -- overlay libs
 local overlay_link = {
     "ingame_overlay",
@@ -855,10 +876,9 @@ project "api_regular"
         }
 
     -- Linux libs to link
-    filter { "system:not windows", }
-        links {
-            common_link_linux,
-        }
+    link_linux_deps()
+    filter { "system:linux" }
+        linkoptions { "-Wl,-z,defs" }
 
 
     -- libs search dir
@@ -977,11 +997,9 @@ project "api_experimental"
         }
 
     -- Linux libs to link
+    link_linux_deps()
     filter { "system:not windows", }
-        links {
-            common_link_linux,
-            "X11"
-        }
+        links { "X11" }
 
 
     -- libs search dir
@@ -1110,10 +1128,7 @@ project "steamclient_experimental"
         }
 
     -- Linux libs to link
-    filter { "system:not windows", }
-        links {
-            common_link_linux,
-        }
+    link_linux_deps()
 
 
     -- libs search dir
@@ -1203,10 +1218,7 @@ project "tool_lobby_connect"
         }
 
     -- Linux libs to link
-    filter { "system:not windows", }
-        links {
-            common_link_linux,
-        }
+    link_linux_deps()
 
 
     -- libs search dir
@@ -1323,6 +1335,34 @@ project "lib_game_overlay_renderer"
 -- End lib_game_overlay_renderer
 
 
+-- Native Windows CI builds the integration binary from the same regular sources.
+-- Linux and the Windows cross-build already reuse the production object files.
+if os.target() == "windows" then
+    project "test_gc_integration"
+        kind "ConsoleApp"
+        location "%{wks.location}/%{prj.name}"
+        targetdir(path.join(build_dir, os_iden, _ACTION, "%{cfg.buildcfg}/tests/gc_refactor"))
+        targetname "test_gc_integration_%{cfg.platform}"
+        files { common_files, "tests/gc_refactor/test_gc_integration.cpp" }
+        removefiles { detours_files, "dll/wrap.cpp" }
+        links { common_link_win }
+        filter { "platforms:x64" }
+            includedirs { x64_deps_include }
+            libdirs { x64_deps_libdir }
+        filter { "platforms:x86" }
+            includedirs { x32_deps_include }
+            libdirs { x32_deps_libdir }
+        filter {}
+
+    project "test_gc_library"
+        kind "ConsoleApp"
+        location "%{wks.location}/%{prj.name}"
+        targetdir(path.join(build_dir, os_iden, _ACTION, "%{cfg.buildcfg}/tests/gc_refactor"))
+        targetname "test_gc_library_%{cfg.platform}"
+        includedirs { "sdk" }
+        files { "tests/gc_refactor/test_gc_library.cpp" }
+end
+
 -- Project test_gc_refactor
 ---------
 project "test_gc_refactor"
@@ -1345,6 +1385,7 @@ project "test_gc_refactor"
         "dll/diag/gc_packet_recorder.cpp",
         "dll/diag/gc_packet_recorder.h",
         "dll/gc_common/gc_wire_envelope.cpp",
+        "dll/gc_common/gc_message_queue.cpp",
         "dll/gc_common/gc_wire_envelope.h",
         "dll/gc_common/gc_message_router.h",
         "dll/gc_common/vpk_vdf_reader.cpp",
@@ -1391,10 +1432,16 @@ project "test_gc_proto"
         "proto_gen/" .. os_iden .. "/csgo/*.pb.cc",
         "dll/diag/gbe_diag_log.cpp",
         "dll/diag/gc_packet_recorder.cpp",
+        "dll/gc_common/gc_item_codec.cpp",
         "dll/gc_common/gc_wire_envelope.cpp",
         "dll/gc_common/vpk_vdf_reader.cpp",
         "dll/dota2/econ_unlock_items.cpp",
         "dll/dota2/dota_session_hub.cpp",
+        "dll/dota2/dota_match_state.cpp",
+        "dll/dota2/dota_match_state.h",
+        "dll/dota2/dota_lobby_kv.cpp",
+        "dll/dota2/dota_lobby_service.cpp",
+        "dll/dota2/dota_lobby_kv.h",
         "dll/dota2/dota_capture_templates.cpp",
         "dll/dota2/dota_proto_wire_patchers.cpp",
         "dll/dota2/dota_lobby_so_builders.cpp",
@@ -1722,9 +1769,7 @@ project "steamclient_regular"
     -- libs to link
     ---------
     filter {} -- reset the filter and remove all active keywords
-    links { -- added to all filters, later defines will be appended
-        common_link_linux,
-    }
+    link_linux_deps()
 
     -- libs search dir
     ---------

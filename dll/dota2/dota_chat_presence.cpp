@@ -54,17 +54,7 @@ bool DotaGcCoordinator::HandleJoinChatChannelRequest(
         lobby_snapshot = CurrentLobby();
 
     std::string response_7010;
-    if (!GBE_BuildDotaJoinChatChannelResponsePayload(
-            LocalSteamId64(),
-            lobby_snapshot.generic_lobby_id,
-            lobby_snapshot.chat_channel_id,
-            lobby_snapshot.chat_channel_name,
-            LocalPlayerName(),
-            lobby_snapshot.members,
-            lobby_snapshot.owner_steam_id,
-            lobby_snapshot.owner_name,
-            lobby_snapshot.chat_channel_type,
-            response_7010)) {
+    if (!GBE_BuildDotaJoinChatChannelResponsePayload(LocalSteamId64(), LocalPlayerName(), lobby_snapshot, response_7010)) {
         GBE_GC_DebugLog("GC_DOTA_LOBBY", "[LOBBY] Failed building 7010 payload for LobbyID=%llu",
                         static_cast<unsigned long long>(lobby_snapshot.lobby_id));
         return true;
@@ -379,8 +369,6 @@ bool DotaGcCoordinator::HandleLeaveChatChannelRequest(
     }
 
     if (leaving_non_current_channel_during_abandon) {
-        pending_abandon_finalize_after_7014_ = true;
-        pending_abandon_finalize_lobby_id_ = lobby_id;
         GBE_GC_DebugLog(
             "GC_DOTA_LOBBY",
             "[LOBBY] Handling pre-postgame 7272 during abandon teardown (replying 7014, reset after retrieval). request_channel=%llu current_postgame_channel=%llu pre_postgame_channel=%llu matched_pre=%u lobby_id=%llu",
@@ -398,7 +386,13 @@ bool DotaGcCoordinator::HandleLeaveChatChannelRequest(
         return true;
     }
 
-    if (!SendGcPacket(delivery, GBE_kDotaOtherLeftChannel, response_7014))
+    std::function<void()> on_retrieved;
+    if (leaving_non_current_channel_during_abandon) {
+        on_retrieved = [this, lobby_id] {
+            FinalizeAbandonAfterOtherLeftChannel(lobby_id, "7014_pre_postgame_retrieved");
+        };
+    }
+    if (!SendGcPacket(delivery, GBE_kDotaOtherLeftChannel, response_7014, std::move(on_retrieved)))
         return true;
 
     if (leaving_postgame_channel) {
@@ -730,7 +724,7 @@ void DotaGcCoordinator::MaybeQueuePracticeLobbyDirectConnectCallback(const char 
         return;
 
     const uint64 local_steam_id = LocalSteamId64();
-    const uint64 owner_steam_id = lobby.owner_steam_id != 0 ? lobby.owner_steam_id : GetLobbyOwnerSteamId();
+    const uint64 owner_steam_id = GetLobbyOwnerSteamId(lobby);
     if (local_steam_id != 0ull && owner_steam_id != 0ull && local_steam_id == owner_steam_id) {
         GBE_GC_DebugLog(
             "GC_DOTA_SYNC",

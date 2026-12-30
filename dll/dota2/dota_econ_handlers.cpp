@@ -777,7 +777,7 @@ bool DotaGcCoordinator::HandleEquipItemsRequest(const gc::GcDecodedPacket &packe
             if (equipped_snapshot.empty()) {
                 std::string unsub_message;
                 GBE_BuildDotaSOOwnerCacheUnsubscribedPayload(1u, player_steam64, unsub_message);
-                server_dota->host().push_incoming_message(GBE_kDotaCacheUnsubscribed | GBE_kProtoMask, unsub_message);
+                server_dota->host().push_incoming_immediate(GBE_kDotaCacheUnsubscribed | GBE_kProtoMask, unsub_message);
             } else {
                 GBE_PushDotaPlayerEquippedItemsCacheToGC(
                     &server_dota->host(), player_steam_id, equipped_snapshot, true, "equip_forward_host_resubscribe_server");
@@ -807,7 +807,7 @@ bool DotaGcCoordinator::HandleEquipItemsRequest(const gc::GcDecodedPacket &packe
                     std::string server_update_payload;
                     GBE_BuildDotaZeroHeaderPayload(26u, server_update_msg.SerializeAsString(), server_update_payload);
                     server_update26_size = server_update_payload.size();
-                    server_dota->host().push_incoming_message(26u | GBE_kProtoMask, server_update_payload);
+                    server_dota->host().push_incoming_immediate(26u | GBE_kProtoMask, server_update_payload);
                 }
             }
 
@@ -827,7 +827,7 @@ bool DotaGcCoordinator::HandleEquipItemsRequest(const gc::GcDecodedPacket &packe
         }
 
         if (!forwarded_to_local_server) {
-            BroadcastEquippedItemsToGameservers("2569_equip_items", lobby.match_id);
+            BroadcastEquippedItemsToGameservers("2569_equip_items", lobby.match_id, /*send_empty=*/true);
         }
     }
 

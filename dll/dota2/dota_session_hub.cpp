@@ -141,14 +141,21 @@ DotaSessionHub &GetDotaSessionHub() noexcept {
     return s_hub;
 }
 
-DotaLobbyState DotaSessionHub::SnapshotLobby() const {
+DotaLobbyState DotaSessionHub::SnapshotLobby(uint64 *revision) const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (revision)
+        *revision = lobby_revision_;
     return shared_lobby_;
 }
 
 uint64 DotaSessionHub::lobby_revision() const noexcept {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     return lobby_revision_;
+}
+
+uint64 DotaSessionHub::session_generation() const noexcept {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return session_generation_;
 }
 
 bool DotaSessionHub::FillReconnectContext(GBE_DotaReconnectContext *out) const noexcept {
@@ -178,13 +185,12 @@ bool DotaSessionHub::FillReconnectContext(GBE_DotaReconnectContext *out) const n
 }
 
 void DotaSessionHub::CommitLobbyLocked(
-    const DotaLobbyState &prev,
-    DotaLobbyState &&candidate,
+    DotaLobbyState &&next,
     const char *reason,
     bool is_server,
     const void *gc_inst,
     bool allow_client_override) {
-    DotaLobbyState next = std::move(candidate);
+    const DotaLobbyState &prev = shared_lobby_;
 
     // Preserve monotonic state/game_state/server_id when Client GC updates onto the same active lobby.
     if (!is_server && !allow_client_override && prev.valid && prev.lobby_id != 0 && prev.lobby_id == next.lobby_id) {
@@ -245,6 +251,13 @@ void DotaSessionHub::CommitLobbyLocked(
         prev.server_id != next.server_id ||
         prev.connect != next.connect;
 
+    if (prev.active != next.active || prev.lobby_id != next.lobby_id || prev.match_id != next.match_id ||
+        prev.abandon_postgame_active != next.abandon_postgame_active ||
+        (next.abandon_postgame_active && next.chat_channel_id && prev.chat_channel_id != next.chat_channel_id))
+        ++session_generation_;
+
+    // Move the old state only after all potentially allocating merges have succeeded.
+    const DotaLobbyState previous = std::move(shared_lobby_);
     shared_lobby_ = std::move(next);
     if (shared_lobby_.valid && shared_lobby_.active && shared_lobby_.state == 2u &&
         HasConnectedRemoteLobbyMember(shared_lobby_)) {
@@ -266,17 +279,17 @@ void DotaSessionHub::CommitLobbyLocked(
             gc_inst,
             "LOBBY_FSM",
             "transition lobby=%llu->%llu active:%u->%u state:%u->%u game_state:%u->%u phase:%s->%s server:0x%llx->0x%llx connect='%s' rev=%llu reason=%s",
-            static_cast<unsigned long long>(prev.lobby_id),
+            static_cast<unsigned long long>(previous.lobby_id),
             static_cast<unsigned long long>(shared_lobby_.lobby_id),
-            prev.active ? 1u : 0u,
+            previous.active ? 1u : 0u,
             shared_lobby_.active ? 1u : 0u,
-            prev.state,
+            previous.state,
             shared_lobby_.state,
-            prev.game_state,
+            previous.game_state,
             shared_lobby_.game_state,
-            GBE_DescribeDotaLaunchPhase(prev.launch_phase),
+            GBE_DescribeDotaLaunchPhase(previous.launch_phase),
             GBE_DescribeDotaLaunchPhase(shared_lobby_.launch_phase),
-            static_cast<unsigned long long>(prev.server_id),
+            static_cast<unsigned long long>(previous.server_id),
             static_cast<unsigned long long>(shared_lobby_.server_id),
             shared_lobby_.connect.c_str(),
             static_cast<unsigned long long>(lobby_revision_),
@@ -290,7 +303,7 @@ void DotaSessionHub::PublishSharedLobby(
     bool is_server,
     const void *gc_inst) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    const DotaLobbyState prev = shared_lobby_;
+    const DotaLobbyState &prev = shared_lobby_;
     DotaLobbyState next = candidate;
     next.valid = true;
     // Note: in PublishSharedLobby, if `next.match_id == 0` (e.g. unit test setting server_id directly),
@@ -299,7 +312,7 @@ void DotaSessionHub::PublishSharedLobby(
         if (next.server_id == 0 && prev.server_id != 0)
             next.server_id = prev.server_id;
     }
-    CommitLobbyLocked(prev, std::move(next), reason, is_server, gc_inst, false);
+    CommitLobbyLocked(std::move(next), reason, is_server, gc_inst, false);
 }
 
 void DotaSessionHub::UpdateSharedLobbyEndpoint(
@@ -359,6 +372,7 @@ void DotaSessionHub::ResetSharedLobby(
             reason ? reason : "unknown");
     }
     shared_lobby_ = DotaLobbyState{};
+    ++session_generation_;
     ++lobby_revision_;
     ClearHostWearableOneShots();
     last_equip_modified_hero_id_ = 0;
@@ -412,59 +426,6 @@ void DotaSessionHub::ClearAbandonedLobbySuppression(
 uint64 DotaSessionHub::suppressed_abandon_lobby_id() const noexcept {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     return suppressed_abandon_lobby_id_;
-}
-
-void DotaSessionHub::ArmNormalSignoutAfter25(
-    uint64 lobby_id,
-    const char *reason,
-    bool is_server,
-    const void *gc_inst) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    pending_normal_signout_after_25_ = true;
-    pending_normal_signout_lobby_id_ = lobby_id;
-    GBE_DIAG_INST(
-        ::gbe::diag::Level::Info,
-        RoleLabel(is_server),
-        gc_inst,
-        "LOBBY_FSM",
-        "arm_normal_signout_after_25 lobby=%llu reason=%s",
-        static_cast<unsigned long long>(lobby_id),
-        reason ? reason : "unknown");
-}
-
-bool DotaSessionHub::IsNormalSignoutPendingAfter25() const noexcept {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    return pending_normal_signout_after_25_;
-}
-
-bool DotaSessionHub::ConsumeNormalSignoutAfter25(
-    uint64 *out_lobby_id,
-    const char *reason,
-    bool is_server,
-    const void *gc_inst) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (!pending_normal_signout_after_25_)
-        return false;
-    const uint64 lid = pending_normal_signout_lobby_id_;
-    pending_normal_signout_after_25_ = false;
-    pending_normal_signout_lobby_id_ = 0;
-    if (out_lobby_id)
-        *out_lobby_id = lid;
-    GBE_DIAG_INST(
-        ::gbe::diag::Level::Info,
-        RoleLabel(is_server),
-        gc_inst,
-        "LOBBY_FSM",
-        "consume_normal_signout_after_25 lobby=%llu reason=%s",
-        static_cast<unsigned long long>(lid),
-        reason ? reason : "unknown");
-    return true;
-}
-
-void DotaSessionHub::ClearNormalSignoutAfter25() noexcept {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    pending_normal_signout_after_25_ = false;
-    pending_normal_signout_lobby_id_ = 0;
 }
 
 void DotaSessionHub::SetPostGameChannel(const DotaPostGameChannelState &state) noexcept {
@@ -564,13 +525,6 @@ uint32 DotaSessionHub::verified_remote_connect_ip() const noexcept {
     return verified_remote_connect_ip_;
 }
 
-void DotaSessionHub::RecordVerifiedPeerServerIp(uint32 host_order_ip) noexcept {
-    if (::gbe::net::IsPoisonLanAnnounceIPv4(host_order_ip))
-        return;
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    verified_peer_server_ip_ = host_order_ip;
-}
-
 uint32 DotaSessionHub::verified_peer_server_ip() const noexcept {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     return verified_peer_server_ip_;
@@ -656,13 +610,6 @@ void DotaSessionHub::MarkHostLocalWearablesRefreshed(uint64 lobby_id, uint64 own
     local_wearables_refreshed_hero_id_ = hero_id;
 }
 
-void DotaSessionHub::ClearHostLocalWearablesRefreshed() noexcept {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    local_wearables_refreshed_lobby_id_ = 0;
-    local_wearables_refreshed_owner_steam_id_ = 0;
-    local_wearables_refreshed_hero_id_ = 0;
-}
-
 void DotaSessionHub::ClearHostWearableOneShots() noexcept {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     pregame_equip_pushed_lobby_id_ = 0;
@@ -673,13 +620,12 @@ void DotaSessionHub::ClearHostWearableOneShots() noexcept {
     local_wearables_refreshed_hero_id_ = 0;
 }
 
-void DotaSessionHub::ResetAllForTests() noexcept {
+void DotaSessionHub::ResetSession() noexcept {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     shared_lobby_ = DotaLobbyState{};
+    ++session_generation_;
     lobby_revision_ = 0;
     suppressed_abandon_lobby_id_ = 0;
-    pending_normal_signout_after_25_ = false;
-    pending_normal_signout_lobby_id_ = 0;
     postgame_channel_ = DotaPostGameChannelState{};
     last_server_hello_ = GBE_DotaServerHelloContext{};
     known_server_private_ip_ = 0;
@@ -690,13 +636,15 @@ void DotaSessionHub::ResetAllForTests() noexcept {
     last_equip_modified_hero_id_ = 0;
     last_equip_modified_item_ids_.clear();
     ClearHostWearableOneShots();
-    {
-        std::lock_guard<std::mutex> vpk_lock(vpk_mutex_);
-        vpk_initialized_.store(false, std::memory_order_relaxed);
-        vpk_loot_data_ = GBE_DotaLootListData{};
-        vpk_schema_cache_ = VpkItemSchemaCache{};
-    }
     GBE_dota_reconnect_eligible.store(true);
+}
+
+void DotaSessionHub::ResetAllForTests() noexcept {
+    ResetSession();
+    std::lock_guard<std::mutex> vpk_lock(vpk_mutex_);
+    vpk_initialized_.store(false, std::memory_order_relaxed);
+    vpk_loot_data_ = GBE_DotaLootListData{};
+    vpk_schema_cache_ = VpkItemSchemaCache{};
 }
 
 } // namespace dota

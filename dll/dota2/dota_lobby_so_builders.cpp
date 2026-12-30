@@ -2,10 +2,7 @@
 
 #include "dota2/dota_so_proto_builders.h"
 #include "dota2/dota_capture_templates.h"
-#include "dota2/dota_session_hub.h"
 #include "gc_common/gc_wire_envelope.h"
-#include "dll/steam_game_coordinator.h"
-#include "dll/dll.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -97,20 +94,12 @@ static void GBE_BuildDotaStaticLobbyObject2014(
         return;
     }
 
-    Steam_Client *steam_client = get_steam_client();
     for (size_t i = 0; i < members.size(); ++i) {
         const GBE_DotaLobbyMemberState &member = members[i];
-        std::string live_persona;
-        if (member.steam_id != 0ull && steam_client && steam_client->steam_friends) {
-            const char *friend_name = steam_client->steam_friends->GetFriendPersonaName(CSteamID((uint64)member.steam_id));
-            if (friend_name && friend_name[0] != '\0' && std::string(friend_name) != "Unknown User")
-                live_persona = friend_name;
-        }
-
         const uint64 effective_owner_steam_id =
             owner_steam_id != 0ull ? owner_steam_id : (i == 0 ? member.steam_id : 0ull);
         const std::string entry_name = gbe::dota::ResolveStaticLobbyMemberName(
-            member, effective_owner_steam_id, player_name, live_persona);
+            member, effective_owner_steam_id, player_name);
 
         std::string name_entry;
         GBE_AppendProtoBytesField(name_entry, 1u, entry_name);
@@ -220,7 +209,8 @@ static void GBE_BuildDotaServerStaticLobbyObject2016(
     for (const GBE_DotaLobbyMemberState &member : effective_members) {
         const uint64 member_steam_id = member.steam_id;
         if (member_steam_id == 0ull) {
-            GBE_AppendProtoBytesField(object_2016, 1u, std::string(1u, '\0'));
+            // A vacant slot is an empty nested message. A NUL byte would be an invalid field tag.
+            GBE_AppendProtoBytesField(object_2016, 1u, {});
             continue;
         }
 
@@ -263,10 +253,8 @@ static void GBE_BuildDotaServerStaticLobbyObject2016(
 static void GBE_BuildDotaLobbyMemberObject2004(const GBE_DotaLobbyMemberState &member, uint32 lobby_state, uint32 lobby_game_state, std::string &member_state)
 {
     member_state.clear();
-    if (member.steam_id == 0ull) {
-        member_state.assign(1u, '\0');
+    if (member.steam_id == 0ull)
         return;
-    }
 
     GBE_AppendProtoFixed64Field(member_state, 1u, member.steam_id);
     if (member.hero_id != 0u)
@@ -387,77 +375,6 @@ bool GBE_DotaLobbyMembersContainSteamId(const std::vector<GBE_DotaLobbyMemberSta
     }
 
     return false;
-}
-static bool GBE_FindDotaLobbyMemberIndex(const std::vector<GBE_DotaLobbyMemberState> &members, uint64 steam_id, size_t &index)
-{
-    if (steam_id == 0ull)
-        return false;
-
-    for (size_t i = 0; i < members.size(); ++i) {
-        if (members[i].steam_id == steam_id) {
-            index = i;
-            return true;
-        }
-    }
-
-    return false;
-}
-void GBE_PreserveDotaLobbyOwnerTransferSlots(
-    std::vector<GBE_DotaLobbyMemberState> &members,
-    const std::vector<GBE_DotaLobbyMemberState> &previous_members,
-    uint64 previous_owner_steam_id,
-    uint64 new_owner_steam_id)
-{
-    if (previous_owner_steam_id == 0ull || new_owner_steam_id == 0ull || previous_owner_steam_id == new_owner_steam_id)
-        return;
-
-    size_t previous_owner_index = 0;
-    size_t previous_new_owner_index = 0;
-    if (!GBE_FindDotaLobbyMemberIndex(previous_members, previous_owner_steam_id, previous_owner_index) ||
-            !GBE_FindDotaLobbyMemberIndex(previous_members, new_owner_steam_id, previous_new_owner_index))
-        return;
-
-    size_t current_new_owner_index = 0;
-    if (!GBE_FindDotaLobbyMemberIndex(members, new_owner_steam_id, current_new_owner_index))
-        return;
-
-    const GBE_DotaLobbyMemberState new_owner = members[current_new_owner_index];
-    std::vector<GBE_DotaLobbyMemberState> reordered(std::max(previous_members.size(), previous_new_owner_index + 1));
-    std::vector<bool> occupied(reordered.size(), false);
-
-    if (previous_owner_index < reordered.size()) {
-        reordered[previous_owner_index] = GBE_DotaLobbyMemberState{};
-        occupied[previous_owner_index] = true;
-    }
-
-    reordered[previous_new_owner_index] = new_owner;
-    occupied[previous_new_owner_index] = true;
-
-    for (const GBE_DotaLobbyMemberState &member : members) {
-        if (member.steam_id == 0ull || member.steam_id == new_owner_steam_id || member.steam_id == previous_owner_steam_id)
-            continue;
-
-        size_t previous_index = 0;
-        if (GBE_FindDotaLobbyMemberIndex(previous_members, member.steam_id, previous_index)) {
-            if (previous_index >= reordered.size()) {
-                reordered.resize(previous_index + 1);
-                occupied.resize(previous_index + 1, false);
-            }
-            if (!occupied[previous_index]) {
-                reordered[previous_index] = member;
-                occupied[previous_index] = true;
-                continue;
-            }
-        }
-
-        reordered.push_back(member);
-        occupied.push_back(true);
-    }
-
-    while (!reordered.empty() && reordered.back().steam_id == 0ull)
-        reordered.pop_back();
-
-    members = reordered;
 }
 void GBE_UpsertDotaLobbyMember(std::vector<GBE_DotaLobbyMemberState> &members, const GBE_DotaLobbyMemberState &member)
 {
@@ -1429,86 +1346,34 @@ bool GBE_BuildDota7034ConnectedPlayersResponsePayload(
 }
 bool GBE_BuildDotaJoinChatChannelResponsePayload(
     uint64 steam_id,
-    uint64 generic_lobby_id,
-    uint64 channel_id,
-    const std::string &channel_name,
     const std::string &player_name,
-    const std::vector<GBE_DotaLobbyMemberState> &channel_members,
-    uint64 owner_steam_id,
-    const std::string &owner_name,
-    uint32 channel_type,
+    const gbe::dota::DotaLobbyState &lobby,
     std::string &message)
 {
     gamecoordinator::dota::CMsgDOTAJoinChatChannelResponse proto;
     proto.set_response(0u);
-    proto.set_channel_name(channel_name);
-    proto.set_channel_id(channel_id);
+    proto.set_channel_name(lobby.chat_channel_name);
+    proto.set_channel_id(lobby.chat_channel_id);
     proto.set_max_members(200u);
 
-    std::vector<uint64> written_members;
-    auto append_channel_member = [&](uint64 member_steam_id, const std::string &member_name) {
-        if (member_steam_id == 0 || std::find(written_members.begin(), written_members.end(), member_steam_id) != written_members.end())
+    std::vector<uint64> written;
+    auto append = [&](uint64 id, const std::string &name) {
+        if (!id || std::find(written.begin(), written.end(), id) != written.end())
             return;
-
-        const std::string effective_member_name = member_name.empty() ? std::to_string(member_steam_id) : member_name;
         auto *member = proto.add_members();
-        member->set_steam_id(member_steam_id);
-        member->set_persona_name(effective_member_name);
+        member->set_steam_id(id);
+        member->set_persona_name(name.empty() ? std::to_string(id) : name);
         member->set_channel_user_id(0u);
-        written_members.push_back(member_steam_id);
-        GBE_GC_DebugLog(
-            "GC_DOTA_LOBBY",
-            "[LOBBY] Added 7010 chat member channel_id=%llu steam_id=%llu persona=%s",
-            static_cast<unsigned long long>(channel_id),
-            static_cast<unsigned long long>(member_steam_id),
-            effective_member_name.c_str()
-        );
+        written.push_back(id);
     };
 
-    auto resolve_member_name = [&](const GBE_DotaLobbyMemberState &channel_member) -> std::string {
-        if (channel_member.steam_id == steam_id)
-            return player_name;
-        if (channel_member.steam_id == owner_steam_id && !owner_name.empty())
-            return owner_name;
-
-        Steam_Client *steam_client = get_steam_client();
-        if (steam_client && steam_client->steam_matchmaking && generic_lobby_id != 0ull) {
-            CSteamID generic_lobby((uint64)generic_lobby_id);
-            CSteamID member_id((uint64)channel_member.steam_id);
-            if (generic_lobby.IsLobby() && member_id.IsValid()) {
-                const char *generic_name = steam_client->steam_matchmaking->GetLobbyMemberData(generic_lobby, member_id, GBE_kDotaGenericLobbyMemberNameKey);
-                if (generic_name && generic_name[0] != '\0')
-                    return std::string(generic_name);
-            }
-        }
-
-        if (steam_client && steam_client->steam_friends) {
-            const char *friend_name = steam_client->steam_friends->GetFriendPersonaName(CSteamID((uint64)channel_member.steam_id));
-            if (friend_name && friend_name[0] != '\0' && std::string(friend_name) != "Unknown User")
-                return std::string(friend_name);
-        }
-
-        if (!channel_member.name.empty())
-            return channel_member.name;
-
-        return std::to_string(channel_member.steam_id);
-    };
-
-    for (const GBE_DotaLobbyMemberState &channel_member : channel_members) {
-        if (channel_member.steam_id == steam_id) {
-            append_channel_member(channel_member.steam_id, player_name);
-            break;
-        }
+    append(steam_id, player_name);
+    for (const auto &member : lobby.members) {
+        if (member.steam_id != steam_id)
+            append(member.steam_id, gbe::dota::ResolveStaticLobbyMemberName(
+                       member, lobby.owner_steam_id, lobby.owner_name));
     }
-    append_channel_member(steam_id, player_name);
-
-    for (const GBE_DotaLobbyMemberState &channel_member : channel_members) {
-        if (channel_member.steam_id == steam_id)
-            continue;
-        append_channel_member(channel_member.steam_id, resolve_member_name(channel_member));
-    }
-
-    proto.set_channel_type(channel_type);
+    proto.set_channel_type(lobby.chat_channel_type);
     proto.set_result(0u);
     proto.set_channel_user_id(0u);
     proto.set_special_privileges(0u);
@@ -1821,8 +1686,8 @@ void GBE_BuildDotaPracticeLobbySOObjectData(
     for (const GBE_DotaLobbyMemberState &member : effective_members) {
         std::string member_state;
         GBE_BuildDotaLobbyMemberObject2004(member, lobby.state, lobby.game_state, member_state);
-        if (!member_state.empty())
-            GBE_AppendProtoBytesField(object_2004, 120, member_state);
+        // Keep empty entries aligned with 2016 and the active/left/free indices below.
+        GBE_AppendProtoBytesField(object_2004, 120, member_state);
     }
 
     for (size_t i = 0; i < effective_members.size(); ++i) {
