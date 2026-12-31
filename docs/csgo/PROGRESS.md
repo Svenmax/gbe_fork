@@ -1,0 +1,86 @@
+# 经典 CS:GO GC 移植进度
+
+上游为 [Svenmax/csgo_gc，f6a4c80](https://github.com/Svenmax/csgo_gc/tree/f6a4c80ec62a8bebbf4cf0c0abd848e72ff74fe8)。移植代码沿用 [BSD-2-Clause 声明](../../dll/gc_csgo/LICENSE)。目标为经典 CS:GO。CS2 不在验证范围内。
+
+## 第一阶段　协议和握手
+
+- 为 730 和 4465480 接入同一个独立的客户端或服务端 GC 实例。复用 GBE 的封包、队列和回调，隔离 TF2 消息处理。
+- 从上游提取所需 protobuf 定义到 gamecoordinator.csgo。客户端 4004 内嵌游戏资料、9110 和 SOCache，另发 9110 与 9194。服务端 4005 使用同一 Welcome 结构，内含服务器 cookie。
+- 已在 Linux 和 Windows 目标生成协议文件并在 Linux 完成握手源文件的语法检查。全库链接和行为验证见第五阶段。
+
+## 第二阶段　库存与玩家资料
+
+- 移植上游 KeyValues 格式的配置、物品、属性、装备、默认装备和库存订阅，适配 C++17。客户端按 AppID 和 SteamID 分开存档，变更先写临时文件再替换。
+- 通过独立的 CSOEconItem 编码稀有度和皮肤属性。支持 1059 装备、1077 移动、9156 预览和旧版 1050 刷新。账号经验、三种段位、称赞和地区来自配置。
+- Linux 语法检查修正了字符串属性依赖，Windows 交叉编译已通过库存核心源文件。持久化和协议回归见第五阶段。
+
+## 第三阶段　局域网同步
+
+- 为现有 GameServer_Items_Messages 增加通用载荷，CS:GO 会话内容留在独立协议中。服务端从玩家连接回调请求已装备库存，按会话、玩家 ID、物品归属、版本和数量校验快照。
+- 初次订阅使用 24，后续对比快照生成创建、销毁和批量更新。断开后发送 25，连接期间定时刷新。服务端只转发当前玩家已装备物品的 StatTrak 更新。
+- Linux 已完成同步源文件语法检查。双进程验证见第五阶段。
+
+## 第四阶段　物品操作
+
+- 接入经典结构体消息和 protobuf 请求，覆盖开箱、贴纸与刮除、改名、移除名字、删除、喷漆解封、仓储、合成及 StatTrak。解析请求时检查长度、字符串结束符和贴纸槽位。
+- 开箱读取游戏的 items_game.txt、可选的 items_extra.txt 和配置中的稀有度权重。无有效掉落时不消耗箱子或钥匙。
+- 功能覆盖和未验证项见第五阶段。
+
+## 第五阶段　构建、兼容性与验证
+
+本次验证基于 GBE Fork `23892358` 和本工作区的移植修改。生成的库是 `api_regular` Release x64。客户端和服务器采用相同的协议定义。
+
+| 项目 | 实测范围 | 结果 |
+| --- | --- | --- |
+| Linux x64 | GCC 13，构建 `libsteam_api.so`、GC 单元测试和集成测试 | 通过 |
+| Windows x64 | Linux 上的 clang-cl 18、lld-link、xwin，构建 `steam_api64.dll` 和 GC 测试，Wine 运行 | 通过 |
+| SDK 接口 | 两个动态库各自核对 1265 个公开导出名称。每个库用 570、730、4465480 分别运行 10 次 SDK 初始化、握手、短缓冲区重试、关闭，使用发行包样例，无游戏文件 | 通过 |
+| 独立协议 | 逐项核对上游 53 个完整消息或枚举定义和 43 个消息编号。私有 `InventorySession` 只在 GBE 节点间使用 | 通过 |
+| 客户端与服务端 | 两个 CS:GO AppID 下的直接与封装消息、目标 Job ID、4004、4005、9110、9194、加入服务器和组队应答 | 通过 |
+| 离线库存 | 皮肤与磨损、装备和默认装备、移动、改名与移除、贴纸与刮除、开箱、删物品、仓储存取、喷漆解封、十件合成、StatTrak、存档重载和 1050 旧协议。另用 730 验证迁移旧 JSON 后保留原文件 | 通过 |
+| 无效请求 | 错误端点、截断数据、错误改名道具、空钥匙与错误钥匙、贴纸槽越界、重复合成输入、仓储物品装备、未装备物品和离线后的计数更新 | 通过 |
+| Linux 双进程 | 两轮 570、730、4465480。使用独立存档和隔离的回环网络，检查 CS:GO 订阅、装备新增和移除、双向计数与退订 | 通过 |
+| Wine 及跨平台双进程 | Windows 主机和客户端均在 Wine 下运行、Linux 主机与 Wine 客户端、Wine 主机与 Linux 客户端。三种组合均运行 570、730、4465480 | 通过 |
+| Dota 2 与 TF2 | 两平台均通过 `test_gc_refactor`、`test_gc_proto`、Dota 2 连续 100 局及生命周期测试、TF2 旧式与 protobuf 两种欢迎包和库存测试 | 通过 |
+| 内存和未定义行为 | Linux ASan、泄漏检测和 UBSan 下运行完整离线用例，以及一轮双进程回环用例 | 通过 |
+
+### 如何复现
+
+从仓库根目录运行。预先准备项目的 Linux 依赖、Windows x64 交叉编译环境和两个平台的 protobuf 生成文件。Windows 的命令使用已有的 CMake 构建目录。工程生成方法见[架构指南](../ARCHITECTURE_AND_DEBUGGING.md)。需要原始定义比对时，把 `csgo_gc` 检出到同级目录，使用本记录指定的版本。
+
+```bash
+python3 tests/gc_refactor/check_csgo_proto.py ../csgo_gc
+third-party/common/linux/premake/premake5 --genproto --os=linux gmake
+make -C build/project/gmake/linux -j2 config=release_x64 api_regular test_gc_refactor test_gc_proto
+build/linux/gmake/release/tests/gc_refactor/test_gc_refactor_x64
+build/linux/gmake/release/tests/gc_refactor/test_gc_proto_x64
+bash tests/gc_refactor/run_gc_integration.sh
+LAN_ROUNDS=2 bash tests/gc_refactor/run_gc_integration.sh --lan
+JOBS=2 bash tests/gc_refactor/run_gc_integration.sh --sanitize
+JOBS=2 bash tests/gc_refactor/run_gc_integration.sh --sanitize --lan
+cmake --build build/project/msvc/win_release --parallel 2 --target api_regular test_gc_refactor test_gc_proto test_gc_integration
+"${WINE:-wine}" build/win/msvc/release/tests/gc_refactor/test_gc_refactor_x64.exe
+"${WINE:-wine}" build/win/msvc/release/tests/gc_refactor/test_gc_proto_x64.exe
+bash tests/gc_refactor/run_gc_integration.sh --wine
+for lib in build/linux/gmake/release/regular/x64/libsteam_api.so build/win/msvc/release/regular/x64/steam_api64.dll; do
+    bash tests/gc_refactor/check_gc_exports.sh "$lib"
+    bash tests/gc_refactor/run_gc_integration.sh --library "$lib"
+done
+```
+
+`--lan` 需要 Linux 网络命名空间、`unshare` 和 `ip`。`--wine` 与 Windows 动态库测试需要 Wine，后者还需要 MinGW-w64。可设置 `WINE` 指定 Wine 可执行文件，设置 `ABSL_SOURCE_DIR` 指向 sanitizer 构建使用的本地 Abseil 源码。
+
+双进程可指定 Windows 进程的角色。运行前应先配置好 Windows Release 交叉编译目录，并在单独的 Wine 环境中运行。
+
+```bash
+LAN_WINE_PEER=guest bash tests/gc_refactor/run_gc_integration.sh --lan
+LAN_WINE_PEER=host bash tests/gc_refactor/run_gc_integration.sh --lan
+LAN_WINE_PEER=both bash tests/gc_refactor/run_gc_integration.sh --lan
+```
+
+### 尚未验证
+
+- 当前环境没有经典 CS:GO 安装和对应版本的真实物品定义。测试使用自建物品表，无法确认所有箱子、掉落概率、贴纸和模型在游戏中的表现。尚未逐一实测所有历史版本、基础武器改名与贴纸组合、布章和特殊物品。
+- 双进程测试使用 GBE 实际网络通道和独立身份，连接与离开由测试调用 GC 回调。尚未在原生 Windows、两台物理机器、真实游戏客户端与专用服务器之间验证发现、进服、对局和游戏内装备显示。
+- 旧 JSON 的测试覆盖普通 ID 和常见整数属性，未覆盖全部旧版自定义属性与紧凑 ID 存档。未测跨主机断线恢复、多人同时换装和长时间运行。
+- 目标限于经典 CS:GO 离线库存与可信局域网 GC。未移植上游独立启动器、WebSocket 编辑器、商店、涂鸦签名或外部服务。CS2 和官方在线服务不在本次支持范围内。

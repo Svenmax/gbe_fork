@@ -1,0 +1,13 @@
+"player_level" "17"
+"player_cur_xp" "777"
+"country" "CN"
+"currency" "23"
+"cmd_teaching" "6"
+"ranks"
+{
+    "competitive_rank" "9"
+    "competitive_wins" "15"
+    "wingman_rank" "5"
+    "dangerzone_rank" "2"
+}
+"item_schema_path" "steam_settings/csgo/items_game.txt"

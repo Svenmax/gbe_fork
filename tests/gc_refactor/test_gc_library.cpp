@@ -34,6 +34,8 @@ int main() {
     LOAD(SteamAPI_RunCallbacks);
     LOAD(SteamAPI_Shutdown);
 #undef LOAD
+    const char *app = std::getenv("SteamAppId");
+    const bool csgo = app && (!std::strcmp(app, "730") || !std::strcmp(app, "4465480"));
     for (int i = 0; i < 10; ++i) {
         CHECK(SteamAPI_Init());
         const auto user = SteamAPI_GetHSteamUser();
@@ -56,6 +58,17 @@ int main() {
         CHECK(gc->RetrieveMessage(&type, reply.data(), size, &received) == k_EGCResultOK);
         CHECK(type == (4004u | 0x80000000u) && received == size);
         CHECK(std::memcmp(reply.data(), &type, sizeof(type)) == 0);
+        if (csgo && (i % 2 == 0)) {
+            // Check the public vtable without using this repo's protobuf bindings.
+            for (uint32 expected : {9110u, 9194u}) {
+                CHECK(gc->IsMessageAvailable(&size) && size > 8);
+                reply.resize(size);
+                CHECK(gc->RetrieveMessage(&type, reply.data(), size, &received) == k_EGCResultOK);
+                CHECK(type == (expected | 0x80000000u) && received == size);
+                CHECK(std::memcmp(reply.data(), &type, sizeof(type)) == 0);
+            }
+            CHECK(!gc->IsMessageAvailable(&size));
+        }
         // Shutdown must also drop any unread post-login messages.
         SteamAPI_Shutdown();
     }
@@ -64,5 +77,6 @@ int main() {
 #else
     CHECK(dlclose(library) == 0);
 #endif
-    std::puts("[PASS] regular API load, 10 SDK/GC init, hello, retry and shutdown cycles, unload");
+    std::printf("[PASS] AppID %s regular API load, 10 SDK/GC init, hello, retry and shutdown cycles, unload\n",
+                app ? app : "default");
 }

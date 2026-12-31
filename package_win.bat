@@ -47,6 +47,8 @@ xcopy /y /s /e /r "%ROOT%\post_build\steam_settings.EXAMPLE\" "%TARGET_DIR%\stea
 copy /y "%ROOT%\post_build\README.release.md" "%TARGET_DIR%\"
 copy /y "%ROOT%\CHANGELOG.md" "%TARGET_DIR%\"
 copy /y "%ROOT%\CREDITS.md" "%TARGET_DIR%\"
+copy /y "%ROOT%\dll\gc_csgo\LICENSE" "%TARGET_DIR%\LICENSE.csgo_gc.txt"
+copy /y "%ROOT%\docs\csgo\README.md" "%TARGET_DIR%\README.csgo.md"
 
 if %BUILD_DEBUG% equ 1 (
   copy /y "%ROOT%\post_build\README.debug.md" "%TARGET_DIR%\"

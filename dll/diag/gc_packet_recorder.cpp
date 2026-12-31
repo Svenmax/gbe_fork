@@ -1,4 +1,5 @@
 #include "diag/gc_packet_recorder.h"
+#include "gc_csgo/csgo_gc_coordinator.h"
 #include "diag/gbe_diag_log.h"
 #include "gc_common/gc_wire_envelope.h"
 
@@ -30,7 +31,7 @@ bool CheckEnvFlag() noexcept {
 
 #ifndef GBE_NO_PROTOBUF
 std::unique_ptr<google::protobuf::Message> CreateKnownProtoMessage(uint32_t app_id, uint32_t emsg) {
-    if (app_id == 730u) {
+    if (csgo::SupportsApp(app_id)) {
         using namespace gamecoordinator::csgo;
         switch (emsg) {
             case 9110u: return std::make_unique<CMsgGCCStrike15_v2_MatchmakingGC2ClientHello>();
@@ -117,7 +118,7 @@ const char *LookupGcEMsgName(uint32_t app_id, uint32_t masked_emsg) noexcept {
         default: break;
     }
 
-    if (app_id == 730u) {
+    if (csgo::SupportsApp(app_id)) {
         switch (masked_emsg) {
             case 9109u: return "k_EMsgGCCStrike15_v2_MatchmakingClient2GCHello";
             case 9110u: return "k_EMsgGCCStrike15_v2_MatchmakingGC2ClientHello";

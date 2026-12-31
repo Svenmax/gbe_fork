@@ -1,0 +1,38 @@
+"ranks"
+{
+	"competitive_rank"	"18"
+	"competitive_wins"	"666"
+	"wingman_rank"	"18"
+	"wingman_wins"	"777"
+	"dangerzone_rank"	"15"
+	"dangerzone_wins"	"888"
+}
+
+"vac_banned"	"0"
+"cmd_friendly"	"666"
+"cmd_teaching"	"777"
+"cmd_leader"	"888"
+"player_level"	"39"
+"player_cur_xp"	"4999"
+
+"country"	"FI"
+"currency"	"2"
+
+// Relative selection weights by rarity
+"rarity_weights"
+{
+	"1"	"10000000"
+	"2"	"2000000"
+	"3"	"400000"
+	"4"	"80000"
+	"5"	"16000"
+	"6"	"3200"
+	"99"	"1280"
+}
+
+// remove keys, cases, stickers, etc. after they've been used
+"destroy_used_items"	"1"
+
+
+// Relative to the game working directory, or use an absolute path.
+"item_schema_path" "csgo/scripts/items/items_game.txt"

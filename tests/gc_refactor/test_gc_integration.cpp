@@ -11,6 +11,7 @@
 #include <cstring>
 #include <set>
 #include <thread>
+#include <csgo/csgo_gcmessages.pb.h>
 #include <dota/dota_gcmessages.pb.h>
 #include <tf2/gcsdk_gcmessages.pb.h>
 
@@ -67,6 +68,8 @@ uint32 receive(GC &gc, bool wrapped, std::string *frame = nullptr) {
     return MaskEMsg(type);
 }
 
+#include "csgo_integration.h"
+
 void test_delivery(GC &gc) {
     int ready = 0, delivered = 0;
     uint32 type = 0, size = 0;
@@ -94,16 +97,8 @@ void test_other_profiles(Steam_Client &sc, uint32 app) {
     auto &server = *sc.steam_gameserver_game_coordinator;
     server.initialize_gc();
     REQUIRE(client.is_gc_initialized() && server.is_gc_initialized());
-    if (app == 730) {
-        for (bool wrapped : {false, true}) {
-            send_request(client, 4006, wrapped);
-            REQUIRE(receive(client, wrapped) == 4004);
-            send_request(server, 4007, wrapped);
-            REQUIRE(receive(server, wrapped) == 4005);
-            send_request(client, 9109, wrapped);
-            REQUIRE(receive(client, wrapped) == 9110);
-        }
-        std::puts("[PASS] CS:GO direct and wrapped client/server hello and matchmaking");
+    if (app == 730 || app == 4465480) {
+        test_csgo::run(sc, app);
         return;
     }
 
@@ -792,7 +787,10 @@ int main(int argc, char **argv) {
     if (argc == 2) {
         const std::string role = argv[1];
         REQUIRE(role == "host" || role == "guest");
-        test_lan_peer(*sc, role == "host");
+        if (sc->settings_client->get_local_game_id().AppID() == 570)
+            test_lan_peer(*sc, role == "host");
+        else
+            test_csgo::lan(*sc, role == "host");
         SteamAPI_Shutdown();
         std::printf("[PASS] LAN %s\n", role.c_str());
         return 0;

@@ -112,7 +112,9 @@ if [[ $BUILD_DEPS -eq 1 ]]; then
 fi
 
 # Generate proto_gen/win C++ sources using host Linux protoc if needed
-if [[ $FORCE_GENPROTO -eq 1 || ! -f proto_gen/win/dota/dota_gcmessages.pb.h || ! -f proto_gen/win/csgo/csgo_gcmessages.pb.h ]]; then
+if [[ $FORCE_GENPROTO -eq 1 || ! -f proto_gen/win/dota/dota_gcmessages.pb.h || ! -f proto_gen/win/csgo/csgo_gcmessages.pb.h ||
+      dll/gc_csgo/csgo_gcmessages.proto -nt proto_gen/win/csgo/csgo_gcmessages.pb.h ||
+      dll/net.proto -nt proto_gen/win/net.pb.h ]]; then
   PROTOC_BIN="$(pwd)/build/deps/linux/gmake/protobuf/install64/bin/protoc"
   if [[ ! -x "$PROTOC_BIN" ]]; then
     PROTOC_BIN="$(command -v protoc)"

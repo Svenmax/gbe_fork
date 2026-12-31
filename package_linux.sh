@@ -22,6 +22,8 @@ cp -f -r "post_build/steam_settings.EXAMPLE/" "$target_src_dir/"
 cp -f "post_build/README.release.md" "$target_src_dir/"
 cp -f "CHANGELOG.md" "$target_src_dir/"
 cp -f "CREDITS.md" "$target_src_dir/"
+cp -f "dll/gc_csgo/LICENSE" "$target_src_dir/LICENSE.csgo_gc.txt"
+cp -f "docs/csgo/README.md" "$target_src_dir/README.csgo.md"
 if [[ "$2" = "1" ]]; then
   cp -f "post_build/README.debug.md" "$target_src_dir/"
 fi

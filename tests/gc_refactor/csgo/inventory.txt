@@ -1,0 +1,30 @@
+"items"
+{
+    "1"
+    {
+        "def_index" "7"
+        "rarity" "6"
+        "inventory" "1"
+        "quality" "9"
+        "attributes" { "6" "38" "7" "12" "8" "0.25" "80" "12" "81" "0" }
+        "equipped_state" { "2" "15" }
+    }
+    "2" { "def_index" "16" "rarity" "3" "inventory" "2" }
+    "3" { "def_index" "1209" "attributes" { "113" "567" } }
+    "4" { "def_index" "1200" }
+    "5" { "def_index" "4001" }
+    "6" { "def_index" "5020" }
+    "7" { "def_index" "1201" "rarity" "1" "attributes" { "270" "0" } }
+    "8" { "def_index" "1348" "attributes" { "113" "567" } }
+    "10" { "def_index" "7" "rarity" "3" "attributes" { "6" "38" "8" "0.25" } }
+    "11" { "def_index" "7" "rarity" "3" "attributes" { "6" "38" "8" "0.25" } }
+    "12" { "def_index" "7" "rarity" "3" "attributes" { "6" "38" "8" "0.25" } }
+    "13" { "def_index" "7" "rarity" "3" "attributes" { "6" "38" "8" "0.25" } }
+    "14" { "def_index" "7" "rarity" "3" "attributes" { "6" "38" "8" "0.25" } }
+    "15" { "def_index" "7" "rarity" "3" "attributes" { "6" "38" "8" "0.25" } }
+    "16" { "def_index" "7" "rarity" "3" "attributes" { "6" "38" "8" "0.25" } }
+    "17" { "def_index" "7" "rarity" "3" "attributes" { "6" "38" "8" "0.25" } }
+    "18" { "def_index" "7" "rarity" "3" "attributes" { "6" "38" "8" "0.25" } }
+    "19" { "def_index" "7" "rarity" "3" "attributes" { "6" "38" "8" "0.25" } }
+}
+"default_equips" { "61" { "class_id" "3" "slot_id" "2" } }

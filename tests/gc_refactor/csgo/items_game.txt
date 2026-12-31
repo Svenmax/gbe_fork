@@ -1,0 +1,15 @@
+// One deterministic test drop. No game files required.
+"items_game"
+{
+    "attributes" { "68" { "name" "set supply crate series" "stored_as_integer" "1" } }
+    "items"
+    {
+        "7" { "name" "test_rifle" "item_rarity" "rare" }
+        "16" { "name" "test_other" "item_rarity" "mythical" }
+        "4001" { "name" "test_crate" "associated_items" { "5020" "1" } "attributes" { "set supply crate series" "1" } }
+    }
+    "paint_kits" { "38" { "name" "test_paint" "wear_remap_min" "0.05" "wear_remap_max" "0.4" } }
+    "item_sets" { "test_set" { "items" { "[test_paint]test_rifle" "1" "[test_paint]test_other" "1" } } }
+    "client_loot_lists" { "test_case" { "[test_paint]test_rifle" "1" "will_produce_stattrak" "1" } }
+    "revolving_loot_lists" { "1" "test_case" }
+}

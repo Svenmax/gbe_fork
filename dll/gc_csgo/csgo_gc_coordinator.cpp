@@ -1,131 +1,214 @@
-#include "gc_csgo/csgo_gc_coordinator.h"
+// Adapted from csgo_gc (c) 2024-2026 Mikko Kokko and Theeto. See LICENSE.
+#include "csgo_session.h"
+#include "csgo_random.h"
 #include "dll/steam_game_coordinator.h"
-#include "diag/gbe_diag_log.h"
 #include "gc_common/gc_message_router.h"
-#include "gc_common/gc_wire_envelope.h"
 
-#include <csgo/csgo_gcmessages.pb.h>
-#include <tf2/base_gcmessages.pb.h>
-#include <tf2/gcsdk_gcmessages.pb.h>
-#include <tf2/gcsystemmsgs.pb.h>
+namespace gbe::csgo {
 
-namespace gbe {
-namespace csgo {
+CsgoGcCoordinator::CsgoGcCoordinator(Steam_Game_Coordinator &host, Settings &settings, Networking &network,
+                                     Local_Storage &storage)
+    : impl_(std::make_unique<Impl>(host, settings, network, storage)) {
+}
+CsgoGcCoordinator::~CsgoGcCoordinator() = default;
 
-namespace {
-
-struct CsgoRouteCtx {
-    Steam_Game_Coordinator &gc;
-    bool is_server{false};
-    CSteamID local_steam_id{};
-};
-
-bool SendReply(CsgoRouteCtx &ctx, const gc::GcDecodedPacket &req, uint32 response_emsg, const std::string &response_body) {
-    uint32 wire_msg_type = 0;
-    std::string wire_payload;
-    if (!gc::BuildOutboundGcReply(req.delivery, response_emsg, req.has_source_job, req.source_job_id,
-                                  response_body, wire_msg_type, wire_payload)) {
-        return false;
+CsgoGcCoordinator::Impl::Impl(Steam_Game_Coordinator &host, Settings &settings, Networking &network,
+                              Local_Storage &storage)
+    : host(host), network(network), app(settings.get_local_game_id().AppID()),
+      id(settings.get_local_steam_id().ConvertToUint64()), server(host.is_server_gc()),
+      config(fs::u8path(Local_Storage::get_game_settings_path()) / "csgo"),
+      delivery(gc::GcDeliveryContext::Direct(app, id)) {
+    if (!server) {
+        auto path = fs::u8path(storage.get_path(Local_Storage::inventory_storage_folder));
+        path /= "csgo_" + std::to_string(id) + ".txt";
+        inventory = std::make_unique<Inventory>(id, config, path);
+        std::error_code ec;
+        if (!fs::exists(path, ec) && !ec && !fs::exists(config.m_initialInventory, ec) && !ec)
+            inventory->ImportLegacy(host.load_items_from_file(), settings.use_32bit_inventory_item_ids);
     }
-    ctx.gc.push_incoming_immediate(wire_msg_type, wire_payload);
-    return true;
 }
 
-bool HandleClientHello(CsgoRouteCtx &ctx, const gc::GcDecodedPacket &req) {
-    gamecoordinator::tf2::CMsgClientWelcome welcome;
+void CsgoGcCoordinator::Impl::Send(uint32_t type, const google::protobuf::MessageLite &message,
+                                   const Packet *request) {
+    uint32_t wireType{};
+    std::string payload;
+    if (gc::BuildOutboundGcReply(request ? request->delivery : delivery, type, request && request->has_source_job,
+                                 request ? request->source_job_id : 0, message.SerializeAsString(), wireType,
+                                 payload))
+        host.push_incoming_immediate(wireType, payload);
+}
+
+CMsgGCCStrike15_v2_MatchmakingGC2ClientHello CsgoGcCoordinator::Impl::MatchmakingHello() const {
+    CMsgGCCStrike15_v2_MatchmakingGC2ClientHello hello;
+    hello.set_account_id(AccountId());
+    hello.set_vac_banned(config.m_vacBanned);
+    hello.set_player_level(config.m_level);
+    hello.set_player_cur_xp(config.m_xp);
+    auto *stats = hello.mutable_global_stats();
+    stats->set_players_online(0);
+    stats->set_servers_online(0);
+    stats->set_players_searching(0);
+    stats->set_servers_available(0);
+    stats->set_ongoing_matches(0);
+    stats->set_search_time_avg(0);
+    auto *rank = hello.mutable_ranking();
+    rank->set_account_id(AccountId());
+    rank->set_rank_id(config.m_competitiveRank);
+    rank->set_wins(config.m_competitiveWins);
+    auto *commend = hello.mutable_commendation();
+    commend->set_cmd_friendly(config.m_commendedFriendly);
+    commend->set_cmd_teaching(config.m_commendedTeaching);
+    commend->set_cmd_leader(config.m_commendedLeader);
+    return hello;
+}
+
+bool CsgoGcCoordinator::Impl::Hello(const Packet &request) {
+    if (server != (request.inner_emsg == k_EMsgGCServerHello))
+        return false;
+    if (server ? !CMsgServerHello{}.ParseFromString(request.body)
+               : !CMsgClientHello{}.ParseFromString(request.body))
+        return false;
+    delivery = request.delivery;
+    CMsgCStrike15Welcome game;
+    CMsgClientWelcome welcome;
     welcome.set_version(0);
+    welcome.set_rtime32_gc_welcome_timestamp(static_cast<uint32_t>(std::time(nullptr)));
+    if (server) {
+        game.set_gscookieid(GameServerCookieId);
+        welcome.set_game_data(game.SerializeAsString());
+        Send(k_EMsgGCServerWelcome, welcome, &request);
+        welcomed = true;
+        return true;
+    }
 
-    const auto &inv = ctx.gc.load_items_from_file();
-    GBE_DIAG_INST(diag::Level::Info, ctx.is_server ? "SERVER_GC" : "CLIENT_GC", &ctx.gc,
-                  "GC_CSGO", "ClientHello(4006) -> ClientWelcome(4004) items=%zu wrapped=%d",
-                  inv.size(), req.delivery.wrapped ? 1 : 0);
+    game.set_store_item_hash(136617352);
+    game.set_timeplayedconsecutively(0);
+    game.set_last_time_played(welcome.rtime32_gc_welcome_timestamp());
+    game.set_last_ip_address(0x7f000001);
+    welcome.set_game_data(game.SerializeAsString());
+    auto profile = MatchmakingHello();
+    welcome.set_game_data2(profile.SerializeAsString());
+    welcome.mutable_location()->set_country(config.m_country);
+    welcome.set_txn_country_code(config.m_country);
+    welcome.set_currency(config.m_currency);
+    inventory->BuildCacheSubscription(*welcome.add_outofdate_subscribed_caches(), config.m_level, false);
+    Send(k_EMsgGCClientWelcome, welcome, &request);
+    Send(k_EMsgGCCStrike15_v2_MatchmakingGC2ClientHello, profile);
 
-    if (!SendReply(ctx, req, 4004u, welcome.SerializeAsString()))
+    CMsgGCCStrike15_v2_ClientGCRankUpdate ranks;
+    auto add = [&](uint32_t type, uint32_t rankId, uint32_t wins) {
+        auto *rank = ranks.add_rankings();
+        rank->set_account_id(AccountId());
+        rank->set_rank_type_id(type);
+        rank->set_rank_id(rankId);
+        rank->set_wins(wins);
+    };
+    add(RankTypeCompetitive, config.m_competitiveRank, config.m_competitiveWins);
+    add(RankTypeWingman, config.m_wingmanRank, config.m_wingmanWins);
+    add(RankTypeDangerZone, config.m_dangerZoneRank, config.m_dangerZoneWins);
+    Send(k_EMsgGCCStrike15_v2_ClientGCRankUpdate, ranks);
+    welcomed = true;
+    return true;
+}
+
+bool CsgoGcCoordinator::Impl::Profile(const Packet &request) {
+    if (server)
         return false;
-
-    if (!inv.empty()) {
-        gamecoordinator::tf2::CMsgSOCacheSubscribed cache;
-        cache.set_version(1);
-        auto *owner = cache.mutable_owner_soid();
-        owner->set_type(1);
-        owner->set_id(ctx.local_steam_id.ConvertToUint64());
-        auto *obj = cache.add_objects();
-        obj->set_type_id(1);
-        for (const auto &item : inv) {
-            obj->add_object_data(ctx.gc.serialize_item_to_gcprotobuf(item, ctx.local_steam_id));
-        }
-
-        uint32 cache_msg_type = 0;
-        std::string cache_payload;
-        if (gc::BuildOutboundGcReply(req.delivery, 24u, false, 0, cache.SerializeAsString(), cache_msg_type, cache_payload)) {
-            ctx.gc.push_incoming_immediate(cache_msg_type, cache_payload);
-        }
+    switch (request.inner_emsg) {
+    case k_EMsgGCCStrike15_v2_MatchmakingClient2GCHello:
+        if (!CMsgGCCStrike15_v2_MatchmakingClient2GCHello{}.ParseFromString(request.body))
+            return false;
+        Send(k_EMsgGCCStrike15_v2_MatchmakingGC2ClientHello, MatchmakingHello(), &request);
+        break;
+    case k_EMsgGCCStrike15_v2_Party_Register: {
+        CMsgGCCStrike15_v2_Party_Register response;
+        if (!response.ParseFromString(request.body))
+            return false;
+        if (!response.id())
+            response.set_id(Random::Uint32(1));
+        response.set_apr(1);
+        response.set_ark(config.m_competitiveRank * 10);
+        response.set_grp(3);
+        response.set_slots(5);
+        Send(request.inner_emsg, response, &request);
+        break;
+    }
+    case k_EMsgGCCStrike15_v2_ClientRequestJoinServerData: {
+        CMsgGCCStrike15_v2_ClientRequestJoinServerData response;
+        if (!response.ParseFromString(request.body) || !response.server_port() || response.server_port() > 65535)
+            return false;
+        const auto ip = response.server_ip();
+        auto *res = response.mutable_res();
+        res->Clear();
+        res->set_serverid(response.serverid() ? response.serverid() : response.version());
+        res->set_direct_udp_ip(ip);
+        res->set_direct_udp_port(response.server_port());
+        res->set_reservationid(GameServerCookieId);
+        char address[32];
+        std::snprintf(address, sizeof(address), "%u.%u.%u.%u:%u", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255,
+                      ip & 255, response.server_port());
+        res->set_server_address(address);
+        Send(request.inner_emsg, response, &request);
+        break;
+    }
+    case k_EMsgGCCStrike15_v2_GetEventFavorites_Request: {
+        CMsgGCCStrike15_v2_GetEventFavorites_Request query;
+        if (!query.ParseFromString(request.body))
+            return false;
+        CMsgGCCStrike15_v2_GetEventFavorites_Response response;
+        response.set_all_events(query.all_events());
+        response.set_json_favorites("[]");
+        response.set_json_featured("[]");
+        Send(k_EMsgGCCStrike15_v2_GetEventFavorites_Response, response, &request);
+        break;
+    }
+    default:
+        return false;
     }
     return true;
 }
 
-bool HandleServerHello(CsgoRouteCtx &ctx, const gc::GcDecodedPacket &req) {
-    gamecoordinator::tf2::CMsgServerWelcome welcome;
-    welcome.set_min_allowed_version(0);
-    welcome.set_active_version(0);
-    GBE_DIAG_INST(diag::Level::Info, "SERVER_GC", &ctx.gc, "GC_CSGO",
-                  "ServerHello(4007) -> ServerWelcome(4005) wrapped=%d", req.delivery.wrapped ? 1 : 0);
-    return SendReply(ctx, req, 4005u, welcome.SerializeAsString());
-}
-
-bool HandleMatchmakingClientHello(CsgoRouteCtx &ctx, const gc::GcDecodedPacket &req) {
-    using namespace gamecoordinator::csgo;
-    CMsgGCCStrike15_v2_MatchmakingGC2ClientHello hello_resp;
-    hello_resp.set_account_id(ctx.local_steam_id.GetAccountID());
-    hello_resp.set_vac_banned(0);
-    hello_resp.set_player_level(40);
-    hello_resp.set_player_cur_xp(327680000);
-    auto *commend = hello_resp.mutable_commendation();
-    commend->set_cmd_friendly(10);
-    commend->set_cmd_teaching(10);
-    commend->set_cmd_leader(10);
-
-    GBE_DIAG_INST(diag::Level::Info, "CLIENT_GC", &ctx.gc, "GC_CSGO",
-                  "MatchmakingClient2GCHello(9109) -> MatchmakingGC2ClientHello(9110) account=%u wrapped=%d",
-                  ctx.local_steam_id.GetAccountID(), req.delivery.wrapped ? 1 : 0);
-    return SendReply(ctx, req, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientHello, hello_resp.SerializeAsString());
-}
-
-} // namespace
-
-bool HandleCsgoClientMessage(
-    Steam_Game_Coordinator &gc,
-    bool is_server,
-    uint32 app_id,
-    CSteamID local_steam_id,
-    uint32 unMsgType,
-    const void *pubData,
-    uint32 cubData) {
-    if ((unMsgType & gc::kProtoMask) == 0)
-        return false;
-
-    static const gc::GcMessageRouter<CsgoRouteCtx> router = []() {
-        gc::GcMessageRouter<CsgoRouteCtx> r;
-        r.Register(4006u, "CSGO_ClientHello(4006)", &HandleClientHello);
-        r.Register(4007u, "CSGO_ServerHello(4007)", &HandleServerHello);
-        r.Register(gamecoordinator::csgo::k_EMsgGCCStrike15_v2_MatchmakingClient2GCHello,
-                   "CSGO_MatchmakingClient2GCHello(9109)", &HandleMatchmakingClientHello);
-        return r;
-    }();
-
-    gc::GcDecodedPacket decoded{};
-    const uint64 sid64 = local_steam_id.ConvertToUint64();
-    if (gc::MaskEMsg(unMsgType) == gc::kEMsgClientToGC) {
-        if (!gc::DecodeWrappedClientToGcPacket(app_id, sid64, pubData, cubData, decoded))
-            return false;
-    } else {
-        if (!gc::DecodeDirectGcPacket(app_id, sid64, unMsgType, pubData, cubData, decoded))
-            return false;
+void CsgoGcCoordinator::HandleMessage(uint32_t type, const void *data, uint32_t size) {
+    if (!data || size > 4 * 1024 * 1024)
+        return;
+    if (!(type & gc::kProtoMask)) {
+        if (!impl_->server)
+            impl_->HandleLegacy(type, data, size);
+        return;
+    }
+    Impl::Packet packet;
+    uint32_t wireType{};
+    if (size < sizeof(wireType))
+        return;
+    std::memcpy(&wireType, data, sizeof(wireType));
+    if (wireType != type)
+        return;
+    if (gc::MaskEMsg(type) == gc::kEMsgClientToGC) {
+        if (!gc::DecodeWrappedClientToGcPacket(impl_->app, impl_->id, data, size, packet) ||
+            packet.delivery.app_id != impl_->app)
+            return;
+    } else if (!gc::DecodeDirectGcPacket(impl_->app, impl_->id, type, data, size, packet)) {
+        return;
     }
 
-    CsgoRouteCtx ctx{gc, is_server, local_steam_id};
-    return router.Dispatch(ctx, decoded);
+    static const auto router = [] {
+        gc::GcMessageRouter<Impl> routes;
+        for (auto msg : {k_EMsgGCClientHello, k_EMsgGCClientHelloPartner, k_EMsgGCClientHelloPW,
+                         k_EMsgGCClientHelloR2, k_EMsgGCClientHelloR3, k_EMsgGCClientHelloR4, k_EMsgGCServerHello})
+            routes.Register(msg, "CSGO_Hello", &Impl::Hello);
+        for (auto msg :
+             {k_EMsgGCCStrike15_v2_MatchmakingClient2GCHello, k_EMsgGCCStrike15_v2_Party_Register,
+              k_EMsgGCCStrike15_v2_ClientRequestJoinServerData, k_EMsgGCCStrike15_v2_GetEventFavorites_Request})
+            routes.Register(msg, "CSGO_Profile", &Impl::Profile);
+        for (auto msg :
+             {k_EMsgGCRequestInventoryRefresh, k_EMsgGCAdjustItemEquippedState, k_EMsgGCSetItemPositions,
+              k_EMsgGCApplySticker, k_EMsgGCUseItemRequest, k_EMsgGCCasketItemAdd, k_EMsgGCCasketItemExtract,
+              k_EMsgGCCasketItemLoadContents, k_EMsgGCCStrike15_v2_Client2GCEconPreviewDataBlockRequest,
+              k_EMsgGC_IncrementKillCountAttribute})
+            routes.Register(msg, "CSGO_Inventory", &Impl::HandleInventory);
+        return routes;
+    }();
+    router.Dispatch(*impl_, packet);
 }
 
-} // namespace csgo
-} // namespace gbe
+} // namespace gbe::csgo

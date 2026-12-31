@@ -40,7 +40,6 @@
 namespace {
 
 constexpr uint32 kAppIdDota2 = 570u;
-constexpr uint32 kAppIdCsgo  = 730u;
 
 void GcDebugLog(const char *scope, const char *fmt, ...)
 {
@@ -135,7 +134,7 @@ bool Steam_Game_Coordinator::gc_enabled()
     if (gc_profile == GC_PROFILE_DOTA2)
         return settings && settings->get_local_game_id().AppID() == kAppIdDota2;
     if (gc_profile == GC_PROFILE_CSGO)
-        return settings && settings->get_local_game_id().AppID() == kAppIdCsgo;
+        return settings && gbe::csgo::SupportsApp(settings->get_local_game_id().AppID());
 
     return (gc_version >= GC_MIN_VERSION && gc_profile != GC_PROFILE_INVALID);
 }
@@ -192,7 +191,7 @@ void Steam_Game_Coordinator::parse_gc_config()
         if (app_id == kAppIdDota2) {
             gc_profile = GC_PROFILE_DOTA2;
             GcDebugLog("GC_CONFIG", "fell back to Dota2 GC profile for app %u", app_id);
-        } else if (app_id == kAppIdCsgo) {
+        } else if (gbe::csgo::SupportsApp(app_id)) {
             gc_profile = GC_PROFILE_CSGO;
             GcDebugLog("GC_CONFIG", "fell back to CSGO GC profile for app %u", app_id);
         }
@@ -381,6 +380,7 @@ void Steam_Game_Coordinator::initialize_gc()
     }
 
     if (gc_profile == GC_PROFILE_CSGO) {
+        csgo_gc_ = std::make_unique<gbe::csgo::CsgoGcCoordinator>(*this, *settings, *network, *local_storage);
         GcDebugLog("GC_INIT", "initialized CSGO GC profile for app %u", settings->get_local_game_id().AppID());
         return;
     }
@@ -414,6 +414,7 @@ void Steam_Game_Coordinator::shutdown_gc()
         messages_.Sizes().second
     );
 
+    csgo_gc_.reset();
     inventory_.Reset();
     messages_.Reset();
     if (dota_gc_) {
@@ -454,6 +455,9 @@ void Steam_Game_Coordinator::on_client_connected(CSteamID steam_id)
     if (!steam_id.BIndividualAccount())
         return;
 
+    if (csgo_gc_)
+        return csgo_gc_->OnClientConnected(steam_id.ConvertToUint64());
+
     if (dota_gc_ && !dota_gc_->OnClientConnected(steam_id, gc_initialized))
         return;
 
@@ -466,6 +470,9 @@ void Steam_Game_Coordinator::on_client_disconnected(CSteamID steam_id)
 {
     if (!steam_id.BIndividualAccount())
         return;
+
+    if (csgo_gc_)
+        return csgo_gc_->OnClientDisconnected(steam_id.ConvertToUint64());
 
     const bool suppress_user_item_unsubscribe = dota_gc_ && dota_gc_->OnClientDisconnected(steam_id);
     if (!suppress_user_item_unsubscribe)
@@ -525,11 +532,8 @@ EGCResults Steam_Game_Coordinator::SendMessage_( uint32 unMsgType, const void *p
         return k_EGCResultOK;
     }
 
-    if (gc_profile == GC_PROFILE_CSGO && settings &&
-        gbe::csgo::HandleCsgoClientMessage(
-            *this, is_server, settings->get_local_game_id().AppID(),
-            settings->get_local_steam_id(), unMsgType, pubData, cubData)) {
-        GcDebugLog("GC_SEND", "handled by CSGO GC router msg=%u", gbe::gc::MaskEMsg(unMsgType));
+    if (csgo_gc_) {
+        csgo_gc_->HandleMessage(unMsgType, pubData, cubData);
         return k_EGCResultOK;
     }
 
@@ -616,6 +620,13 @@ void Steam_Game_Coordinator::network_callback(Common_Message *msg)
     if (msg->source_id() == settings->get_local_steam_id().ConvertToUint64())
         return;
 
+    if (gc_profile == GC_PROFILE_CSGO &&
+        (msg->has_low_level() || (msg->has_gameserver_items_messages() && msg->gameserver_items_messages().is_gc()))) {
+        if (csgo_gc_)
+            csgo_gc_->OnNetworkMessage(*msg);
+        return;
+    }
+
     if (msg->has_gameserver_items_messages()) {
         switch (msg->gameserver_items_messages().type()) {
             case GameServer_Items_Messages::Request_Inventory:
@@ -672,6 +683,8 @@ void Steam_Game_Coordinator::RunCallbacks()
 
     if (dota_gc_)
         dota_gc_->OnRunCallbacks();
+    if (csgo_gc_)
+        csgo_gc_->OnRunCallbacks();
     messages_.Poll(gbe::gc::MessageQueue::Clock::now());
 
     for (const auto &request : inventory_.Expire()) {
