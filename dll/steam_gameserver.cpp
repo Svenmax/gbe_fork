@@ -71,6 +71,12 @@ bool Steam_GameServer::set_appid(int32 input_appid, const char *game_dir, bool a
     settings->set_game_id(CGameID(appid));
     network->setAppID(appid);
 
+    if (Steam_Client *sc = get_steam_client()) {
+        if (sc->steam_gameserver_game_coordinator) {
+            sc->steam_gameserver_game_coordinator->on_app_id_updated();
+        }
+    }
+
     PRINT_DEBUG("set server appid to %u", appid);
     return true;
 }

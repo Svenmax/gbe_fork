@@ -142,7 +142,7 @@ const LootListItem *CaseOpening::SelectLootListItem(const std::vector<const Loot
         }
     }
 
-    return nullptr;
+    return groups.empty() ? nullptr : Random::Select(groups.back().items);
 }
 
 bool CaseOpening::ShouldMakeStatTrak(const LootListItem &item, const LootList &lootList, bool containsUnusuals) {

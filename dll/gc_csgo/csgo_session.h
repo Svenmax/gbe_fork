@@ -17,15 +17,18 @@ struct CsgoGcCoordinator::Impl {
     const uint32_t app;
     const uint64_t id;
     const bool server;
+    const bool disableNetworking;
     GCConfig config;
     std::unique_ptr<Inventory> inventory;
     gc::GcDeliveryContext delivery;
-    bool welcomed{};
+    enum class ServerWelcome { Pending, Provisional, Confirmed };
+    ServerWelcome serverWelcome{ServerWelcome::Pending};
 
     Impl(Steam_Game_Coordinator &, Settings &, Networking &, Local_Storage &);
     uint32_t AccountId() const { return static_cast<uint32_t>(id); }
     void Send(uint32_t type, const google::protobuf::MessageLite &message, const Packet *request = nullptr);
     bool Hello(const Packet &request);
+    void SendServerWelcome(const Packet *request);
     bool Profile(const Packet &request);
     CMsgGCCStrike15_v2_MatchmakingGC2ClientHello MatchmakingHello() const;
     bool HandleInventory(const Packet &request);
@@ -34,6 +37,7 @@ struct CsgoGcCoordinator::Impl {
 
     // One active game server per client. A server tracks each connected user separately.
     struct Peer {
+        // Zero while the transport is down but the player is still in the game.
         uint64_t session{};
         Clock::time_point nextRequest{};
         CMsgSOCacheSubscribed cache;
@@ -45,6 +49,7 @@ struct CsgoGcCoordinator::Impl {
     Clock::time_point leaseUntil{};
     Clock::time_point nextSnapshot{};
     bool SendLan(uint64_t peer, const InventorySession &message);
+    void EndSubscription(uint64_t owner, Peer &peer);
     void SendSnapshot();
     void ReceiveSnapshot(uint64_t owner, Peer &peer, const CMsgSOCacheSubscribed &cache);
     void ForwardKill(const CMsgIncrementKillCountAttribute &increment);

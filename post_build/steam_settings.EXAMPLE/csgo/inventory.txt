@@ -5,7 +5,7 @@
 		"inventory"		"1"
 		"def_index"		"507"
 		"level"		"1"
-		"quality"		"99"
+		"quality"		"3"
 		"flags"		"0"
 		"origin"		"24"
 		"in_use"		"0"

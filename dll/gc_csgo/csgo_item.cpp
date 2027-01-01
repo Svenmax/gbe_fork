@@ -288,11 +288,11 @@ void Item::ToEconItemPreviewDataBlock(CEconItemPreviewDataBlock &block, uint32_t
         }
         switch (attribute.DefIndex()) {
         case AttributeDefIndex::TexturePrefab:
-            block.set_paintindex(static_cast<uint32_t>(attribute.ValueAs<float>()));
+            block.set_paintindex(FloatToUint32(attribute.ValueAs<float>()));
             break;
 
         case AttributeDefIndex::TextureSeed:
-            block.set_paintseed(static_cast<uint32_t>(attribute.ValueAs<float>()));
+            block.set_paintseed(FloatToUint32(attribute.ValueAs<float>()));
             break;
 
         case AttributeDefIndex::TextureWear:

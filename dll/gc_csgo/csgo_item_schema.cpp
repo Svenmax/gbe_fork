@@ -104,14 +104,24 @@ Rarity LootListItem::CaseRarity() const {
 ItemSchema::ItemSchema(const GCConfig &config) : config(config) {
     // items_extra.txt augments the game's public schema, but is optional.
     std::error_code ec;
-    bool extra = fs::is_regular_file(config.m_extraSchemaPath, ec);
-    KeyValueRead itemSchemaRead{extra ? config.m_extraSchemaPath : config.m_itemSchemaPath};
-    if (!itemSchemaRead.Good() || (extra && !itemSchemaRead.MergeToFromFile(config.m_itemSchemaPath))) {
+    const bool hasExtra = fs::is_regular_file(config.m_extraSchemaPath, ec) && !ec;
+    std::optional<KeyValueRead> itemSchemaRead;
+    if (hasExtra) {
+        itemSchemaRead.emplace(config.m_extraSchemaPath);
+        if (!itemSchemaRead->Good() || !itemSchemaRead->MergeToFromFile(config.m_itemSchemaPath)) {
+            // A failed merge can leave a partially modified tree. Reparse the base in a fresh reader.
+            GBE_DIAG_WARN("GC_CSGO", "Failed to load combined item schema, retrying without items_extra.txt");
+            itemSchemaRead.emplace(config.m_itemSchemaPath);
+        }
+    } else {
+        itemSchemaRead.emplace(config.m_itemSchemaPath);
+    }
+    if (!itemSchemaRead->Good()) {
         GBE_DIAG_WARN("GC_CSGO", "Item definitions unavailable, using built-in attribute types");
         return;
     }
 
-    const KeyValue &itemSchema = itemSchemaRead.Root();
+    const KeyValue &itemSchema = itemSchemaRead->Root();
 
     const KeyValue *itemsGame = itemSchema.GetSubkey("items_game");
     if (!itemsGame) {
@@ -201,7 +211,7 @@ static uint32_t SupplyCrateSeriesFromItemInfo(const ItemInfo &info) {
 
     // this can be either a float or an int
     if (std::holds_alternative<float>(attribute->value)) {
-        return static_cast<uint32_t>(std::get<float>(attribute->value));
+        return FloatToUint32(std::get<float>(attribute->value));
     } else if (std::holds_alternative<uint32_t>(attribute->value)) {
         return std::get<uint32_t>(attribute->value);
     }
@@ -306,9 +316,15 @@ bool ItemSchema::ItemDescForLootListItem(const LootListItem &lootListItem, bool 
     return true;
 }
 
-const ItemSet *ItemSchema::ItemSetFromItemAndKit(ItemDefIndex item, uint32_t kit) const {
+std::pair<const ItemSet *, Rarity> ItemSchema::FindPaintedItem(ItemDefIndex item, float paintKit) const {
+    const auto kit = FloatToUint32(paintKit);
+    if (!kit || static_cast<float>(kit) != paintKit)
+        return {};
     auto it = m_itemToSet.find(ItemToSetKey(item, kit));
-    return (it != m_itemToSet.end()) ? &m_itemSets[it->second] : nullptr;
+    if (it == m_itemToSet.end())
+        return {};
+    const auto &[index, rarity] = it->second;
+    return {&m_itemSets[index], rarity};
 }
 
 bool ItemSchema::GetCraftOutput(const LootListItem &item, float wear, bool statTrak, ItemDesc &desc) const {
@@ -522,8 +538,7 @@ void ItemSchema::ParseItemAttribute(ItemInfo &itemInfo, const KeyValue &attribut
             break;
 
         case AttributeType::Uint32:
-
-            attribute->value = static_cast<uint32_t>(FromString<int>(valueString));
+            attribute->value = FromString<uint32_t>(valueString);
             break;
 
         case AttributeType::String:
@@ -834,14 +849,13 @@ void ItemSchema::ParseItemSets(const KeyValue *itemSetsKey) {
 
         for (const KeyValue &itemKv : itemsKv->Subkeys()) {
             LootListItem item;
-            if (!ParseLootListItem(item, itemKv.Name(), false)) {
-                // not expected to happen actually
+            if (!ParseLootListItem(item, itemKv.Name(), false) || item.type != LootListItemPaintable) {
                 continue;
             }
 
             uint64_t key = ItemToSetKey(item.itemDefIndex, item.kitDefIndex);
 
-            m_itemToSet.try_emplace(key, setIndex);
+            m_itemToSet.try_emplace(key, setIndex, item.rarity);
 
             itemSet.items.push_back(item);
         }

@@ -53,6 +53,12 @@ struct NonCopyable {
     NonCopyable &operator=(const NonCopyable &) = delete;
 };
 
+inline uint32_t FloatToUint32(float value) noexcept {
+    if (!(value >= 0.0f) || value >= 4294967296.0f)
+        return 0;
+    return static_cast<uint32_t>(value);
+}
+
 inline FILE *OpenFile(const fs::path &file, bool write) {
 #ifdef _WIN32
     return _wfopen(file.c_str(), write ? L"wb" : L"rb");

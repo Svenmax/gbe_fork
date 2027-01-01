@@ -42,11 +42,22 @@ void Inventory::ImportLegacy(const std::vector<Econ_Item> &items, bool compactId
                     float value;
                     std::memcpy(&value, attr.value_bytes.data(), sizeof(value));
                     item.attributes.emplace_back(def, value);
+                    if (def == AttributeDefIndex::TexturePrefab) {
+                        const auto [set, rarity] = m_itemSchema.FindPaintedItem(item.defIndex, value);
+                        if (set)
+                            item.rarity = rarity;
+                    }
                 }
             }
         }
-        if (!old.custom_name.empty())
-            item.attributes.emplace_back(AttributeDefIndex::CustomName, old.custom_name);
+        if (!old.custom_name.empty()) {
+            const bool hasCustomName = std::any_of(item.attributes.begin(), item.attributes.end(),
+                                                   [](const ItemAttribute &attribute) {
+                                                       return attribute.DefIndex() == AttributeDefIndex::CustomName;
+                                                   });
+            if (!hasCustomName)
+                item.attributes.emplace_back(AttributeDefIndex::CustomName, old.custom_name);
+        }
         m_items.try_emplace(ComposeItemId(AccountId(), low), low, std::move(item));
     }
 }

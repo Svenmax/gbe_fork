@@ -234,18 +234,21 @@ Item &Inventory::CreateItem(InventoryModify &modify, ItemDesc &&desc) {
 
 void Inventory::ReadFromFile() {
     std::error_code ec;
-    bool saved = fs::exists(m_path, ec);
+    const bool hasSavePath = !m_path.empty();
+    const bool saved = hasSavePath && fs::exists(m_path, ec);
     // The same default item may be selected for more than one team.
     KeyValueRead inventoryRead{saved ? m_path : m_config.m_initialInventory, false};
     if (!inventoryRead.Good()) {
         // Preserve an unreadable save for manual recovery.
-        m_canWrite = !saved && !ec;
-        if (!m_canWrite)
+        m_canWrite = hasSavePath && !saved && !ec;
+        if (hasSavePath && !m_canWrite)
             GBE_DIAG_ERROR("GC_CSGO", "Inventory unreadable, saving disabled");
         return;
     }
+    m_canWrite = hasSavePath && !ec;
 
     const KeyValue &inventoryKey = inventoryRead.Root();
+    size_t skipped = 0;
 
     auto version = inventoryKey.GetNumber<uint64_t>("version", 1);
     if (version && version < UINT64_MAX)
@@ -255,6 +258,10 @@ void Inventory::ReadFromFile() {
         m_items.reserve(itemsKey->Subkeys().size());
 
         for (const KeyValue &itemKey : itemsKey->Subkeys()) {
+            if (!itemKey.GetNumber<uint32_t>("def_index")) {
+                ++skipped;
+                continue;
+            }
             uint32_t lowItemId = FromString<uint32_t>(itemKey.Name());
             CreateItem(lowItemId, itemKey);
         }
@@ -266,15 +273,33 @@ void Inventory::ReadFromFile() {
 
         for (const KeyValue &defaultEquipKey : defaultEquipsKey->Subkeys()) {
             uint32_t defIndex = FromString<uint32_t>(defaultEquipKey.Name());
+            if (!defIndex) {
+                ++skipped;
+                continue;
+            }
             uint32_t classId = defaultEquipKey.GetNumber<uint32_t>("class_id");
             uint32_t slotId = defaultEquipKey.GetNumber<uint32_t>("slot_id");
-            m_defaultEquips.emplace_back(defIndex, classId, slotId);
+            auto existing = std::find_if(m_defaultEquips.begin(), m_defaultEquips.end(),
+                                         [classId, slotId](const DefaultEquip &equip) {
+                                             return equip.classId == classId && equip.slotId == slotId;
+                                         });
+            if (existing != m_defaultEquips.end())
+                existing->defIndex = defIndex;
+            else
+                m_defaultEquips.emplace_back(defIndex, classId, slotId);
         }
+    }
+
+    // A valid KeyValues document can still contain unreadable records. Keep
+    // the usable items in memory, but never replace a partially loaded save.
+    if (skipped && saved) {
+        m_canWrite = false;
+        GBE_DIAG_ERROR("GC_CSGO", "Skipped %zu invalid inventory entries, saving disabled", skipped);
     }
 }
 
 void Inventory::WriteToFile() const {
-    if (!m_canWrite)
+    if (!m_canWrite || m_path.empty())
         return;
     auto temporary = m_path;
     temporary += ".tmp";
@@ -319,6 +344,7 @@ void Inventory::WriteToFile() const {
         if (!ec)
             return;
     }
+    fs::remove(temporary, ec);
     GBE_DIAG_ERROR("GC_CSGO", "Failed to replace saved inventory");
 }
 
@@ -416,6 +442,8 @@ bool Inventory::EquipItem(InventoryModify &modify, uint64_t itemId, uint32_t cla
 
     uint32_t defIndex, paintKitIndex;
     if (IsDefaultItemId(itemId, defIndex, paintKitIndex)) {
+        if (!defIndex)
+            return false;
         // if an item is equipped in this slot, unequip it first
         UnequipItem(modify, classId, slotId);
 
@@ -450,7 +478,7 @@ InventoryChangeMessages Inventory::RemoveItem(uint64_t itemId) {
 InventoryChangeMessages Inventory::UseItem(uint64_t itemId) {
     InventoryModify modify;
     Item *item = FindItem(itemId);
-    if (!item) {
+    if (!item || GetCasketId(*item)) {
         return {};
     }
 
@@ -509,7 +537,8 @@ InventoryChangeMessages Inventory::SetItemPositions(const CMsgSetItemPositions &
             return {};
         uint64_t itemId =
             position.has_item_id() ? position.item_id() : ComposeItemId(AccountId(), position.legacy_item_id());
-        if (!FindItem(itemId)) {
+        const Item *item = FindItem(itemId);
+        if (!item || GetCasketId(*item)) {
             return {};
         }
     }
@@ -552,7 +581,7 @@ InventoryChangeMessages Inventory::ApplySticker(const CMsgApplySticker &message)
     Item *item = nullptr;
     if (!message.baseitem_defidx()) {
         item = FindItem(message.item_item_id());
-        if (!item) {
+        if (!item || GetCasketId(*item)) {
             return {};
         }
     }
@@ -612,7 +641,7 @@ static bool HasStickers(const Item &item) {
 InventoryChangeMessages Inventory::ScrapeSticker(const CMsgApplySticker &message) {
     InventoryModify modify;
     Item *item = FindItem(message.item_item_id());
-    if (!item) {
+    if (!item || GetCasketId(*item)) {
         return {};
     }
 
@@ -660,7 +689,7 @@ InventoryChangeMessages Inventory::IncrementKillCountAttribute(uint64_t itemId, 
 InventoryChangeMessages Inventory::NameItem(uint64_t nameTagId, uint64_t itemId, std::string_view name) {
     InventoryModify modify;
     Item *item = FindItem(itemId);
-    if (!item) {
+    if (!item || GetCasketId(*item)) {
         return {};
     }
 
@@ -714,7 +743,7 @@ InventoryChangeMessages Inventory::NameBaseItem(uint64_t nameTagId, uint32_t def
 InventoryChangeMessages Inventory::RemoveItemName(uint64_t itemId) {
     InventoryModify modify;
     Item *item = FindItem(itemId);
-    if (!item || !item->HasAttribute(AttributeDefIndex::CustomName)) {
+    if (!item || GetCasketId(*item) || !item->HasAttribute(AttributeDefIndex::CustomName)) {
         return {};
     }
 
@@ -835,27 +864,26 @@ InventoryChangeMessages Inventory::CasketItemExtract(uint64_t casketId, uint64_t
 
 constexpr size_t CraftInputItemCount = 10;
 
-// get the item set the item belongs to
-static const ItemSet *GetItemSet(const Item &item, const ItemSchema &itemSchema) {
-    uint32_t paintKit = static_cast<uint32_t>(item.GetAttributeValue<float>(AttributeDefIndex::TexturePrefab));
-    if (!paintKit)
-        return nullptr;
-    return itemSchema.ItemSetFromItemAndKit(item.DefIndex(), paintKit);
-}
-
 static bool SelectCraftOutputItem(const Item *(&inputItems)[CraftInputItemCount], const ItemSchema &itemSchema,
                                   ItemDesc &outputDesc) {
     std::vector<const LootListItem *> choices;
     auto rarity = inputItems[0]->GetRarity();
+    if (rarity < Rarity::Common || rarity >= Rarity::Ancient)
+        return false;
     for (const auto *item : inputItems) {
-        const ItemSet *set = GetItemSet(*item, itemSchema);
-        if (!set || item->GetRarity() != rarity ||
+        // Older saves may have assigned Common to every imported finish.
+        const auto [set, schemaRarity] = itemSchema.FindPaintedItem(
+            item->DefIndex(), item->GetAttributeValue<float>(AttributeDefIndex::TexturePrefab));
+        if (!set || schemaRarity != rarity || item->GetRarity() != rarity ||
             item->HasAttribute(AttributeDefIndex::KillEater) !=
                 inputItems[0]->HasAttribute(AttributeDefIndex::KillEater))
             return false;
+        const size_t beforeCount = choices.size();
         for (const auto &candidate : set->items)
-            if (FromEnum(candidate.rarity) == FromEnum(rarity) + 1)
+            if (FromEnum(candidate.rarity) == FromEnum(rarity) + 1 && candidate.rarity <= Rarity::Ancient)
                 choices.push_back(&candidate);
+        if (choices.size() == beforeCount)
+            return false;
     }
     if (choices.empty())
         return false;

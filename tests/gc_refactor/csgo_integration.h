@@ -125,6 +125,84 @@ void customization(GC &gc, uint32 type, uint64 id) {
     REQUIRE(notice.request() == type && notice.item_id_size() == 1 && notice.item_id(0) == id);
 }
 
+#include "csgo_inventory_tests.h"
+
+void test_server_recovery(GC &server, GC &client, uint64 owner, uint64 weapon, uint64 other) {
+    std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    auto checkLoadout = [&](bool wrapped, uint32 position) {
+        auto loadout = read<cs::CMsgSOCacheSubscribed>(server, 24, wrapped);
+        REQUIRE(loadout.owner() == owner && loadout.objects(0).object_data_size() == 1);
+        const auto item = find(loadout, 1);
+        REQUIRE(item.id() == weapon && item.inventory() == position);
+        empty(server);
+    };
+    // The first real server hello may arrive before or after the provisional
+    // direct welcome and subscription have been read.
+    for (bool consumeDirect : {false, true}) {
+        server.shutdown_gc();
+        REQUIRE(!server.is_gc_initialized());
+        server.on_client_connected(CSteamID(owner));
+        REQUIRE(server.is_gc_initialized());
+        if (consumeDirect) {
+            read<cs::CMsgClientWelcome>(server, 4005);
+            checkLoadout(false, 1);
+        }
+        server_hello(server, true);
+        checkLoadout(true, 1);
+        server_hello(server, true);
+        empty(server);
+        if (!consumeDirect) {
+            server.on_client_disconnected(CSteamID(owner));
+            REQUIRE(read<cs::CMsgSOCacheUnsubscribed>(server, 25, true).owner() == owner);
+        }
+    }
+
+    Common_Message event;
+    event.set_source_id(owner);
+    auto transport = [&](Low_Level::Types type) {
+        event.mutable_low_level()->set_type(type);
+        server.csgo_coordinator()->OnNetworkMessage(event);
+        server.csgo_coordinator()->OnRunCallbacks();
+    };
+    transport(Low_Level::DISCONNECT);
+    REQUIRE(read<cs::CMsgSOCacheUnsubscribed>(server, 25, true).owner() == owner);
+    transport(Low_Level::DISCONNECT);
+    empty(server);
+    cs::CMsgIncrementKillCountAttribute increment;
+    increment.set_killer_account_id(static_cast<uint32>(owner));
+    increment.set_item_id(weapon);
+    increment.set_amount(2);
+    auto kill = [&] { send_request(server, 1074, true, increment.SerializeAsString()); };
+    kill();
+    empty(client);
+    // Reconnection must fetch the current snapshot even if the game never
+    // called on_client_connected again. A replay of the old cache would be stale.
+    cs::CMsgSetItemPositions move;
+    auto *position = move.add_item_positions();
+    position->set_item_id(weapon);
+    position->set_position(42);
+    send_request(client, 1077, true, move.SerializeAsString());
+    REQUIRE(update(client, owner, true).inventory() == 42);
+    empty(server);
+    transport(Low_Level::CONNECT);
+    checkLoadout(true, 42);
+    transport(Low_Level::CONNECT);
+    empty(server);
+    increment.set_item_id(other); // unequipped
+    kill();
+    empty(client);
+    increment.set_item_id(weapon);
+    kill();
+    REQUIRE(attr(update(client, owner, true), 80) == 14);
+    REQUIRE(attr(update(server, owner, true), 80) == 14);
+    server.on_client_disconnected(CSteamID(owner));
+    REQUIRE(read<cs::CMsgSOCacheUnsubscribed>(server, 25, true).owner_soid().id() == owner);
+    transport(Low_Level::CONNECT);
+    empty(server);
+    kill();
+    empty(client);
+}
+
 void run(Steam_Client &sc, uint32 app) {
     auto &client = *sc.steam_game_coordinator;
     auto &server = *sc.steam_gameserver_game_coordinator;
@@ -136,13 +214,18 @@ void run(Steam_Client &sc, uint32 app) {
         nlohmann::json previous = nlohmann::json::parse(R"json(
           {"9":{"definition":16,"inventory_pos":38,"custom_name":"Legacy",
                 "equip_states":[{"class":3,"slot":14}],
-                "attributes":[{"definition":80,"value_int":77}]}}
+                "attributes":[{"definition":80,"value_int":77},{"definition":111,"value_string":"AttrName"}]}}
         )json");
         REQUIRE(sc.local_storage->write_json_file("", "items.json", previous));
         client.initialize_gc();
         auto item = find(hello(client, owner, false, false), 9);
         REQUIRE(item.def_index() == 16 && item.inventory() == 38 && attr(item, 80) == 77);
         REQUIRE(item.equipped_state_size() == 1 && item.equipped_state(0).new_slot() == 14);
+        int nameAttrs = 0;
+        for (const auto &a : item.attribute())
+            if (a.def_index() == 111)
+                ++nameAttrs;
+        REQUIRE(nameAttrs == 1);
         nlohmann::json after;
         REQUIRE(sc.local_storage->load_json_file("", "items.json", after) && previous == after);
         std::puts("[PASS] CS:GO previous GBE items.json import");
@@ -176,31 +259,17 @@ void run(Steam_Client &sc, uint32 app) {
     if (!fixtures)
         return;
 
-    REQUIRE(cache.objects(0).object_data_size() == 18);
+    test_partial_save(owner);
+    test_schema_fallbacks();
+    test_legacy_crafting();
+    std::puts("[PASS] CS:GO partial save protection, schema fallback, crate series bounds and legacy trade-ups");
+    REQUIRE(cache.objects(0).object_data_size() == 19);
     const auto weapon = find(cache, 1);
     const auto other = find(cache, 2).id();
     REQUIRE(weapon.def_index() == 7 && weapon.rarity() == 6 && weapon.equipped_state_size() == 1);
     REQUIRE(attr(weapon, 80) == 12 && attr(weapon, 6) == 0x42180000u);
-    // Dedicated and local listen servers use the same wire format. GBE network
-    // sockets are disabled for these profiles.
-    server_hello(server, false);
-    server.on_client_connected(CSteamID(owner));
-    auto loadout = read<cs::CMsgSOCacheSubscribed>(server, 24);
-    REQUIRE(loadout.objects(0).object_data_size() == 1 && find(loadout, 1).id() == weapon.id());
-    cs::CMsgIncrementKillCountAttribute increment;
-    increment.set_killer_account_id(static_cast<uint32>(owner));
-    increment.set_item_id(other); // unequipped
-    increment.set_amount(2);
-    send_request(server, 1074, false, increment.SerializeAsString());
-    empty(client);
-    increment.set_item_id(weapon.id());
-    send_request(server, 1074, false, increment.SerializeAsString());
-    REQUIRE(attr(update(client, owner, true), 80) == 14);
-    REQUIRE(attr(update(server, owner), 80) == 14);
-    server.on_client_disconnected(CSteamID(owner));
-    REQUIRE(read<cs::CMsgSOCacheUnsubscribed>(server, 25).owner_soid().id() == owner);
-    send_request(server, 1074, false, increment.SerializeAsString());
-    empty(client);
+    test_server_recovery(server, client, owner, weapon.id(), other);
+    std::puts("[PASS] CS:GO late server hello, transport reconnect and player removal");
 
     cs::CMsgGCCStrike15_v2_ClientRequestJoinServerData join;
     join.set_server_ip(0x7f000001);
@@ -215,6 +284,8 @@ void run(Steam_Client &sc, uint32 app) {
     send_request(client, 9189, true, lobby.SerializeAsString());
     REQUIRE(read<cs::CMsgGCCStrike15_v2_Party_Register>(client, 9189, true).id() == 321);
 
+    equip(client, 0xF000000000000000ULL, 3, 2); // zero defIndex default item must be rejected
+    empty(client);
     equip(client, 0, 3, 2);
     REQUIRE(read<cs::CMsgSOSingleObject>(client, 23).type_id() == 43);
     equip(client, other, 3, 14, true);
@@ -276,7 +347,7 @@ void run(Steam_Client &sc, uint32 app) {
     client.initialize_gc();
     auto saved = hello(client, owner, false, true);
     REQUIRE(saved.objects(3).object_data_size() == 0 && attr(find(saved, 1), 80) == 14);
-    REQUIRE(saved.objects(0).object_data_size() == 15 && find(saved, 2).inventory() == 55);
+    REQUIRE(saved.objects(0).object_data_size() == 16 && find(saved, 2).inventory() == 55);
     REQUIRE(find(saved, 2).equipped_state_size() == 1 && find(saved, 1).rarity() == 6);
     REQUIRE(find(saved, static_cast<uint32>(drop.id())).id() == drop.id());
     cs::CMsgGCCStrike15_v2_Client2GCEconPreviewDataBlockRequest query;
@@ -309,7 +380,24 @@ void run(Steam_Client &sc, uint32 app) {
     REQUIRE(read<cs::CMsgSOMultipleObjects>(client, 26).objects_modified_size() == 2);
     customization(client, 1013, casket.casket_item_id());
     equip(client, other, 3, 14);
+    entry->set_position(56);
+    send_request(client, 1077, false, move.SerializeAsString());
+    legacy(client, 1006, 0, other, std::string("\0NoCasket\0", 10));
     empty(client);
+    // Sealed spray inside a casket must not be unsealed.
+    cs::CMsgCasketItem sprayCasket;
+    sprayCasket.set_casket_item_id(find(saved, 7).id());
+    sprayCasket.set_item_item_id(find(saved, 8).id());
+    send_request(client, 1092, false, sprayCasket.SerializeAsString());
+    REQUIRE(read<cs::CMsgSOMultipleObjects>(client, 26).objects_modified_size() == 2);
+    customization(client, 1013, sprayCasket.casket_item_id());
+    cs::CMsgUseItem useCasketed;
+    useCasketed.set_item_id(find(saved, 8).id());
+    send_request(client, 1025, false, useCasketed.SerializeAsString());
+    empty(client);
+    send_request(client, 1093, false, sprayCasket.SerializeAsString());
+    REQUIRE(read<cs::CMsgSOMultipleObjects>(client, 26).objects_modified_size() == 2);
+    customization(client, 1014, sprayCasket.casket_item_id());
     client.shutdown_gc();
     client.initialize_gc();
     auto closed = hello(client, owner, false, true);
@@ -317,7 +405,8 @@ void run(Steam_Client &sc, uint32 app) {
     send_request(client, 1094, false, casket.SerializeAsString());
     cs::CSOEconItem stored;
     REQUIRE(stored.ParseFromString(read<cs::CMsgSOSingleObject>(client, 21).object_data()));
-    REQUIRE(stored.id() == other && stored.equipped_state_size() == 0 && attr(stored, 272) == 7);
+    REQUIRE(stored.id() == other && stored.inventory() == 55 && stored.equipped_state_size() == 0 &&
+            attr(stored, 272) == 7);
     customization(client, 1012, casket.casket_item_id());
     send_request(client, 1093, false, casket.SerializeAsString());
     REQUIRE(read<cs::CMsgSOMultipleObjects>(client, 26).objects_modified_size() == 2);
@@ -333,19 +422,23 @@ void run(Steam_Client &sc, uint32 app) {
     REQUIRE(spray.equipped_state_size() == 1 && spray.equipped_state(0).new_slot() == 56);
     customization(client, cs::k_EGCItemCustomizationNotification_GraffitiUnseal, spray.id());
 
-    // A trade-up must consume ten distinct items and return one higher grade.
-    auto craft = [&](bool duplicate) {
+    // A trade-up must consume ten distinct items, all from collections with a higher grade.
+    auto craft = [&](bool duplicate, bool deadEnd) {
         std::string request("\x01\0", 2);
         AppendFixed64LE(request, kJobIdNil);
         AppendFixed64LE(request, kJobIdNil);
         AppendFixed32LE(request, 10u << 16);
-        for (uint32 i = 10; i < 20; ++i)
-            AppendFixed64LE(request, find(saved, duplicate ? 10 : i).id());
+        for (uint32 i = 10; i < 20; ++i) {
+            const uint32 low = duplicate ? 10 : (deadEnd && i == 19 ? 20 : i);
+            AppendFixed64LE(request, find(saved, low).id());
+        }
         REQUIRE(client.SendMessage_(1002, request.data(), request.size()) == k_EGCResultOK);
     };
-    craft(true);
+    craft(true, false);
     empty(client);
-    craft(false);
+    craft(false, true);
+    empty(client);
+    craft(false, false);
     std::set<uint64> traded;
     for (int i = 0; i < 10; ++i) {
         cs::CSOEconItem input;

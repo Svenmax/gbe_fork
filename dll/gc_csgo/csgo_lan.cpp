@@ -1,6 +1,7 @@
 // Adapted from csgo_gc (c) 2024-2026 Mikko Kokko and Theeto. See LICENSE.
 #include "csgo_session.h"
 #include "csgo_random.h"
+#include "diag/gbe_diag_log.h"
 #include "dll/steam_game_coordinator.h"
 #include "dll/dll.h"
 #include <map>
@@ -9,7 +10,7 @@ namespace gbe::csgo {
 namespace {
 using namespace std::chrono_literals;
 constexpr size_t MaxSessionBytes = 256 * 1024;
-constexpr int MaxEquipped = 64;
+constexpr int MaxEquipped = 256;
 using ObjectKey = std::pair<int, uint64_t>;
 using Objects = std::map<ObjectKey, std::string>;
 
@@ -76,8 +77,10 @@ bool CsgoGcCoordinator::Impl::SendLan(uint64_t peer, const InventorySession &mes
     data->set_gc_payload(message.SerializeAsString());
     // GBE disables even loopback sends in offline mode. A local listen server
     // can still exchange the same validated packets without opening sockets.
-    auto *client = get_steam_client();
-    if (client->settings_client->disable_networking) {
+    if (disableNetworking) {
+        auto *client = get_steam_client();
+        if (!client)
+            return false;
         auto *endpoint = server ? client->steam_game_coordinator : client->steam_gameserver_game_coordinator;
         auto *other = endpoint ? endpoint->csgo_coordinator() : nullptr;
         if (!other || other->impl_->id != peer || other->impl_->app != app)
@@ -98,18 +101,25 @@ void CsgoGcCoordinator::OnClientConnected(uint64_t id) {
     OnRunCallbacks();
 }
 
+void CsgoGcCoordinator::Impl::EndSubscription(uint64_t owner, Peer &peer) {
+    if (peer.cache.has_version()) {
+        CMsgSOCacheUnsubscribed unsub;
+        SetOwner(unsub, owner);
+        Send(k_ESOMsg_CacheUnsubscribed, unsub);
+    }
+    peer = {};
+}
+
 void CsgoGcCoordinator::OnClientDisconnected(uint64_t id) {
     auto it = impl_->players.find(id);
     if (it == impl_->players.end())
         return;
-    InventorySession stop;
-    stop.set_kind(InventorySession::DISCONNECT);
-    stop.set_session(it->second.session);
-    impl_->SendLan(id, stop);
-    if (it->second.cache.has_version()) {
-        CMsgSOCacheUnsubscribed unsub;
-        SetOwner(unsub, id);
-        impl_->Send(k_ESOMsg_CacheUnsubscribed, unsub);
+    if (it->second.session) {
+        InventorySession stop;
+        stop.set_kind(InventorySession::DISCONNECT);
+        stop.set_session(it->second.session);
+        impl_->SendLan(id, stop);
+        impl_->EndSubscription(id, it->second);
     }
     impl_->players.erase(it);
 }
@@ -124,7 +134,7 @@ void CsgoGcCoordinator::OnRunCallbacks() {
         return;
     }
     for (auto &[id, peer] : impl_->players) {
-        if (now < peer.nextRequest)
+        if (!peer.session || now < peer.nextRequest)
             continue;
         InventorySession request;
         request.set_kind(InventorySession::REQUEST);
@@ -148,15 +158,15 @@ void CsgoGcCoordinator::Impl::ReceiveSnapshot(uint64_t owner, Peer &peer, const 
     if (cache.version() <= peer.cache.version())
         return;
     Objects before, after;
-    if (!IndexSnapshot(owner, cache, after))
+    if (!IndexSnapshot(owner, cache, after)) {
+        GBE_DIAG_WARN("GC_CSGO", "Rejected invalid CS:GO LAN snapshot from %llu (version=%llu, groups=%d)",
+                      static_cast<unsigned long long>(owner), static_cast<unsigned long long>(cache.version()),
+                      cache.objects_size());
         return;
+    }
     if (!peer.cache.has_version()) {
-        if (!welcomed) {
-            Packet hello;
-            hello.delivery = delivery;
-            hello.inner_emsg = k_EMsgGCServerHello;
-            Hello(hello);
-        }
+        if (serverWelcome == ServerWelcome::Pending)
+            SendServerWelcome(nullptr);
         Send(k_ESOMsg_CacheSubscribed, cache);
     } else {
         if (!IndexSnapshot(owner, peer.cache, before))
@@ -222,11 +232,19 @@ void CsgoGcCoordinator::OnNetworkMessage(const Common_Message &message) {
     const auto source = message.source_id();
     auto &state = *impl_;
     if (message.has_low_level()) {
-        if (message.low_level().type() == Low_Level::DISCONNECT) {
-            if (state.server)
-                OnClientDisconnected(source);
-            else if (state.serverId == source)
-                state.serverId = 0;
+        const auto type = message.low_level().type();
+        if (state.server) {
+            // A transport reconnect may occur without another game join.
+            // Only the game's leave callback removes player membership.
+            auto peer = state.players.find(source);
+            if (peer == state.players.end())
+                return;
+            if (type == Low_Level::DISCONNECT)
+                state.EndSubscription(source, peer->second);
+            else if (type == Low_Level::CONNECT && !peer->second.session)
+                OnClientConnected(source);
+        } else if (type == Low_Level::DISCONNECT && state.serverId == source) {
+            state.serverId = 0;
         }
         return;
     }
@@ -245,6 +263,7 @@ void CsgoGcCoordinator::OnNetworkMessage(const Common_Message &message) {
         if (packet.kind() == InventorySession::SNAPSHOT && packet.has_cache())
             state.ReceiveSnapshot(source, peer->second, packet.cache());
         if (packet.kind() == InventorySession::ACKNOWLEDGE && peer->second.cache.has_version() &&
+            packet.has_acknowledgement() && packet.acknowledgement().has_iteminfo() &&
             packet.acknowledgement().iteminfo().accountid() == static_cast<uint32_t>(source))
             state.Send(k_EMsgGCItemAcknowledged, packet.acknowledgement());
         return;
@@ -265,7 +284,7 @@ void CsgoGcCoordinator::OnNetworkMessage(const Common_Message &message) {
                Impl::Clock::now() < state.leaseUntil) {
         if (packet.kind() == InventorySession::DISCONNECT)
             state.serverId = 0;
-        if (packet.kind() == InventorySession::KILL_COUNT) {
+        if (packet.kind() == InventorySession::KILL_COUNT && packet.has_increment()) {
             const auto &inc = packet.increment();
             if (inc.killer_account_id() == state.AccountId() && !inc.event_type() && inc.amount() &&
                 inc.amount() <= 1000 && state.inventory->IsEquipped(inc.item_id()))

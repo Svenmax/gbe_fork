@@ -123,7 +123,7 @@ class ItemSchema {
     bool ItemDescForLootListItem(const LootListItem &lootListItem, bool statTrak, ItemOrigin origin,
                                  UnacknowledgedType unacknowledgedType, ItemDesc &desc) const;
 
-    const ItemSet *ItemSetFromItemAndKit(ItemDefIndex item, uint32_t kit) const;
+    std::pair<const ItemSet *, Rarity> FindPaintedItem(ItemDefIndex item, float paintKit) const;
 
     bool GetCraftOutput(const LootListItem &item, float wear, bool statTrak, ItemDesc &desc) const;
 
@@ -167,8 +167,8 @@ class ItemSchema {
 
     std::vector<ItemSet> m_itemSets;
 
-    // look up what set item belongs to, paint kit and item def index combined into u64
-    std::unordered_map<uint64_t, size_t> m_itemToSet;
+    // A weapon can occur with different grades in the same collection.
+    std::unordered_map<uint64_t, std::pair<size_t, Rarity>> m_itemToSet;
 };
 
 } // namespace gbe::csgo

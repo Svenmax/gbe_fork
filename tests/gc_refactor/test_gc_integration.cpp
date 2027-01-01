@@ -1,6 +1,11 @@
 #define STEAM_API_FUNCTIONS_IMPL
 #include "dll/steam_game_coordinator.h"
 #include "dll/dll.h"
+#include "gc_csgo/csgo_config.h"
+#include "gc_csgo/csgo_gc_coordinator.h"
+#include "gc_csgo/csgo_inventory.h"
+#include "gc_csgo/csgo_inventory_messages.h"
+#include "gc_csgo/csgo_item_schema.h"
 #include "dota2/dota_gc_coordinator.h"
 #include "dota2/dota_lobby_kv.h"
 #include "dota2/dota_so_proto_builders.h"
@@ -9,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <set>
 #include <thread>
 #include <csgo/csgo_gcmessages.pb.h>

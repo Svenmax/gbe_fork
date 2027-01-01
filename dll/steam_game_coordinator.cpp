@@ -368,6 +368,10 @@ Steam_Game_Coordinator::~Steam_Game_Coordinator()
 
 void Steam_Game_Coordinator::initialize_gc()
 {
+    if (gc_profile == GC_PROFILE_INVALID) {
+        parse_gc_config();
+    }
+
     if (!gc_enabled() || gc_initialized)
         return;
 
@@ -454,6 +458,13 @@ void Steam_Game_Coordinator::on_client_connected(CSteamID steam_id)
 {
     if (!steam_id.BIndividualAccount())
         return;
+
+    if (!gc_initialized && gc_profile == GC_PROFILE_INVALID) {
+        parse_gc_config();
+    }
+    if (!gc_initialized && gc_profile == GC_PROFILE_CSGO) {
+        initialize_gc();
+    }
 
     if (csgo_gc_)
         return csgo_gc_->OnClientConnected(steam_id.ConvertToUint64());

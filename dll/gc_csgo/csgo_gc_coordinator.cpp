@@ -16,14 +16,18 @@ CsgoGcCoordinator::Impl::Impl(Steam_Game_Coordinator &host, Settings &settings, 
                               Local_Storage &storage)
     : host(host), network(network), app(settings.get_local_game_id().AppID()),
       id(settings.get_local_steam_id().ConvertToUint64()), server(host.is_server_gc()),
+      disableNetworking(settings.disable_networking),
       config(fs::u8path(Local_Storage::get_game_settings_path()) / "csgo"),
       delivery(gc::GcDeliveryContext::Direct(app, id)) {
     if (!server) {
-        auto path = fs::u8path(storage.get_path(Local_Storage::inventory_storage_folder));
-        path /= "csgo_" + std::to_string(id) + ".txt";
+        fs::path path;
+        const std::string storageDir = storage.get_path(Local_Storage::inventory_storage_folder);
+        if (!storageDir.empty())
+            path = fs::u8path(storageDir) / ("csgo_" + std::to_string(id) + ".txt");
         inventory = std::make_unique<Inventory>(id, config, path);
         std::error_code ec;
-        if (!fs::exists(path, ec) && !ec && !fs::exists(config.m_initialInventory, ec) && !ec)
+        const bool hasSave = !path.empty() && fs::exists(path, ec) && !ec;
+        if (!hasSave && !ec && !fs::exists(config.m_initialInventory, ec) && !ec)
             inventory->ImportLegacy(host.load_items_from_file(), settings.use_32bit_inventory_item_ids);
     }
 }
@@ -62,24 +66,61 @@ CMsgGCCStrike15_v2_MatchmakingGC2ClientHello CsgoGcCoordinator::Impl::Matchmakin
     return hello;
 }
 
+void CsgoGcCoordinator::Impl::SendServerWelcome(const Packet *request) {
+    // Some servers connect players before Hello, so the first subscriptions
+    // may already have been sent using the default direct envelope.
+    const bool changed = request && (delivery.wrapped != request->delivery.wrapped ||
+                                     delivery.outer_session_field_raw != request->delivery.outer_session_field_raw);
+    const bool pending = serverWelcome == ServerWelcome::Provisional &&
+                         host.has_queued_incoming_emsg(k_EMsgGCServerWelcome);
+    if (pending && request && !changed && !request->has_source_job) {
+        serverWelcome = ServerWelcome::Confirmed;
+        return;
+    }
+    const bool replacePending = request && serverWelcome == ServerWelcome::Provisional && (changed || pending);
+    if (replacePending) {
+        // Replace the provisional stream, including item acknowledgements
+        // that would otherwise precede the welcome in the wrong envelope.
+        host.discard_queued_messages_if([](uint32_t type) {
+            return type == k_EMsgGCServerWelcome || type == k_ESOMsg_CacheSubscribed ||
+                   type == k_ESOMsg_CacheUnsubscribed || type == k_ESOMsg_Create ||
+                   type == k_ESOMsg_Destroy || type == k_ESOMsg_UpdateMultiple ||
+                   type == k_EMsgGCItemAcknowledged;
+        });
+    }
+    if (request)
+        delivery = request->delivery;
+    serverWelcome = request ? ServerWelcome::Confirmed : ServerWelcome::Provisional;
+
+    CMsgCStrike15Welcome game;
+    game.set_gscookieid(GameServerCookieId);
+    CMsgClientWelcome welcome;
+    welcome.set_version(0);
+    welcome.set_rtime32_gc_welcome_timestamp(static_cast<uint32_t>(std::time(nullptr)));
+    welcome.set_game_data(game.SerializeAsString());
+    Send(k_EMsgGCServerWelcome, welcome, request);
+    if (changed || replacePending) {
+        for (const auto &entry : players)
+            if (entry.second.cache.has_version())
+                Send(k_ESOMsg_CacheSubscribed, entry.second.cache);
+    }
+}
+
 bool CsgoGcCoordinator::Impl::Hello(const Packet &request) {
     if (server != (request.inner_emsg == k_EMsgGCServerHello))
         return false;
     if (server ? !CMsgServerHello{}.ParseFromString(request.body)
                : !CMsgClientHello{}.ParseFromString(request.body))
         return false;
+    if (server) {
+        SendServerWelcome(&request);
+        return true;
+    }
     delivery = request.delivery;
     CMsgCStrike15Welcome game;
     CMsgClientWelcome welcome;
     welcome.set_version(0);
     welcome.set_rtime32_gc_welcome_timestamp(static_cast<uint32_t>(std::time(nullptr)));
-    if (server) {
-        game.set_gscookieid(GameServerCookieId);
-        welcome.set_game_data(game.SerializeAsString());
-        Send(k_EMsgGCServerWelcome, welcome, &request);
-        welcomed = true;
-        return true;
-    }
 
     game.set_store_item_hash(136617352);
     game.set_timeplayedconsecutively(0);
@@ -107,7 +148,6 @@ bool CsgoGcCoordinator::Impl::Hello(const Packet &request) {
     add(RankTypeWingman, config.m_wingmanRank, config.m_wingmanWins);
     add(RankTypeDangerZone, config.m_dangerZoneRank, config.m_dangerZoneWins);
     Send(k_EMsgGCCStrike15_v2_ClientGCRankUpdate, ranks);
-    welcomed = true;
     return true;
 }
 

@@ -34,7 +34,35 @@ std::unique_ptr<google::protobuf::Message> CreateKnownProtoMessage(uint32_t app_
     if (csgo::SupportsApp(app_id)) {
         using namespace gamecoordinator::csgo;
         switch (emsg) {
+            case 21u:   return std::make_unique<CMsgSOSingleObject>();
+            case 23u:   return std::make_unique<CMsgSOSingleObject>();
+            case 24u:   return std::make_unique<CMsgSOCacheSubscribed>();
+            case 25u:   return std::make_unique<CMsgSOCacheUnsubscribed>();
+            case 26u:   return std::make_unique<CMsgSOMultipleObjects>();
+            case 1025u: return std::make_unique<CMsgUseItem>();
+            case 1050u: return std::make_unique<CMsgRequestInventoryRefresh>();
+            case 1059u: return std::make_unique<CMsgAdjustItemEquippedState>();
+            case 1074u: return std::make_unique<CMsgIncrementKillCountAttribute>();
+            case 1077u: return std::make_unique<CMsgSetItemPositions>();
+            case 1086u: return std::make_unique<CMsgApplySticker>();
+            case 1087u: return std::make_unique<CMsgItemAcknowledged>();
+            case 1090u: return std::make_unique<CMsgGCItemCustomizationNotification>();
+            case 1092u: return std::make_unique<CMsgCasketItem>();
+            case 1093u: return std::make_unique<CMsgCasketItem>();
+            case 1094u: return std::make_unique<CMsgCasketItem>();
+            case 4004u: return std::make_unique<CMsgClientWelcome>();
+            case 4005u: return std::make_unique<CMsgClientWelcome>();
+            case 4006u: return std::make_unique<CMsgClientHello>();
+            case 4007u: return std::make_unique<CMsgServerHello>();
+            case 9109u: return std::make_unique<CMsgGCCStrike15_v2_MatchmakingClient2GCHello>();
             case 9110u: return std::make_unique<CMsgGCCStrike15_v2_MatchmakingGC2ClientHello>();
+            case 9156u: return std::make_unique<CMsgGCCStrike15_v2_Client2GCEconPreviewDataBlockRequest>();
+            case 9157u: return std::make_unique<CMsgGCCStrike15_v2_Client2GCEconPreviewDataBlockResponse>();
+            case 9164u: return std::make_unique<CMsgGCCStrike15_v2_ClientRequestJoinServerData>();
+            case 9189u: return std::make_unique<CMsgGCCStrike15_v2_Party_Register>();
+            case 9194u: return std::make_unique<CMsgGCCStrike15_v2_ClientGCRankUpdate>();
+            case 9201u: return std::make_unique<CMsgGCCStrike15_v2_GetEventFavorites_Request>();
+            case 9203u: return std::make_unique<CMsgGCCStrike15_v2_GetEventFavorites_Response>();
             default: return nullptr;
         }
     }
@@ -120,10 +148,40 @@ const char *LookupGcEMsgName(uint32_t app_id, uint32_t masked_emsg) noexcept {
 
     if (csgo::SupportsApp(app_id)) {
         switch (masked_emsg) {
+            case 1002u: return "k_EMsgGCCraft";
+            case 1003u: return "k_EMsgGCCraftResponse";
+            case 1004u: return "k_EMsgGCDelete";
+            case 1006u: return "k_EMsgGCNameItem";
+            case 1007u: return "k_EMsgGCUnlockCrate";
+            case 1008u: return "k_EMsgGCUnlockCrateResponse";
+            case 1019u: return "k_EMsgGCNameBaseItem";
+            case 1025u: return "k_EMsgGCUseItemRequest";
+            case 1030u: return "k_EMsgGCRemoveItemName";
+            case 1050u: return "k_EMsgGCRequestInventoryRefresh";
+            case 1059u: return "k_EMsgGCAdjustItemEquippedState";
+            case 1062u: return "k_EMsgGCItemAcknowledged__DEPRECATED";
+            case 1074u: return "k_EMsgGC_IncrementKillCountAttribute";
+            case 1077u: return "k_EMsgGCSetItemPositions";
+            case 1086u: return "k_EMsgGCApplySticker";
+            case 1087u: return "k_EMsgGCItemAcknowledged";
+            case 1090u: return "k_EMsgGCItemCustomizationNotification";
+            case 1092u: return "k_EMsgGCCasketItemAdd";
+            case 1093u: return "k_EMsgGCCasketItemExtract";
+            case 1094u: return "k_EMsgGCCasketItemLoadContents";
+            case 4011u: return "k_EMsgGCClientHelloPartner";
+            case 4012u: return "k_EMsgGCClientHelloPW";
+            case 4013u: return "k_EMsgGCClientHelloR2";
+            case 4014u: return "k_EMsgGCClientHelloR3";
+            case 4015u: return "k_EMsgGCClientHelloR4";
             case 9109u: return "k_EMsgGCCStrike15_v2_MatchmakingClient2GCHello";
             case 9110u: return "k_EMsgGCCStrike15_v2_MatchmakingGC2ClientHello";
             case 9156u: return "k_EMsgGCCStrike15_v2_Client2GCEconPreviewDataBlockRequest";
             case 9157u: return "k_EMsgGCCStrike15_v2_Client2GCEconPreviewDataBlockResponse";
+            case 9164u: return "k_EMsgGCCStrike15_v2_ClientRequestJoinServerData";
+            case 9189u: return "k_EMsgGCCStrike15_v2_Party_Register";
+            case 9194u: return "k_EMsgGCCStrike15_v2_ClientGCRankUpdate";
+            case 9201u: return "k_EMsgGCCStrike15_v2_GetEventFavorites_Request";
+            case 9203u: return "k_EMsgGCCStrike15_v2_GetEventFavorites_Response";
             default: return "UNKNOWN_EMSG";
         }
     }

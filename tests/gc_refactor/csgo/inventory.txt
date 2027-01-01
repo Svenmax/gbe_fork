@@ -26,5 +26,6 @@
     "17" { "def_index" "7" "rarity" "3" "attributes" { "6" "38" "8" "0.25" } }
     "18" { "def_index" "7" "rarity" "3" "attributes" { "6" "38" "8" "0.25" } }
     "19" { "def_index" "7" "rarity" "3" "attributes" { "6" "38" "8" "0.25" } }
+    "20" { "def_index" "20" "rarity" "3" "attributes" { "6" "38" "8" "0.25" } }
 }
 "default_equips" { "61" { "class_id" "3" "slot_id" "2" } }
