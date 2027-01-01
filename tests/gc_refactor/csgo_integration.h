@@ -259,6 +259,8 @@ void run(Steam_Client &sc, uint32 app) {
     if (!fixtures)
         return;
 
+    test_auto_inventory(owner);
+    std::puts("[PASS] CS:GO automatic inventory, merge, equip, server filtering and reload");
     test_partial_save(owner);
     test_schema_fallbacks();
     test_legacy_crafting();

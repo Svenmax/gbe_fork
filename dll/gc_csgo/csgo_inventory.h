@@ -27,6 +27,7 @@ class Inventory {
     void SetOldProtocol(bool oldProtocol) { m_oldProtocol = oldProtocol; }
     bool Preview(uint64_t id, CEconItemPreviewDataBlock &block);
     bool IsEquipped(uint64_t id);
+    void GenerateCosmetics();
     void ImportLegacy(const std::vector<Econ_Item> &items, bool compactIds);
     void BuildCacheSubscription(CMsgSOCacheSubscribed &message, int level, bool server);
 

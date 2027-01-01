@@ -29,6 +29,7 @@ CsgoGcCoordinator::Impl::Impl(Steam_Game_Coordinator &host, Settings &settings, 
         const bool hasSave = !path.empty() && fs::exists(path, ec) && !ec;
         if (!hasSave && !ec && !fs::exists(config.m_initialInventory, ec) && !ec)
             inventory->ImportLegacy(host.load_items_from_file(), settings.use_32bit_inventory_item_ids);
+        inventory->GenerateCosmetics();
     }
 }
 

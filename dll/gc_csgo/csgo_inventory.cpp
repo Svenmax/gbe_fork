@@ -298,6 +298,96 @@ void Inventory::ReadFromFile() {
     }
 }
 
+// Merge only after the optional legacy import. Keep edits, duplicate copies,
+// storage units and both teams' equipped slots exactly as the player left them.
+void Inventory::GenerateCosmetics() {
+    if (!m_config.m_autoInventory.enabled)
+        return;
+    auto cosmetics = m_itemSchema.TakeCosmetics();
+    if (!m_canWrite && !m_path.empty())
+        return;
+    if (cosmetics.empty()) {
+        GBE_DIAG_WARN("GC_CSGO", "Auto inventory: no matching cosmetics in item schema");
+        return;
+    }
+
+    std::unordered_set<uint64_t> owned[2];
+    std::unordered_set<uint32_t> positions;
+    size_t existingUnits = 0;
+    for (const auto &[id, item] : m_items) {
+        auto def = item.DefIndex();
+        if (def == ItemDefIndex::Casket)
+            ++existingUnits;
+        uint32_t kit = 0;
+        if (def == ItemDefIndex::MusicKit) {
+            kit = item.GetAttributeValue<uint32_t>(AttributeDefIndex::MusicId);
+        } else if (def == ItemDefIndex::Sticker || def == ItemDefIndex::Patch ||
+                   def == ItemDefIndex::Spray || def == ItemDefIndex::SprayPaint) {
+            if (def == ItemDefIndex::SprayPaint)
+                def = ItemDefIndex::Spray;
+            kit = item.GetAttributeValue<uint32_t>(AttributeDefIndex::StickerId0);
+        } else {
+            kit = FloatToUint32(item.GetAttributeValue<float>(AttributeDefIndex::TexturePrefab));
+        }
+        owned[item.HasAttribute(AttributeDefIndex::KillEater)].insert(ItemToSetKey(def, kit));
+        positions.insert(item.GetDesc().inventory);
+    }
+
+    const auto before = m_items.size();
+    uint32_t position = 1;
+    auto insert = [&](ItemDesc &&desc) {
+        while (positions.count(position))
+            ++position;
+        desc.inventory = position++;
+        const auto low = GetLowItemId(0);
+        m_items.try_emplace(ComposeItemId(AccountId(), low), low, std::move(desc));
+        return low;
+    };
+
+    // The Source 1 client can take minutes to process thousands of visible
+    // stickers on login. Let it fetch these on demand via real storage units.
+    std::vector<ItemDesc> stickers;
+    for (const auto &[item, statTrak] : cosmetics) {
+        if (owned[statTrak].count(ItemToSetKey(item.itemDefIndex, item.kitDefIndex)))
+            continue;
+        ItemDesc desc{};
+        if (!m_itemSchema.ItemDescForLootListItem(item, statTrak, ItemOriginCrate, UnacknowledgedInvalid,
+                                                  desc, &m_config.m_autoInventory))
+            continue;
+        if (m_config.m_autoInventory.storeStickers && desc.defIndex == ItemDefIndex::Sticker)
+            stickers.push_back(std::move(desc));
+        else
+            insert(std::move(desc));
+    }
+
+    constexpr size_t batch = 500;
+    ItemDesc storage{};
+    size_t units = 0;
+    if (stickers.size() > batch && m_itemSchema.GetItemDesc(ItemDefIndex::Casket, ItemOriginPurchased,
+                                                            UnacknowledgedInvalid, storage)) {
+        for (size_t first = 0; first < stickers.size(); first += batch) {
+            const size_t end = std::min(first + batch, stickers.size());
+            auto unit = storage;
+            ++units;
+            unit.attributes.emplace_back(AttributeDefIndex::CustomName, "Stickers " + std::to_string(existingUnits + units));
+            unit.attributes.emplace_back(AttributeDefIndex::CasketItemsCount, static_cast<uint32_t>(end - first));
+            unit.attributes.emplace_back(AttributeDefIndex::CasketModificationDate, static_cast<uint32_t>(time(nullptr)));
+            const auto low = insert(std::move(unit));
+            for (size_t i = first; i < end; ++i) {
+                stickers[i].attributes.emplace_back(AttributeDefIndex::CasketIdLow, low);
+                stickers[i].attributes.emplace_back(AttributeDefIndex::CasketIdHigh, HighItemIdFromAccountId(AccountId()));
+            }
+        }
+    }
+    for (auto &sticker : stickers)
+        insert(std::move(sticker));
+
+    if (m_items.size() != before)
+        ++m_version;
+    GBE_DIAG_INFO("GC_CSGO", "Auto inventory: %zu candidates, %zu added, %zu new storage units, %zu total",
+                  cosmetics.size(), m_items.size() - before - units, units, m_items.size());
+}
+
 void Inventory::WriteToFile() const {
     if (!m_canWrite || m_path.empty())
         return;
@@ -393,7 +483,11 @@ void Inventory::BuildCacheSubscription(CMsgSOCacheSubscribed &message, int level
 
     if (!server) {
         CSOEconGameAccountClient accountClient;
-        accountClient.set_additional_backpack_slots(0);
+        // Report enough space for the visible cache, including after generation
+        // is disabled on a previously expanded inventory.
+        const auto visible = m_clientCache.items.size();
+        constexpr size_t baseSlots = 1000;
+        accountClient.set_additional_backpack_slots(visible > baseSlots ? static_cast<uint32_t>(visible) : 0);
         accountClient.set_bonus_xp_timestamp_refresh(static_cast<uint32_t>(time(nullptr)));
         accountClient.set_bonus_xp_usedflags(16);
         accountClient.set_elevated_state(ElevatedStatePrime);

@@ -11,6 +11,16 @@ struct RarityWeight {
     float weight;
 };
 
+struct AutoInventoryConfig {
+    bool enabled{};
+    bool weapons{true}, knives{true}, gloves{true}, agents{true}, pins{true};
+    bool stickers{true}, patches{true}, graffiti{true}, music{true};
+    bool storeStickers{true};
+    bool statTrak{};
+    uint32_t seed{41};
+    float wear{0.000001f};
+};
+
 class GCConfig {
   public:
     explicit GCConfig(const fs::path &directory);
@@ -18,6 +28,7 @@ class GCConfig {
     fs::path m_itemSchemaPath;
     fs::path m_extraSchemaPath;
     fs::path m_initialInventory;
+    AutoInventoryConfig m_autoInventory;
 
     RankId m_competitiveRank{RankNone};
     int m_competitiveWins{0};

@@ -172,6 +172,8 @@ ItemSchema::ItemSchema(const GCConfig &config) : config(config) {
     if (itemSetsKey) {
         ParseItemSets(itemSetsKey);
     }
+    if (config.m_autoInventory.enabled)
+        ParseCosmetics(*itemsGame);
 }
 
 AttributeType ItemSchema::GetAttributeType(AttributeDefIndex defIndex) const {
@@ -263,7 +265,8 @@ uint32_t ItemSchema::GetCrateSupplyCrateSeries(ItemDefIndex crateDefIndex) const
 }
 
 bool ItemSchema::ItemDescForLootListItem(const LootListItem &lootListItem, bool statTrak, ItemOrigin origin,
-                                         UnacknowledgedType unacknowledgedType, ItemDesc &desc) const {
+                                         UnacknowledgedType unacknowledgedType, ItemDesc &desc,
+                                         const AutoInventoryConfig *preset) const {
     // A coupon resolves to a concrete reward. Never follow a coupon cycle.
     auto target = m_itemInfo.find(lootListItem.itemDefIndex);
     if (target == m_itemInfo.end() || target->second.m_isCoupon ||
@@ -289,22 +292,26 @@ bool ItemSchema::ItemDescForLootListItem(const LootListItem &lootListItem, bool 
     } else if (lootListItem.type == LootListItemSpray) {
         desc.attributes.emplace_back(AttributeDefIndex::StickerId0, lootListItem.kitDefIndex);
 
-        desc.attributes.emplace_back(AttributeDefIndex::SprayTintId,
-                                     Random::Uint32(FromEnum(GraffitiTint::Min), FromEnum(GraffitiTint::Max)));
+        const auto tint = preset ? FromEnum(GraffitiTint::Min)
+                                 : Random::Uint32(FromEnum(GraffitiTint::Min), FromEnum(GraffitiTint::Max));
+        desc.attributes.emplace_back(AttributeDefIndex::SprayTintId, tint);
     } else if (lootListItem.type == LootListItemMusicKit) {
         desc.attributes.emplace_back(AttributeDefIndex::MusicId, lootListItem.kitDefIndex);
     } else if (lootListItem.type == LootListItemPaintable) {
         desc.attributes.emplace_back(AttributeDefIndex::TexturePrefab,
                                      static_cast<float>(lootListItem.kitDefIndex));
 
-        desc.attributes.emplace_back(AttributeDefIndex::TextureSeed, static_cast<float>(Random::Uint32(0, 1000)));
-
-        desc.attributes.emplace_back(AttributeDefIndex::TextureWear,
-                                     Random::Float(lootListItem.minFloat, lootListItem.maxFloat));
+        const auto seed = preset ? preset->seed : Random::Uint32(0, 1000);
+        const auto wear = preset ? std::clamp(preset->wear, lootListItem.minFloat, lootListItem.maxFloat)
+                                 : Random::Float(lootListItem.minFloat, lootListItem.maxFloat);
+        desc.attributes.emplace_back(AttributeDefIndex::TextureSeed, static_cast<float>(seed));
+        desc.attributes.emplace_back(AttributeDefIndex::TextureWear, wear);
     }
 
     if (statTrak) {
-        if (lootListItem.type != LootListItemMusicKit && lootListItem.type != LootListItemPaintable)
+        const bool plainKnife = preset && lootListItem.type == LootListItemNoAttribute &&
+                                target->second.m_cosmetic == CosmeticKind::Knife;
+        if (!plainKnife && lootListItem.type != LootListItemMusicKit && lootListItem.type != LootListItemPaintable)
             return false;
 
         desc.attributes.emplace_back(AttributeDefIndex::KillEater, 0u);
@@ -444,11 +451,19 @@ void ItemSchema::ParseItemRecursive(ItemInfo &info, const KeyValue &itemKey, con
     if (depth > 32)
         return;
     std::string_view prefabString = itemKey.GetString("prefab");
-    if (prefabString.size() && prefabsKey) {
+    if (prefabString.size()) {
         // might have multiple specifications in a single statement
         std::vector<std::string_view> prefabNames = SplitString(prefabString, ' ');
         for (std::string_view prefabName : prefabNames) {
-            const KeyValue *prefabKey = prefabsKey->GetSubkey(prefabName);
+            if (prefabName == "melee_unusual")
+                info.m_cosmetic = CosmeticKind::Knife;
+            else if (prefabName == "hands_paintable")
+                info.m_cosmetic = CosmeticKind::Gloves;
+            else if (prefabName == "customplayertradable")
+                info.m_cosmetic = CosmeticKind::Agent;
+            else if (prefabName == "commodity_pin")
+                info.m_cosmetic = CosmeticKind::Pin;
+            const KeyValue *prefabKey = prefabsKey ? prefabsKey->GetSubkey(prefabName) : nullptr;
             if (prefabKey) {
                 ParseItemRecursive(info, *prefabKey, prefabsKey, depth + 1);
             }
@@ -739,6 +754,129 @@ static Rarity PaintedItemRarity(Rarity itemRarity, Rarity paintKitRarity) {
     }
 
     return rarity;
+}
+
+// A paint kit is not valid on every paintable item. Source 1 encodes the
+// definition, paint kit and wear icon in bits 16+, 2..15 and 0..1 respectively.
+void ItemSchema::ParseCosmetics(const KeyValue &game) {
+    const auto &options = config.m_autoInventory;
+    std::unordered_set<uint64_t> seen;
+    auto add = [&](LootListItem item, bool canTrack = false) {
+        if (!FromEnum(item.itemDefIndex) || !seen.insert(ItemToSetKey(item.itemDefIndex, item.kitDefIndex)).second)
+            return;
+        m_cosmetics.push_back({item, false});
+        if (canTrack && options.statTrak)
+            m_cosmetics.push_back({item, true});
+    };
+
+    for (const auto &[def, info] : m_itemInfo) {
+        const auto kind = info.m_cosmetic;
+        if ((kind == CosmeticKind::Knife && options.knives) || (kind == CosmeticKind::Agent && options.agents) ||
+            (kind == CosmeticKind::Pin && options.pins)) {
+            LootListItem item;
+            item.itemDefIndex = def;
+            item.rarity = info.m_rarity;
+            item.quality = kind == CosmeticKind::Knife ? Quality::Unusual : info.m_quality;
+            add(item, kind == CosmeticKind::Knife);
+        }
+    }
+
+    auto addPaint = [&](LootListItem item) {
+        const auto &info = m_itemInfo.at(item.itemDefIndex);
+        const bool knife = info.m_cosmetic == CosmeticKind::Knife;
+        const bool gloves = info.m_cosmetic == CosmeticKind::Gloves;
+        if ((knife && !options.knives) || (gloves && !options.gloves) ||
+            (!knife && !gloves && !options.weapons))
+            return;
+        if (knife || gloves)
+            item.quality = Quality::Unusual;
+        add(item, !gloves);
+    };
+    const auto *icons = game.GetSubkey("alternate_icons2");
+    const auto *weapons = icons ? icons->GetSubkey("weapon_icons") : nullptr;
+    if (weapons && !weapons->Subkeys().empty()) {
+        std::unordered_map<uint32_t, const PaintKitInfo *> paints;
+        for (const auto &[name, kit] : m_paintKitInfo)
+            if (!name.empty() && name != "workshop_default" && kit.m_defIndex)
+                paints.emplace(kit.m_defIndex, &kit);
+
+        for (const auto &icon : weapons->Subkeys()) {
+            const uint32_t key = FromString<uint32_t>(icon.Name());
+            const auto def = ToEnum<ItemDefIndex>(key >> 16);
+            const auto found = m_itemInfo.find(def);
+            const auto paint = paints.find((key >> 2) & 0x3fff);
+            if (found == m_itemInfo.end() || paint == paints.end() || icon.GetString("icon_path").empty())
+                continue;
+            const auto &info = found->second;
+            const auto &kit = *paint->second;
+            LootListItem item;
+            item.itemDefIndex = def;
+            item.type = LootListItemPaintable;
+            item.kitDefIndex = kit.m_defIndex;
+            item.minFloat = kit.m_minFloat;
+            item.maxFloat = kit.m_maxFloat;
+            item.rarity = PaintedItemRarity(info.m_rarity, kit.m_rarity);
+            item.quality = info.m_quality;
+            addPaint(item);
+        }
+    } else {
+        // Some older and reduced schemas only describe pairs in collections.
+        for (const auto &set : m_itemSets)
+            for (const auto &item : set.items)
+                if (item.kitDefIndex)
+                    addPaint(item);
+    }
+
+    if (const auto *stickers = game.GetSubkey("sticker_kits")) {
+        for (const auto &kit : stickers->Subkeys()) {
+            const auto name = kit.GetString("name");
+            const auto index = FromString<uint32_t>(kit.Name());
+            if (!index || name.empty())
+                continue;
+            LootListItem item;
+            if (!kit.GetString("patch_material").empty()) {
+                if (!options.patches)
+                    continue;
+                item.itemDefIndex = ItemDefIndex::Patch;
+                item.type = LootListItemPatch;
+            } else if (!kit.GetString("sticker_material").empty()) {
+                const bool spray = name.substr(0, 6) == "spray_" ||
+                                   (name.size() >= 9 && name.substr(name.size() - 9) == "_graffiti");
+                if (spray ? !options.graffiti : !options.stickers)
+                    continue;
+                item.itemDefIndex = spray ? ItemDefIndex::Spray : ItemDefIndex::Sticker;
+                item.type = spray ? LootListItemSpray : LootListItemSticker;
+            } else {
+                continue;
+            }
+            item.kitDefIndex = index;
+            item.rarity = ItemRarityFromString(kit.GetString("item_rarity"));
+            item.quality = Quality::Unique;
+            add(item);
+        }
+    }
+
+    const auto music = m_itemInfo.find(ItemDefIndex::MusicKit);
+    if (options.music && music != m_itemInfo.end()) {
+        for (const auto &[name, kit] : m_musicDefinitionInfo) {
+            if (name.empty() || !kit.m_defIndex || name.substr(0, 6) == "valve_")
+                continue;
+            LootListItem item;
+            item.itemDefIndex = ItemDefIndex::MusicKit;
+            item.type = LootListItemMusicKit;
+            item.kitDefIndex = kit.m_defIndex;
+            item.rarity = music->second.m_rarity;
+            item.quality = Quality::Unique;
+            add(item, true);
+        }
+    }
+
+    // Stable allocation across platforms, even before the first personal save.
+    std::sort(m_cosmetics.begin(), m_cosmetics.end(), [](const Cosmetic &a, const Cosmetic &b) {
+        const auto ak = ItemToSetKey(a.item.itemDefIndex, a.item.kitDefIndex);
+        const auto bk = ItemToSetKey(b.item.itemDefIndex, b.item.kitDefIndex);
+        return ak != bk ? ak < bk : a.statTrak < b.statTrak;
+    });
 }
 
 bool ItemSchema::ParseLootListItem(LootListItem &item, std::string_view name, bool isUnusual) {

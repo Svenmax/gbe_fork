@@ -16,6 +16,24 @@ GCConfig::GCConfig(const fs::path &directory)
     if (!schema.empty())
         m_itemSchemaPath = fs::u8path(schema);
 
+    if (const auto *section = config.GetSubkey("auto_inventory")) {
+        auto &options = m_autoInventory;
+        options.enabled = section->GetNumber<bool>("enabled");
+        options.weapons = section->GetNumber("weapons", options.weapons);
+        options.knives = section->GetNumber("knives", options.knives);
+        options.gloves = section->GetNumber("gloves", options.gloves);
+        options.agents = section->GetNumber("agents", options.agents);
+        options.pins = section->GetNumber("pins", options.pins);
+        options.stickers = section->GetNumber("stickers", options.stickers);
+        options.patches = section->GetNumber("patches", options.patches);
+        options.graffiti = section->GetNumber("graffiti", options.graffiti);
+        options.music = section->GetNumber("music", options.music);
+        options.storeStickers = section->GetNumber("store_stickers", options.storeStickers);
+        options.statTrak = section->GetNumber("stattrak", options.statTrak);
+        options.seed = std::min(section->GetNumber("seed", options.seed), 1000u);
+        options.wear = std::clamp(section->GetNumber("wear", options.wear), 0.0f, 1.0f);
+    }
+
     const KeyValue *ranks = config.GetSubkey("ranks");
     if (ranks) {
         m_competitiveRank = ranks->GetNumber("competitive_rank", m_competitiveRank);

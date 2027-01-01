@@ -18,6 +18,8 @@ struct ItemAttributeInfo {
     ItemAttributeValue value;
 };
 
+enum class CosmeticKind { Other, Knife, Gloves, Agent, Pin };
+
 class ItemInfo {
   public:
     explicit ItemInfo(ItemDefIndex defIndex);
@@ -29,6 +31,7 @@ class ItemInfo {
     uint32_t m_level;
     bool m_isCoupon;
     bool m_isKey{};
+    CosmeticKind m_cosmetic{CosmeticKind::Other};
     std::vector<ItemDefIndex> m_associatedItems;
     std::string m_lootListName;
     bool m_willProduceStatTrak;
@@ -115,13 +118,20 @@ class ItemSchema {
 
     AttributeType GetAttributeType(AttributeDefIndex defIndex) const;
 
+    struct Cosmetic {
+        LootListItem item;
+        bool statTrak{};
+    };
+    std::vector<Cosmetic> TakeCosmetics() { return std::move(m_cosmetics); }
+
     // for case opening
     bool AcceptsKey(ItemDefIndex crate, ItemDefIndex key) const;
     const LootList *GetCrateLootList(ItemDefIndex crateDefIndex) const;
     uint32_t GetCrateSupplyCrateSeries(ItemDefIndex crateDefIndex) const;
 
     bool ItemDescForLootListItem(const LootListItem &lootListItem, bool statTrak, ItemOrigin origin,
-                                 UnacknowledgedType unacknowledgedType, ItemDesc &desc) const;
+                                 UnacknowledgedType unacknowledgedType, ItemDesc &desc,
+                                 const struct AutoInventoryConfig *preset = nullptr) const;
 
     std::pair<const ItemSet *, Rarity> FindPaintedItem(ItemDefIndex item, float paintKit) const;
 
@@ -132,6 +142,8 @@ class ItemSchema {
                      ItemDesc &desc) const;
 
   private:
+    void ParseCosmetics(const KeyValue &game);
+    std::vector<Cosmetic> m_cosmetics;
     void ParseItems(const KeyValue *itemsKey, const KeyValue *prefabsKey);
     void ParseItemRecursive(ItemInfo &info, const KeyValue &itemKey, const KeyValue *prefabsKey,
                             unsigned depth = 0);
