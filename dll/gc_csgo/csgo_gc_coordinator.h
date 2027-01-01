@@ -1,26 +1,35 @@
-#ifndef GBE_CSGO_GC_COORDINATOR_H
-#define GBE_CSGO_GC_COORDINATOR_H
+#pragma once
 
-#include "dll/base.h"
+#include <cstdint>
+#include <memory>
 
 class Steam_Game_Coordinator;
+class Settings;
+class Networking;
+class Local_Storage;
+class Common_Message;
 
-namespace gbe {
-namespace csgo {
+namespace gbe::csgo {
 
-// Modular CS:GO / CS2 (AppID 730) Game Coordinator handler entry point.
-// Built atop shared gc_common/gc_wire_envelope & gc_message_router so both Direct
-// and Wrapped (5452/5453) GC frames work out of the box.
-bool HandleCsgoClientMessage(
-    Steam_Game_Coordinator &gc,
-    bool is_server,
-    uint32 app_id,
-    CSteamID local_steam_id,
-    uint32 unMsgType,
-    const void *pubData,
-    uint32 cubData);
+constexpr bool SupportsApp(uint32_t id) noexcept {
+    return id == 730 || id == 4465480;
+}
 
-} // namespace csgo
-} // namespace gbe
+// Owned by one Steam GC endpoint. All calls run under GBE's callback lock.
+class CsgoGcCoordinator {
+  public:
+    CsgoGcCoordinator(Steam_Game_Coordinator &host, Settings &settings, Networking &network,
+                      Local_Storage &storage);
+    ~CsgoGcCoordinator();
+    void HandleMessage(uint32_t type, const void *data, uint32_t size);
+    void OnClientConnected(uint64_t id);
+    void OnClientDisconnected(uint64_t id);
+    void OnNetworkMessage(const Common_Message &message);
+    void OnRunCallbacks();
 
-#endif // GBE_CSGO_GC_COORDINATOR_H
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace gbe::csgo

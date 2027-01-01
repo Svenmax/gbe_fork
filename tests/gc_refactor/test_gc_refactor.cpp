@@ -503,6 +503,14 @@ void TestBinaryPatchSpansAndProfiles() {
     CHECK_TRUE(csgo_pol.enable_netsock_lan_patch);
     CHECK_TRUE(!csgo_pol.enable_dota_binary_patches);
 
+    const auto classic = gbe::profiles::GetAppRuntimePolicy(4465480u);
+    CHECK_EQ(classic.app_id, 4465480u);
+    CHECK_TRUE(classic.force_client_logged_on && !classic.enable_dota_binary_patches);
+    CHECK_EQ(std::string(gbe::diag::LookupGcEMsgName(4465480u, 9110u)), std::string("k_EMsgGCCStrike15_v2_MatchmakingGC2ClientHello"));
+    CHECK_EQ(std::string(gbe::diag::LookupGcEMsgName(730u, 1059u)), std::string("k_EMsgGCAdjustItemEquippedState"));
+    CHECK_EQ(std::string(gbe::diag::LookupGcEMsgName(4465480u, 1092u)), std::string("k_EMsgGCCasketItemAdd"));
+    CHECK_EQ(std::string(gbe::diag::LookupGcEMsgName(730u, 9194u)), std::string("k_EMsgGCCStrike15_v2_ClientGCRankUpdate"));
+
     const auto spacewar_pol = gbe::profiles::GetAppRuntimePolicy(480u);
     CHECK_TRUE(!spacewar_pol.force_client_logged_on);
     CHECK_TRUE(!spacewar_pol.intercept_p2p_rendezvous_for_lan);

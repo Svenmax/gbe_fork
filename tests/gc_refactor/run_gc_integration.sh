@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Reuse api_regular objects so these tests exercise both production GCs.
+# Reuse api_regular objects so these tests exercise the production GC implementations.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/steam_settings"
+cp -R tests/gc_refactor/csgo "$work/steam_settings/"
 printf '[main::connectivity]\ndisable_networking=1\noffline=1\n' > "$work/steam_settings/configs.main.ini"
 printf '[user::saves]\nlocal_save_path=saves\n' > "$work/steam_settings/configs.user.ini"
 unset GseSavePath
@@ -13,7 +14,12 @@ export SteamAppId=570 SteamGameId=570
 run_profiles() {
     unset GC_TEST_LEGACY
     "$@"
-    SteamAppId=730 SteamGameId=730 "$@"
+    mv steam_settings/csgo csgo-fixtures
+    GC_TEST_CSGO_IMPORT=1 SteamAppId=730 SteamGameId=730 "$@"
+    mv csgo-fixtures steam_settings/csgo
+    for app in 730 4465480; do
+        GC_TEST_CSGO=1 SteamAppId="$app" SteamGameId="$app" "$@"
+    done
     for version in 20110413 20110414; do
         printf '{"gc_profile":"tf2","gc_version":%s}\n' "$version" > steam_settings/gc.json
         if [[ $version == 20110413 ]]; then
@@ -24,14 +30,29 @@ run_profiles() {
     done
 }
 
+# Exercise the actual release library with the packaged example and no game files.
+run_library() {
+    local app
+    for app in 570 730 4465480; do
+        SteamAppId="$app" SteamGameId="$app" "$@"
+    done
+}
+
+if [[ ${1:-} == --native-windows || ${1:-} == --library ]]; then
+    mv "$work/steam_settings/csgo" "$work/csgo-fixtures"
+    cp -R post_build/steam_settings.EXAMPLE/csgo "$work/steam_settings/"
+fi
+
 if [[ ${1:-} == --native-windows ]]; then
     # Run under Git Bash on the Windows runner. Only the SDK smoke test
     # should see the DLL, so keep it out of the integration executable's path.
     cp "$2/tests/gc_refactor/test_gc_integration_x64.exe" "$work/"
     cp "$2/tests/gc_refactor/test_gc_library_x64.exe" "$2/regular/x64/steam_api64.dll" "$work/"
     cd "$work"
-    ./test_gc_library_x64.exe
+    run_library ./test_gc_library_x64.exe
     rm steam_api64.dll
+    mv steam_settings/csgo csgo-example
+    mv csgo-fixtures steam_settings/csgo
     run_profiles ./test_gc_integration_x64.exe
     exit
 fi
@@ -43,12 +64,12 @@ if [[ ${1:-} == --library ]]; then
             cp "$2" "$work/"
             "${CXX:-g++}" -std=c++17 -Isdk "$source" -ldl -o "$work/test_gc_library"
             cd "$work"
-            HOME="$work" XDG_DATA_HOME="$work" ./test_gc_library ;;
+            HOME="$work" XDG_DATA_HOME="$work" run_library ./test_gc_library ;;
         */steam_api64.dll)
             cp "$2" "$work/"
             "${WIN_CXX:-x86_64-w64-mingw32-g++}" -std=c++17 -Isdk -static "$source" -o "$work/test_gc_library.exe"
             cd "$work"
-            "${WINE:-wine}" ./test_gc_library.exe ;;
+            run_library "${WINE:-wine}" ./test_gc_library.exe ;;
         *) echo 'Expected a path to libsteam_api.so or steam_api64.dll' >&2; exit 2 ;;
     esac
     exit

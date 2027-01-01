@@ -1,22 +1,233 @@
+// Adapted from csgo_gc/protobufs at f6a4c80. See LICENSE in this directory.
+// Copyright (c) 2024-2026, Mikko Kokko and Theeto
 syntax = "proto2";
 
 package gamecoordinator.csgo;
 
-// Foundation CS:GO / CS2 (AppID 730) Game Coordinator protobuf definitions.
-// Ready for plugging in CS:GO inventory, matchmaking hello, and LAN lobby handlers.
-
 enum ECsgoGCMsg {
+    k_ESOMsg_Create = 21;
+    k_ESOMsg_Destroy = 23;
+    k_ESOMsg_CacheSubscribed = 24;
+    k_ESOMsg_CacheUnsubscribed = 25;
+    k_ESOMsg_UpdateMultiple = 26;
+    k_EMsgGCCraft = 1002;
+    k_EMsgGCCraftResponse = 1003;
+    k_EMsgGCDelete = 1004;
+    k_EMsgGCNameItem = 1006;
+    k_EMsgGCUnlockCrate = 1007;
+    k_EMsgGCUnlockCrateResponse = 1008;
+    k_EMsgGCNameBaseItem = 1019;
+    k_EMsgGCUseItemRequest = 1025;
+    k_EMsgGCRemoveItemName = 1030;
+    k_EMsgGCRequestInventoryRefresh = 1050;
+    k_EMsgGCAdjustItemEquippedState = 1059;
+    k_EMsgGCItemAcknowledged__DEPRECATED = 1062;
+    k_EMsgGC_IncrementKillCountAttribute = 1074;
+    k_EMsgGCSetItemPositions = 1077;
+    k_EMsgGCApplySticker = 1086;
+    k_EMsgGCItemAcknowledged = 1087;
+    k_EMsgGCItemCustomizationNotification = 1090;
+    k_EMsgGCCasketItemAdd = 1092;
+    k_EMsgGCCasketItemExtract = 1093;
+    k_EMsgGCCasketItemLoadContents = 1094;
+    k_EMsgGCClientWelcome = 4004;
+    k_EMsgGCServerWelcome = 4005;
+    k_EMsgGCClientHello = 4006;
+    k_EMsgGCServerHello = 4007;
+    k_EMsgGCClientHelloPartner = 4011;
+    k_EMsgGCClientHelloPW = 4012;
+    k_EMsgGCClientHelloR2 = 4013;
+    k_EMsgGCClientHelloR3 = 4014;
+    k_EMsgGCClientHelloR4 = 4015;
     k_EMsgGCCStrike15_v2_MatchmakingClient2GCHello = 9109;
     k_EMsgGCCStrike15_v2_MatchmakingGC2ClientHello = 9110;
     k_EMsgGCCStrike15_v2_Client2GCEconPreviewDataBlockRequest = 9156;
     k_EMsgGCCStrike15_v2_Client2GCEconPreviewDataBlockResponse = 9157;
+    k_EMsgGCCStrike15_v2_ClientRequestJoinServerData = 9164;
+    k_EMsgGCCStrike15_v2_Party_Register = 9189;
+    k_EMsgGCCStrike15_v2_ClientGCRankUpdate = 9194;
+    k_EMsgGCCStrike15_v2_GetEventFavorites_Request = 9201;
+    k_EMsgGCCStrike15_v2_GetEventFavorites_Response = 9203;
+}
+
+message CSOEconGameAccountClient {
+    optional uint32 additional_backpack_slots = 1 [default = 0];
+    optional fixed32 bonus_xp_timestamp_refresh = 12;
+    optional uint32 bonus_xp_usedflags = 13;
+    optional uint32 elevated_state = 14;
+    optional uint32 elevated_timestamp = 15;
+}
+
+message CMsgIncrementKillCountAttribute {
+    optional fixed32 killer_account_id = 1;
+    optional fixed32 victim_account_id = 2;
+    optional uint64 item_id = 3;
+    optional uint32 event_type = 4;
+    optional uint32 amount = 5;
+}
+
+message CMsgApplySticker {
+    optional uint64 sticker_item_id = 1;
+    optional uint64 item_item_id = 2;
+    optional uint32 sticker_slot = 3;
+    optional uint32 baseitem_defidx = 4;
+    optional float sticker_wear = 5;
+}
+
+message CSOEconItemAttribute {
+    optional uint32 def_index = 1;
+    optional uint32 value = 2;
+    optional bytes value_bytes = 3;
+}
+
+message CSOEconItemEquipped {
+    optional uint32 new_class = 1;
+    optional uint32 new_slot = 2;
+}
+
+message CSOEconItem {
+    optional uint64 id = 1;
+    optional uint32 account_id = 2;
+    optional uint32 inventory = 3;
+    optional uint32 def_index = 4;
+    optional uint32 quantity = 5;
+    optional uint32 level = 6;
+    optional uint32 quality = 7;
+    optional uint32 flags = 8 [default = 0];
+    optional uint32 origin = 9;
+    optional string custom_name = 10;
+    optional string custom_desc = 11;
+    repeated CSOEconItemAttribute attribute = 12;
+    optional CSOEconItem interior_item = 13;
+    optional bool in_use = 14 [default = false];
+    optional uint32 style = 15 [default = 0];
+    optional uint64 original_id = 16 [default = 0];
+    optional bool contains_equipped_state = 17; // mikko: added for 2013
+    repeated CSOEconItemEquipped equipped_state = 18;
+    optional uint32 rarity = 19;
+}
+
+message CMsgAdjustItemEquippedState {
+    optional uint64 item_id = 1;
+    optional uint32 new_class = 2;
+    optional uint32 new_slot = 3;
+    optional bool swap = 4;
+}
+
+message CMsgRequestInventoryRefresh {
+
+}
+
+message CMsgUseItem {
+    optional uint64 item_id = 1;
+    optional fixed64 target_steam_id = 2;
+    repeated uint32 gift__potential_targets = 3;
+    optional uint32 duel__class_lock = 4;
+    optional fixed64 initiator_steam_id = 5;
+}
+
+message CMsgItemAcknowledged__DEPRECATED {
+    optional uint32 account_id = 1;
+    optional uint32 inventory = 2;
+    optional uint32 def_index = 3;
+    optional uint32 quality = 4;
+    optional uint32 rarity = 5;
+    optional uint32 origin = 6;
+    optional uint64 item_id = 7;
+}
+
+message CMsgSetItemPositions {
+    repeated ItemPosition item_positions = 1;
+    message ItemPosition {
+        optional uint32 legacy_item_id = 1;
+        optional uint32 position = 2;
+        optional uint64 item_id = 3;
+    }
+}
+
+message CSOEconDefaultEquippedDefinitionInstanceClient {
+    optional uint32 account_id = 1;
+    optional uint32 item_definition = 2;
+    optional uint32 class_id = 3;
+    optional uint32 slot_id = 4;
+}
+
+message DetailedSearchStatistic {
+    optional uint32 game_type = 1;
+    optional uint32 search_time_avg = 2;
+    optional uint32 players_searching = 4;
+}
+
+message TournamentPlayer {
+    optional uint32 account_id = 1;
+    optional string player_nick = 2;
+    optional string player_name = 3;
+    optional uint32 player_dob = 4;
+    optional string player_flag = 5;
+    optional string player_location = 6;
+    optional string player_desc = 7;
+}
+
+message TournamentTeam {
+    optional int32 team_id = 1;
+    optional string team_tag = 2;
+    optional string team_flag = 3;
+    optional string team_name = 4;
+    repeated TournamentPlayer players = 5;
+}
+
+message TournamentEvent {
+    optional int32 event_id = 1;
+    optional string event_tag = 2;
+    optional string event_name = 3;
+    optional uint32 event_time_start = 4;
+    optional uint32 event_time_end = 5;
+    optional int32 event_public = 6;
+    optional int32 event_stage_id = 7;
+    optional string event_stage_name = 8;
+    optional uint32 active_section_id = 9;
+}
+
+message GlobalStatistics {
+    optional uint32 players_online = 1;
+    optional uint32 servers_online = 2;
+    optional uint32 players_searching = 3;
+    optional uint32 servers_available = 4;
+    optional uint32 ongoing_matches = 5;
+    optional uint32 search_time_avg = 6;
+    repeated DetailedSearchStatistic search_statistics = 7;
+    optional string main_post_url = 8;
+    optional uint32 required_appid_version = 9;
+    optional uint32 pricesheet_version = 10;
+    optional uint32 twitch_streams_version = 11;
+    optional uint32 active_tournament_eventid = 12;
+    optional uint32 active_survey_id = 13;
+    optional uint32 rtime32_cur = 14;
+    optional uint32 rtime32_event_start = 15;
+    optional uint32 required_appid_version2 = 16;
 }
 
 message PlayerRankingInfo {
     optional uint32 account_id = 1;
     optional uint32 rank_id = 2;
     optional uint32 wins = 3;
+    optional float rank_change = 4;
     optional uint32 rank_type_id = 6;
+    optional uint32 tv_control = 7;
+    optional uint64 rank_window_stats = 8;
+    optional string leaderboard_name = 9;
+    optional uint32 rank_if_win = 10;
+    optional uint32 rank_if_lose = 11;
+    optional uint32 rank_if_tie = 12;
+
+    repeated PerMapRank per_map_rank = 13;
+    message PerMapRank {
+        optional uint32 map_id = 1;
+        optional uint32 rank_id = 2;
+        optional uint32 wins = 3;
+    }
+
+    optional uint32 leaderboard_name_status = 14;
 }
 
 message PlayerCommendationInfo {
@@ -25,11 +236,361 @@ message PlayerCommendationInfo {
     optional uint32 cmd_leader = 4;
 }
 
+message PlayerMedalsInfo {
+    repeated uint32 display_items_defidx = 7;
+    optional uint32 featured_display_item_defidx = 8;
+}
+
+message AccountActivity {
+    optional uint32 activity = 1;
+    optional uint32 mode = 2;
+    optional uint32 map = 3;
+    optional uint64 matchid = 4;
+}
+
+message IpAddressMask {
+    optional uint32 a = 1;
+    optional uint32 b = 2;
+    optional uint32 c = 3;
+    optional uint32 d = 4;
+    optional uint32 bits = 5;
+    optional uint32 token = 6;
+}
+
+message CDataGCCStrike15_v2_TournamentMatchDraft {
+    optional int32 event_id = 1;
+    optional int32 event_stage_id = 2;
+    optional int32 team_id_0 = 3;
+    optional int32 team_id_1 = 4;
+    optional int32 maps_count = 5;
+    optional int32 maps_current = 6;
+    optional int32 team_id_start = 7;
+    optional int32 team_id_veto1 = 8;
+    optional int32 team_id_pickn = 9;
+
+    repeated Entry drafts = 10;
+    message Entry {
+        optional int32 mapid = 1;
+        optional int32 team_id_ct = 2;
+    }
+}
+
+message CPreMatchInfoData {
+    optional int32 predictions_pct = 1;
+    optional CDataGCCStrike15_v2_TournamentMatchDraft draft = 4;
+
+    repeated TeamStats stats = 5;
+    message TeamStats {
+        optional int32 match_info_idxtxt = 1;
+        optional string match_info_txt = 2;
+        repeated string match_info_teams = 3;
+    }
+
+    repeated int32 wins = 6;
+}
+
+message CMsgGCCStrike15_v2_MatchmakingGC2ServerReserve {
+    repeated uint32 account_ids = 1;
+    optional uint32 game_type = 2;
+    optional uint64 match_id = 3;
+    optional uint32 server_version = 4;
+    optional uint32 flags = 18;
+    repeated PlayerRankingInfo rankings = 5;
+    optional uint64 encryption_key = 6;
+    optional uint64 encryption_key_pub = 7;
+    repeated uint32 party_ids = 8;
+    repeated IpAddressMask whitelist = 9;
+    optional uint64 tv_master_steamid = 10;
+    optional TournamentEvent tournament_event = 11;
+    repeated TournamentTeam tournament_teams = 12;
+    repeated uint32 tournament_casters_account_ids = 13;
+    optional uint64 tv_relay_steamid = 14;
+    optional CPreMatchInfoData pre_match_data = 15;
+    optional uint32 rtime32_event_start = 16;
+    optional uint32 tv_control = 17;
+}
+
+message CMsgGCCStrike15_v2_MatchmakingGC2ClientReserve {
+    optional uint64 serverid = 1;
+    optional uint32 direct_udp_ip = 2;
+    optional uint32 direct_udp_port = 3;
+    optional uint64 reservationid = 4;
+    optional CMsgGCCStrike15_v2_MatchmakingGC2ServerReserve reservation = 5;
+    optional string map = 6;
+    optional string server_address = 7;
+}
+
+message CMsgGCCStrike15_v2_MatchmakingClient2GCHello {
+
+}
+
 message CMsgGCCStrike15_v2_MatchmakingGC2ClientHello {
     optional uint32 account_id = 1;
-    optional uint32 vac_banned = 4;
+    optional CMsgGCCStrike15_v2_MatchmakingGC2ClientReserve ongoingmatch = 2;
+    optional GlobalStatistics global_stats = 3;
+    optional uint32 penalty_seconds = 4;
+    optional uint32 penalty_reason = 5;
+    optional int32 vac_banned = 6;
     optional PlayerRankingInfo ranking = 7;
     optional PlayerCommendationInfo commendation = 8;
+    optional PlayerMedalsInfo medals = 9;
+    optional TournamentEvent my_current_event = 10;
+    repeated TournamentTeam my_current_event_teams = 11;
+    optional TournamentTeam my_current_team = 12;
+    repeated TournamentEvent my_current_event_stages = 13;
+    optional uint32 survey_vote = 14;
+    optional AccountActivity activity = 15;
     optional int32 player_level = 17;
     optional int32 player_cur_xp = 18;
+    optional int32 player_xp_bonus_flags = 19;
+    repeated PlayerRankingInfo rankings = 20;
+}
+
+message CMsgGCCStrike15_v2_ClientGCRankUpdate {
+    repeated PlayerRankingInfo rankings = 1;
+}
+
+message CMsgGCCStrike15_v2_ClientRequestJoinServerData {
+    optional uint32 version = 1;
+    optional uint32 account_id = 2;
+    optional uint64 serverid = 3;
+    optional uint32 server_ip = 4;
+    optional uint32 server_port = 5;
+    optional CMsgGCCStrike15_v2_MatchmakingGC2ClientReserve res = 6;
+    optional string errormsg = 7;
+}
+
+message CEconItemPreviewDataBlock {
+    optional uint32 accountid = 1;
+    optional uint64 itemid = 2;
+    optional uint32 defindex = 3;
+    optional uint32 paintindex = 4;
+    optional uint32 rarity = 5;
+    optional uint32 quality = 6;
+    optional uint32 paintwear = 7;
+    optional uint32 paintseed = 8;
+    optional uint32 killeaterscoretype = 9;
+    optional uint32 killeatervalue = 10;
+    optional string customname = 11;
+
+    repeated Sticker stickers = 12;
+    message Sticker {
+        optional uint32 slot = 1;
+        optional uint32 sticker_id = 2;
+        optional float wear = 3;
+        optional float scale = 4;
+        optional float rotation = 5;
+        optional uint32 tint_id = 6;
+    }
+
+    optional uint32 inventory = 13;
+    optional uint32 origin = 14;
+    optional uint32 questid = 15;
+    optional uint32 dropreason = 16;
+    optional uint32 musicindex = 17;
+    optional int32 entindex = 18;
+}
+
+message CMsgItemAcknowledged {
+    optional CEconItemPreviewDataBlock iteminfo = 1;
+}
+
+message CMsgGCCStrike15_v2_Client2GCEconPreviewDataBlockRequest {
+    optional uint64 param_s = 1;
+    optional uint64 param_a = 2;
+    optional uint64 param_d = 3;
+    optional uint64 param_m = 4;
+}
+
+message CMsgGCCStrike15_v2_Client2GCEconPreviewDataBlockResponse {
+    optional CEconItemPreviewDataBlock iteminfo = 1;
+}
+
+message CAttribute_String {
+    optional string value = 1;
+}
+
+message CMsgCStrike15Welcome {
+    optional uint32 store_item_hash = 5;
+    optional uint32 timeplayedconsecutively = 6;
+    optional uint32 time_first_played = 10;
+    optional uint32 last_time_played = 12;
+    optional uint32 last_ip_address = 13;
+    optional uint64 gscookieid = 18;
+    optional uint64 uniqueid = 19;
+}
+
+message CSOPersonaDataPublic {
+    optional int32 player_level = 1;
+    optional PlayerCommendationInfo commendation = 2;
+    optional bool elevated_state = 3;
+}
+
+message CMsgGCCStrike15_v2_Party_Register {
+    optional uint32 id = 1;
+    optional uint32 ver = 2;
+    optional uint32 apr = 3;
+    optional uint32 ark = 4;
+    optional uint32 nby = 5;
+    optional uint32 grp = 6;
+    optional uint32 slots = 7;
+    optional uint32 launcher = 8;
+    optional uint32 game_type = 9;
+}
+
+message CMsgGCCStrike15_v2_GetEventFavorites_Request {
+    optional bool all_events = 1;
+}
+
+message CMsgGCCStrike15_v2_GetEventFavorites_Response {
+    optional bool all_events = 1;
+    optional string json_favorites = 2;
+    optional string json_featured = 3;
+}
+
+message CMsgCasketItem {
+    optional uint64 casket_item_id = 1;
+    optional uint64 item_item_id = 2;
+}
+
+message CMsgGCItemCustomizationNotification {
+    repeated uint64 item_id = 1;
+    optional uint32 request = 2;
+}
+
+enum EGCItemCustomizationNotification {
+    k_EGCItemCustomizationNotification_NameItem = 1006;
+    k_EGCItemCustomizationNotification_UnlockCrate = 1007;
+    k_EGCItemCustomizationNotification_XRayItemReveal = 1008;
+    k_EGCItemCustomizationNotification_XRayItemClaim = 1009;
+    k_EGCItemCustomizationNotification_CasketTooFull = 1011;
+    k_EGCItemCustomizationNotification_CasketContents = 1012;
+    k_EGCItemCustomizationNotification_CasketAdded = 1013;
+    k_EGCItemCustomizationNotification_CasketRemoved = 1014;
+    k_EGCItemCustomizationNotification_CasketInvFull = 1015;
+    k_EGCItemCustomizationNotification_NameBaseItem = 1019;
+    k_EGCItemCustomizationNotification_RemoveItemName = 1030;
+    k_EGCItemCustomizationNotification_RemoveSticker = 1053;
+    k_EGCItemCustomizationNotification_ApplySticker = 1086;
+    k_EGCItemCustomizationNotification_StatTrakSwap = 1088;
+    k_EGCItemCustomizationNotification_RemovePatch = 1089;
+    k_EGCItemCustomizationNotification_ApplyPatch = 1090;
+    k_EGCItemCustomizationNotification_ActivateFanToken = 9178;
+    k_EGCItemCustomizationNotification_ActivateOperationCoin = 9179;
+    k_EGCItemCustomizationNotification_GraffitiUnseal = 9185;
+    k_EGCItemCustomizationNotification_GenerateSouvenir = 9204;
+    k_EGCItemCustomizationNotification_ClientRedeemMissionReward = 9209;
+}
+
+message CMsgSOIDOwner {
+    optional uint32 type = 1;
+    optional uint64 id = 2;
+}
+
+message CMsgSOSingleObject {
+    optional fixed64 owner = 1; // mikko: added for 2013
+    optional int32 type_id = 2;
+    optional bytes object_data = 3;
+    optional fixed64 version = 4;
+    optional CMsgSOIDOwner owner_soid = 5;
+}
+
+message CMsgSOMultipleObjects {
+    optional fixed64 owner = 1; // mikko: added for 2013
+
+    repeated SingleObject objects_modified = 2;
+    message SingleObject {
+        optional int32 type_id = 1;
+        optional bytes object_data = 2;
+    }
+
+    optional fixed64 version = 3;
+    optional CMsgSOIDOwner owner_soid = 6;
+}
+
+message CMsgSOCacheSubscribed {
+    optional fixed64 owner = 1; // mikko: added for 2013
+
+    repeated SubscribedType objects = 2;
+    message SubscribedType {
+        optional int32 type_id = 1;
+        repeated bytes object_data = 2;
+    }
+
+    optional fixed64 version = 3;
+    optional CMsgSOIDOwner owner_soid = 4;
+}
+
+message CMsgSOCacheUnsubscribed {
+    optional fixed64 owner = 1; // mikko: added for 2013
+    optional CMsgSOIDOwner owner_soid = 2;
+}
+
+message CMsgSOCacheSubscriptionCheck {
+    optional fixed64 owner = 1; // mikko: added for 2013
+    optional fixed64 version = 2;
+    optional CMsgSOIDOwner owner_soid = 3;
+}
+
+message CMsgSOCacheHaveVersion {
+    optional CMsgSOIDOwner soid = 1;
+    optional fixed64 version = 2;
+}
+
+message CMsgClientHello {
+    optional uint32 version = 1;
+    repeated CMsgSOCacheHaveVersion socache_have_versions = 2;
+    optional uint32 client_session_need = 3;
+    optional uint32 client_launcher = 4;
+    optional uint32 partner_srcid = 5;
+    optional uint32 partner_accountid = 6;
+    optional uint32 partner_accountflags = 7;
+    optional uint32 partner_accountbalance = 8;
+    optional uint32 steam_launcher = 9;
+}
+
+message CMsgServerHello {
+    optional uint32 version = 1;
+    repeated CMsgSOCacheHaveVersion socache_have_versions = 2;
+    optional uint32 legacy_client_session_need = 3;
+    optional uint32 client_launcher = 4;
+    optional bytes legacy_steamdatagram_routing = 6;
+    optional uint32 required_internal_addr = 7;
+    optional bytes steamdatagram_login = 8;
+}
+
+message CMsgClientWelcome {
+    optional uint32 version = 1;
+    optional bytes game_data = 2;
+    repeated CMsgSOCacheSubscribed outofdate_subscribed_caches = 3;
+    repeated CMsgSOCacheSubscriptionCheck uptodate_subscribed_caches = 4;
+
+    optional Location location = 5;
+    message Location {
+        optional float latitude = 1;
+        optional float longitude = 2;
+        optional string country = 3;
+    }
+
+    optional bytes game_data2 = 6;
+    optional uint32 rtime32_gc_welcome_timestamp = 7;
+    optional uint32 currency = 8;
+    optional uint32 balance = 9;
+    optional string balance_url = 10;
+    optional string txn_country_code = 11;
+}
+// GBE-only LAN transport. Never passed to the game.
+message InventorySession {
+    enum Kind {
+        REQUEST = 1;
+        SNAPSHOT = 2;
+        DISCONNECT = 3;
+        KILL_COUNT = 4;
+        ACKNOWLEDGE = 5;
+    }
+    optional Kind kind = 1;
+    optional fixed64 session = 2;
+    optional CMsgSOCacheSubscribed cache = 3;
+    optional CMsgIncrementKillCountAttribute increment = 4;
+    optional CMsgItemAcknowledged acknowledgement = 5;
 }

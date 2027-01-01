@@ -388,6 +388,7 @@ message GameServer_Items_Messages {
         Request_UpdateItem = 2;
         Request_DeleteItem = 3;
         Request_Respawn = 4;
+        GC_Session = 5;
     }
 
     Types type = 1;
@@ -397,6 +398,7 @@ message GameServer_Items_Messages {
         InventoryResponse inventory_response = 4;
         ItemUpdate item_update = 5;
         ItemDeletion item_deletion = 6;
+        bytes gc_payload = 7; // Game-specific inventory protocol
     }
 }
 

@@ -26,6 +26,7 @@
 #include <utility>
 
 class Steam_GameServer_Items;
+namespace gbe::csgo { class CsgoGcCoordinator; }
 namespace gbe::gc { struct ItemCodec; }
 
 namespace gbe {
@@ -66,6 +67,7 @@ public ISteamGameCoordinator
     bool gc_initialized{};
     std::unique_ptr<gbe::dota::DotaGcCoordinator> dota_gc_;
 
+    std::unique_ptr<gbe::csgo::CsgoGcCoordinator> csgo_gc_;
     gbe::gc::Inventory inventory_;
 
     bool gc_enabled();
@@ -108,6 +110,7 @@ public:
     bool is_gc_initialized() const noexcept { return gc_initialized; }
     bool has_welcome_received() const noexcept { return messages_.WelcomeReceived(); }
 
+    gbe::csgo::CsgoGcCoordinator *csgo_coordinator() noexcept { return csgo_gc_.get(); }
     gbe::dota::DotaGcCoordinator *dota_coordinator() noexcept { return dota_gc_.get(); }
     const gbe::dota::DotaGcCoordinator *dota_coordinator() const noexcept { return dota_gc_.get(); }
 

@@ -22,6 +22,8 @@ If something doesn't work, feel free to create a pull request with the appropria
 ---
 
 ## **Credits**
+The classic CS:GO GC adapts [csgo_gc](https://github.com/Svenmax/csgo_gc) by Mikko Kokko and Theeto under its [BSD 2-Clause license](./dll/gc_csgo/LICENSE).
+
 Thanks to everyone contributing to this project in any way possible, we try to keep the [CHANGELOG.md](./CHANGELOG.md) updated with all the changes and their authors.  
 
 This project depends on many third-party libraries and tools, credits to them for their amazing work, you can find their listing here in [CREDITS.md](./CREDITS.md).  
@@ -29,6 +31,7 @@ This project depends on many third-party libraries and tools, credits to them fo
 ---
 
 # How to use the emu
+* [Classic CS:GO offline inventory and LAN setup (中文)](./docs/csgo/README.md)
 * **Always generate the interfaces file using the `generate_interfaces` tool.**  
 * **If things don't work, try the `ColdClientLoader` setup.**  
 

@@ -1,12 +1,12 @@
 # GBE Fork 模块化架构与排障扩展指南
 
-本文档说明重构后的 Game Coordinator（GC）与多游戏扩展架构、运行期排障方法，以及新增 Dota 2（`570`）或 CS:GO/CS2（`730`）协议功能的标准流程。
+本文档说明重构后的 Game Coordinator（GC）与多游戏扩展架构、运行期排障方法，以及新增 Dota 2（`570`）或经典 CS:GO（`730`、`4465480`）协议功能的标准流程。
 
 ---
 
 ## 1. 目录与模块分层
 
-客户端和服务端各有自己的 GC、收件队列和库存。两端经由 `DotaSessionHub` 共享房间和对局状态。下表列出请求从 SDK 进入、路由、修改状态到投递的主要位置。
+客户端和服务端各有自己的 GC、收件队列和库存。Dota 2 两端经由 `DotaSessionHub` 共享房间和对局状态。经典 CS:GO 的个人库存保存在客户端，服务器按连接订阅装备。下表列出请求从 SDK 进入、路由、修改状态到投递的主要位置。
 
 | 目录 / 文件 | 职责说明 |
 | :--- | :--- |
@@ -17,7 +17,7 @@
 | `dll/gc_common/gc_message_router.h` | O(1) GC 路由表（内置重复 EMsg 覆盖拦截、Direct/Wrapped 通道许可校验、未注册消息安全拒绝） |
 | `dll/gc_common/vpk_vdf_reader.{h,cpp}` | Source 1/2 通用 VPK v1/v2 解包器与 Valve KeyValues (VDF) 文本解析器 |
 | `dll/game_profiles/app_profile_policy.{h,cpp}` | 按 AppID 隔离的运行期策略表（登录态覆盖、票据取消广播抑制、LAN P2P 重连拦截等），消除散落硬编码 `570` |
-| `dll/steam_game_coordinator.cpp`、`dll/dll/steam_game_coordinator.h` | 实现 `ISteamGameCoordinator`，管理启停、游戏配置、全局锁、SDK 回调与诊断。请求按 Dota、CS:GO、通用物品处理顺序分发 |
+| `dll/steam_game_coordinator.cpp`、`dll/dll/steam_game_coordinator.h` | 实现 `ISteamGameCoordinator`，管理启停、游戏配置、全局锁、SDK 回调与诊断。按配置将请求分发到 Dota、经典 CS:GO 或通用物品处理器 |
 | `dll/gc_common/gc_message_queue.{h,cpp}` | 保存即时和延时消息，处理欢迎包等待、取消、读取重试和回调顺序 |
 | `dll/gc_common/gc_inventory.{h,cpp}` | 保存本地和远端库存，读写 `items.json`，转换物品 ID，跟踪请求及超时 |
 | `dll/gc_common/gc_item_codec.{h,cpp}` | 构造物品、欢迎与重生消息，保留旧 TF2 二进制格式、Protobuf 版本差异及 Portal 2 和 Dota 的字段规则 |
@@ -43,7 +43,9 @@
 | `dll/dota2/dota_proto_wire_patchers.cpp` | 底层 Protobuf Wire 编解码、抓包模板运行时字节/Varint 修补与诊断摘要函数库 |
 | `dll/dota2/dota_capture_templates.{h,cpp}` | 官方抓包二进制/Hex 模板常量库（集中单次定义，消除跨编译单元膨胀） |
 | `dll/gc_dota/dota_gcmessages.proto` | Dota 2 官方协议布局强类型 Protobuf 定义 |
-| `dll/gc_csgo/csgo_gcmessages.proto` & `csgo_gc_coordinator.{h,cpp}` | CS:GO / CS2（`AppID 730`）GC 协议定义与模块化路由入口（已内置 `4006->4004` 与 `9109->9110` 握手） |
+| `dll/gc_csgo/csgo_gcmessages.proto`、`csgo_gc_coordinator.{h,cpp}` | 经典 CS:GO 独立协议、实例生命周期、握手和玩家资料 |
+| `dll/gc_csgo/csgo_inventory*.cpp`、`csgo_legacy.cpp` | 物品和装备变更、SOCache、旧式结构体消息、旧库存导入 |
+| `dll/gc_csgo/csgo_lan.cpp` | 通过 GBE 可靠通道交换装备、物品确认和 StatTrak，断网时支持同进程本地服务器 |
 
 ### 消息与状态的生命周期
 
@@ -103,11 +105,12 @@ export GBE_LOG_FILTER="LOBBY_FSM,GC_PKT_TAP,GC_DOTA_LOBBY"
 3. **编写业务处理函数**：在 `DotaGcCoordinator` 中声明，根据领域归属放入 `dll/dota2/dota_lobby_match_handlers.cpp`、`dota_chat_presence.cpp` 或 `dota_econ_handlers.cpp`，使用 `SendGcPacket(delivery, resp_emsg, inner_payload)` 或 `gbe::gc::BuildOutboundGcReply` 回包。
 4. 在 `dll/dota2/dota_gc_dispatch.cpp` 的 `DotaGcCoordinator::UnifiedRouter()` 中调用 `r.Register`。同一处理器接收 Direct 和 Wrapped 两种请求。在协议或集成测试中检查两种响应信封和目标 Job ID。
 
-### 3.2 扩展 CS:GO / CS2（`AppID 730`）功能
+### 3.2 扩展经典 CS:GO（AppID 730 和 4465480）
 
-1. **运行期策略**：查看 `dll/game_profiles/app_profile_policy.cpp` 中 `case kAppIdCsgo (730)` 的配置（如局域网 P2P 重连或票据策略）。
-2. **协议定义**：在 `dll/gc_csgo/csgo_gcmessages.proto` 中补充所需的 `CMsgGCCStrike15_v2_*` 消息并运行 `--genproto`。
-3. **注册路由**：在 `dll/gc_csgo/csgo_gc_coordinator.cpp` 的 `GcMessageRouter<CsgoRouteCtx>` 中添加对应 EMsg 的处理函数即可，天然同时支持 Direct GC 与 `5452/5453` Wrapped GC。
+1. `gbe::csgo::SupportsApp` 选择适用的 AppID。公共 GC 负责创建每个端点各自的 `CsgoGcCoordinator`。专用处理器均在 `dll/gc_csgo/` 下，未识别的请求不会转交给 TF2。
+2. 在 `csgo_gcmessages.proto` 的 `gamecoordinator.csgo` 包中追加上游定义和消息编号。运行 `--genproto` 生成源码。用 `python3 tests/gc_refactor/check_csgo_proto.py ../csgo_gc` 对照上游，并在增加定义时更新预期数量。
+3. 在 `csgo_gc_coordinator.cpp` 的 `GcMessageRouter<Impl>` 注册 EMsg，处理 Direct 和 `5452/5453` Wrapped GC。旧版非 protobuf 请求由 `csgo_legacy.cpp` 解析。通过 `tests/gc_refactor/csgo_integration.h` 检查对应消息字段及库存变化。
+4. [使用说明](csgo/README.md)介绍配置、存档和联机方式。[移植记录](csgo/PROGRESS.md)列出验证范围。
 
 ---
 
@@ -134,11 +137,11 @@ bash tests/gc_refactor/run_gc_integration.sh
 LAN_ROUNDS=5 bash tests/gc_refactor/run_gc_integration.sh --lan
 ```
 
-动态库测试通过 SDK 取得 `SteamGameCoordinator001`，每次初始化都发送 `4006`，用短缓冲区读取 `4004` 后重试，再带着未读消息关闭。下一次初始化时队列应为空。
+动态库测试通过 SDK 取得 `SteamGameCoordinator001`，每次初始化都发送 `4006`，用短缓冲区读取 `4004` 后重试，检查 CS:GO 的 9110 和 9194，并在部分循环中保留未读消息关闭。下一次初始化时队列应为空。
 
-离线集成还检查 CS:GO 客户端与服务端握手、匹配请求、TF2 在 `20110413` 和 `20110414` 两个版本的欢迎包及物品存档。Dota 用例在同一客户端连续运行 100 局，交替发送 Direct 和 Wrapped 请求。每局检查比赛 ID、队列、房间列表和赛后频道。单个 GC 暂时关闭时保留对局，整个 Steam 客户端销毁时清理共享会话。最后一项测试在比赛中途关闭 SDK，再在原进程初始化。
+离线集成还检查经典 CS:GO 两个 AppID 下的握手、玩家资料、库存操作、StatTrak、存档和重载，以及 TF2 在 `20110413` 和 `20110414` 两个版本的欢迎包及物品存档。Dota 用例在同一客户端连续运行 100 局，交替发送 Direct 和 Wrapped 请求。每局检查比赛 ID、队列、房间列表和赛后频道。单个 GC 暂时关闭时保留对局，整个 Steam 客户端销毁时清理共享会话。最后一项测试在比赛中途关闭 SDK，再在原进程初始化。
 
-`--lan` 需要 Linux 的 `unshare`、`ip` 和创建用户及网络命名空间的权限。每轮两个进程使用各自的身份、端口和存档，只在回环网络通信。用例依次验证发现房间、加入、换位、房间修改、踢人、访客重进、房主移交和原房主重进。命名空间创建失败时脚本会退出。
+`--lan` 需要 Linux 的 `unshare`、`ip` 和创建用户及网络命名空间的权限。每轮两个进程使用各自的身份、端口和存档，只在回环网络通信。经典 CS:GO 用例检查装备订阅、创建、销毁、计数更新和取消订阅。Dota 2 用例依次验证发现房间、加入、换位、房间修改、踢人、访客重进、房主移交和原房主重进。命名空间创建失败时脚本会退出。
 
 排查踢人后房主仍看到旧成员时，先检查房主的 `7081 → 26` 和访客的 `25 → 7102`。在 `26` 中，`2004` 的字段 120 和 `2016` 的字段 1 必须保留相同的成员索引。空槽使用长度为零的子消息，单字节 `00` 是非法的 Protobuf 字段标签。踢人后的空槽索引应出现在 `2004` 的字段 123 中，字段 121 仅保留在房间内的成员索引。访客重进后还需核对房主是否收到了新槽位。
 
